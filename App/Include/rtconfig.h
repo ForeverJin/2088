@@ -1,0 +1,129 @@
+/* RT-Thread Nano 配置文件（CIU32F032x8 模板工程） */
+
+#ifndef __RTTHREAD_CFG_H__
+#define __RTTHREAD_CFG_H__
+
+// <<< Use Configuration Wizard in Context Menu >>>
+
+// <h>基本配置
+// <o>线程优先级最大值 <8-256>
+//  <i>默认: 32
+#define RT_THREAD_PRIORITY_MAX  32
+// <o>OS tick 频率（每秒）
+//  <i>默认: 1000   (1ms)
+#define RT_TICK_PER_SECOND  1000
+// <o>CPU 架构数据访问对齐大小
+//  <i>默认: 4
+#define RT_ALIGN_SIZE   4
+// <o>内核对象名字最大长度 <2-16>
+//  <i>默认: 8
+#define RT_NAME_MAX    8
+// <c1>使用 RT-Thread 组件初始化
+//#define RT_USING_COMPONENTS_INIT
+// </c>
+
+#define RT_USING_USER_MAIN
+
+// <c1>使用libc（stdint/stddef/stdarg头文件）
+//  <i>ARMCC 必须有它，rtthread.h 里的 va_list 才成立
+#define RT_USING_LIBC
+// </c>
+
+// <o>main 线程栈大小 <1-4086>
+//  <i>默认: 512
+#define RT_MAIN_THREAD_STACK_SIZE     256
+
+// <o>idle 线程栈大小（RT-Thread线程，非中断栈；当前idle钩子仅喂IWDG，192够用）
+#define IDLE_THREAD_STACK_SIZE        192
+
+// </h>
+
+// <h>调试配置
+// <c1>内核调试配置
+//#define RT_DEBUG
+// </c>
+// <o>组件初始化调试配置 <0-1>
+//  <i>默认: 0
+#define RT_DEBUG_INIT 0
+// <c1>线程栈溢出检测
+//#define RT_USING_OVERFLOW_CHECK
+// </c>
+// </h>
+
+// <h>钩子函数配置
+// <c1>系统钩子
+//#define RT_USING_HOOK
+// </c>
+// <c1>空闲线程钩子
+// <i>打开后rtthread.h才声明rt_thread_idle_sethook；main()用钩子喂IWDG
+#define RT_USING_IDLE_HOOK
+// </c>
+// </h>
+
+// <e>软件定时器配置
+#define RT_USING_TIMER_SOFT         0
+#if RT_USING_TIMER_SOFT == 0
+    #undef RT_USING_TIMER_SOFT
+#endif
+// <o>定时器线程优先级 <0-31>
+#define RT_TIMER_THREAD_PRIO        4
+// <o>定时器线程栈大小 <0-8192>
+#define RT_TIMER_THREAD_STACK_SIZE  512
+// </e>
+
+// <h>IPC(线程间通信)配置
+// <i>当前未使用IPC；需要时取消注释，并把 ipc.c 加回工程的 RT-Thread 分组
+// <c1>使用信号量
+//#define RT_USING_SEMAPHORE
+// </c>
+// <c1>使用互斥量
+//#define RT_USING_MUTEX
+// </c>
+// <c1>使用事件
+//#define RT_USING_EVENT
+// </c>
+// <c1>使用邮箱
+//#define RT_USING_MAILBOX
+// </c>
+// <c1>使用消息队列
+//#define RT_USING_MESSAGEQUEUE
+// </c>
+// </h>
+
+// <h>内存管理配置
+// <i>无堆模式：线程全部用 rt_thread_init 静态创建（TCB/栈为静态数组），
+// <i>不能使用 rt_thread_create/rt_malloc；需要堆时打开下面两项，
+// <i>board.c 里的内核堆初始化代码会自动生效
+// <c1>动态堆管理（小内存算法）
+//#define RT_USING_HEAP
+//#define RT_USING_SMALL_MEM
+//#define RT_USING_SMALL_MEM_AS_HEAP
+// </c>
+// <c1>使用小体积内核
+//#define RT_USING_TINY_SIZE
+// </c>
+// </h>
+
+// <h>控制台配置
+// <c1>使用控制台（rt_kprintf）
+#define RT_USING_CONSOLE
+// </c>
+// <o>控制台缓冲区大小 <1-1024>
+//  <i>static数组，直接占用RAM；最长打印行约44字符
+#define RT_CONSOLEBUF_SIZE          64
+// <c1>调试输出走SEGGER RTT（J-Link读取）
+// <i>1：系统日志/调试/故障打印全部走RTT通道0（需要接J-Link才看得到）
+// <i>0：RTT整体编译剔除，无任何控制台输出，镜像最小
+#define DPS_USING_RTT             0
+// </c>
+// </h>
+
+// <h>设备配置
+// <c1>使用设备框架
+//#define RT_USING_DEVICE
+// </c>
+// </h>
+
+// <<< end of configuration section >>>
+
+#endif

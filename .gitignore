@@ -1,0 +1,11 @@
+# Keil MDK 构建输出与本地日志
+App/MDK/Objects/
+App/MDK/Listings/
+App/MDK/build_log.txt
+App/MDK/flash_log.txt
+App/MDK/JLinkLog.txt
+App/MDK/EventRecorderStub.scvd
+App/MDK/*.uvguix.*
+
+# EIDE 构建输出
+eide/build/

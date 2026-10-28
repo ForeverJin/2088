@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package schemaVersion="1.4" xmlns:xs="http://www.w3.org/2001/XMLSchema-instance" xs:noNamespaceSchemaLocation="PACK.xsd">
+  <vendor>HED</vendor>
+  <name>CIU32F032_DFP</name>
+  <description>HED CIU32F032 Series Device Support</description>
+  <url>https://www.hed.com.cn</url>
+  <supportContact>support@hed.com.cn</supportContact>
+  
+  <releases>   
+    <release version="1.0.0" date="2025-4-28">
+          Initial version of CIU32F032 Device Family Pack
+    </release>    
+  </releases>
+
+  <keywords>
+    <!-- keywords for indexing -->
+    <keyword>HED</keyword>
+    <keyword>Device Support</keyword>
+    <keyword>CIU32F0</keyword>
+    <keyword>CIU32F032</keyword>    
+  </keywords>
+
+  <devices>
+    <family Dfamily="CIU32F0 Series" Dvendor="HED:145">
+      <processor Dcore="Cortex-M0+" DcoreVersion="r0p1" Dfpu="NO_FPU" Dmpu="MPU" Dendian="Little-endian" Dclock="48000000"/>
+      <description>
+              The CIU32F032 device family contains an ARM Cortex-M0+ processor, running up to 48 MHz with a versatile set of on-chip peripherals.
+              Offering a high level of integration, they are suitable for a wide range of applications in consumer, industrial and appliance domains.
+      </description>
+
+      <subFamily DsubFamily="CIU32F032">
+        <compile header="Drivers/CMSIS/Device/CIU32F032/Include/ciu32f032.h" define="CIU32F032"/>
+				<description>
+                - 3-channel DMA controller with flexible mapping
+                - 6 timers: one 16-bit for advanced motor control, one 16-bit general-purpose, one 16-bit basic, one 16-bit lowpower, one watchdogs, SysTick timer
+                - CRC calculation unit
+                - Calendar RTC with alarm
+                - 96-bit unique id
+        </description>
+
+        <device Dname="CIU32F032x8">
+          <debug svd="CMSIS/SVD/CIU32F032x8.svd"/>
+          <debugconfig default="swd" clock="5000000"/>
+
+          <memory  name="Main_Flash" access="rx"  id="IROM1" start="0x08000000"  size="0x00010000" default="1" startup="1" />
+          <memory  name="SRAM"       access="rwx" id="IRAM1" start="0x20000000"  size="0x00001800" default="1" init="0" />
+                      
+          <algorithm name="CMSIS/Flash/CIU32F032x8.FLM"      start="0x08000000"  size="0x00010000" RAMstart="0x20000000" RAMsize="0x00001800" default="1"/>
+				  <description>
+                - 64 Kbytes of Flash memory
+                - 6 Kbytes of SRAM
+          </description>
+        </device>
+        <device Dname="CIU32F032x6">
+          <debug svd="CMSIS/SVD/CIU32F032x6.svd"/>
+          <debugconfig default="swd" clock="5000000"/>
+
+          <memory  name="Main_Flash" access="rx"  id="IROM1" start="0x08000000"  size="0x00008000" default="1" startup="1" />
+          <memory  name="SRAM"       access="rwx" id="IRAM1" start="0x20000000"  size="0x00001000" default="1" init="0" />
+                      
+          <algorithm name="CMSIS/Flash/CIU32F032x6.FLM"      start="0x08000000"  size="0x00008000" RAMstart="0x20000000" RAMsize="0x00001000" default="1"/>
+				  <description>
+                - 32 Kbytes of Flash memory
+                - 4 Kbytes of SRAM
+          </description>
+        </device>
+      </subFamily>  
+    </family>
+  </devices>
+  
+  <conditions>
+
+    <!-- Compiler Conditions -->
+    <condition id="Compiler ARMCC">
+      <require Tcompiler="ARMCC"/>
+    </condition>
+
+    <condition id="CIU32F032">
+      <description>HED CIU32F032 Devices</description>
+      <require Dvendor="HED:145" Dname="CIU32F032*"/>
+    </condition>
+
+    <!-- Device + Compiler Conditions (ARMCC) -->
+    <condition id="CIU32F032 ARMCC" >
+      <description>HED CIU32F032 Devices and ARMCC Compiler</description>
+      <require condition="CIU32F032"/>
+      <require condition="Compiler ARMCC"/>
+    </condition>
+
+    <!-- Device + CMSIS Conditions -->
+    <condition id="CIU32F032 CMSIS">
+      <description>HED CIU32L0 Device and CMSIS-CORE</description>
+      <require condition="CIU32F032"/>
+      <require Cclass="CMSIS" Cgroup="CORE"/>
+    </condition>
+
+  </conditions>
+
+  <!-- Add the following code to the <components> section in the PDSC file -->
+  <components>
+    <component Cclass="Device" Cgroup="Startup" Cversion="1.0.0" condition="CIU32F032 CMSIS">
+      <description>System Startup for CIU32F032 Device</description>
+       <RTE_Components_h>
+      </RTE_Components_h>
+      <files>
+        <!--  include folder -->
+        <file category="include"   condition="CIU32F032 ARMCC" name="Drivers/CMSIS/Device/CIU32F032/Include/"/>
+
+        <!-- common device header file -->
+        <file category="header"    condition="CIU32F032 ARMCC" name="Drivers/CMSIS/Device/CIU32F032/Include/ciu32f032.h" attr="config" version="1.0.0"/>
+
+        <!-- startup files -->
+        <!-- ARM Compiler Toolchain -->
+        <file category="sourceAsm" condition="CIU32F032 ARMCC" name="Drivers/CMSIS/Device/CIU32F032/Source/arm/startup.s" attr="config" version="1.0.0"/>
+
+        <!-- system file -->
+        <file category="sourceC"   condition="CIU32F032 ARMCC" name="Drivers/CMSIS/Device/CIU32F032/Source/system.c"  attr="config" version="1.0.0"/>
+      </files>
+    </component>
+  </components>
+ 
+</package>
