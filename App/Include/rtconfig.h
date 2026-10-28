@@ -31,7 +31,9 @@
 
 // <o>main 线程栈大小 <1-4086>
 //  <i>默认: 512
-#define RT_MAIN_THREAD_STACK_SIZE     256
+//  <i>main 会调用 bsp_seg_init/app_menu_init/param_init；链接器 callgraph 实测
+//  <i>最深调用链约 248 B，取 384 B 留余量（256 B 只剩几字节，风险过高）。
+#define RT_MAIN_THREAD_STACK_SIZE     384
 
 // <o>idle 线程栈大小（RT-Thread线程，非中断栈；当前idle钩子仅喂IWDG，192够用）
 #define IDLE_THREAD_STACK_SIZE        192

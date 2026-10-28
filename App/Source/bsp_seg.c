@@ -78,6 +78,10 @@ static const uint8_t seg_font[10] =
     0x6FU,      /* 9: a b c d f g   */
 };
 
+/* 菜单/报警需要的字母段码 */
+#define SEG_PATTERN_P                   (0x73U)     /* a b e f g：参数编号 P */
+#define SEG_PATTERN_E                   (0x79U)     /* a d e f g：报警/错误 E */
+
 /* 显示缓存：每位的段码 + 小数点掩码，由写者关中断整体更新 */
 static volatile uint8_t seg_buffer[4];
 static volatile uint8_t seg_dp_mask;
@@ -125,6 +129,56 @@ static void seg_digits_off(void)
     for (i = 0U; i < 4U; i++)
     {
         std_gpio_set_pin(seg_digits[i].port, seg_digits[i].pin);
+    }
+}
+
+/**
+* @brief  整体更新显示缓存（关中断，避免扫描线程读到半新半旧的内容）
+* @param  patterns 四位段码
+* @param  dp_mask  小数点掩码，bit0~bit3 对应第 0~3 位
+* @retval 无
+*/
+static void seg_commit(const uint8_t patterns[4], uint8_t dp_mask)
+{
+    rt_base_t level;
+    uint8_t i;
+
+    level = rt_hw_interrupt_disable();
+    for (i = 0U; i < 4U; i++)
+    {
+        seg_buffer[i] = patterns[i];
+    }
+    seg_dp_mask = (uint8_t)(dp_mask & 0x0FU);
+    rt_hw_interrupt_enable(level);
+}
+
+/**
+* @brief  把 ASCII 字符转换成段码
+* @param  ch 字符：0~9、P/p、E/e、-、空格；其他字符按消隐处理
+* @retval uint8_t 段码，bit 置 1 表示该段点亮
+*/
+static uint8_t seg_char_pattern(char ch)
+{
+    if ((ch >= '0') && (ch <= '9'))
+    {
+        return seg_font[(uint8_t)(ch - '0')];
+    }
+
+    switch (ch)
+    {
+        case 'P':
+        case 'p':
+            return SEG_PATTERN_P;
+
+        case 'E':
+        case 'e':
+            return SEG_PATTERN_E;
+
+        case '-':
+            return SEG_PATTERN_DASH;
+
+        default:
+            return SEG_PATTERN_BLANK;
     }
 }
 
@@ -221,26 +275,22 @@ rt_err_t bsp_seg_init(void)
 */
 void bsp_seg_clear(void)
 {
-    rt_base_t level;
-    uint8_t i;
-
-    level = rt_hw_interrupt_disable();
-    for (i = 0U; i < 4U; i++)
+    const uint8_t blank[4] =
     {
-        seg_buffer[i] = SEG_PATTERN_BLANK;
-    }
-    seg_dp_mask = 0U;
-    rt_hw_interrupt_enable(level);
+        SEG_PATTERN_BLANK, SEG_PATTERN_BLANK, SEG_PATTERN_BLANK, SEG_PATTERN_BLANK
+    };
+
+    seg_commit(blank, 0U);
 }
 
 /**
-* @brief  显示一个十进制数（自动消隐前导零）
+* @brief  显示一个十进制数（自动消隐前导零，可指定小数点）
 * @param  value 显示值，范围 -999 ~ 9999；超出范围显示 "----"
+* @param  dp_mask 小数点掩码，bit0~bit3 对应第 0~3 位
 * @retval 无
-* @note   不使用浮点：需要小数时由调用者先放大并自行处理小数点
-*         （见 bsp_seg_show_digits 的 dp_mask）。
+* @note   不使用浮点：需要小数时由调用者先放大并自行处理小数点。
 */
-void bsp_seg_show_number(int32_t value)
+void bsp_seg_show_number_dp(int32_t value, uint8_t dp_mask)
 {
     uint8_t digits[4];
     const uint8_t dashes[4] = { BSP_SEG_DASH_DIGIT, BSP_SEG_DASH_DIGIT,
@@ -251,7 +301,7 @@ void bsp_seg_show_number(int32_t value)
 
     if ((value > 9999) || (value < -999))
     {
-        bsp_seg_show_digits(dashes, 0U);
+        bsp_seg_show_digits(dashes, dp_mask);
         return;
     }
 
@@ -288,7 +338,78 @@ void bsp_seg_show_number(int32_t value)
         }
     }
 
-    bsp_seg_show_digits(digits, 0U);
+    bsp_seg_show_digits(digits, dp_mask);
+}
+
+/**
+* @brief  显示一个十进制数（无小数点）
+* @param  value 显示值，范围 -999 ~ 9999；超出范围显示 "----"
+* @retval 无
+*/
+void bsp_seg_show_number(int32_t value)
+{
+    bsp_seg_show_number_dp(value, 0U);
+}
+
+/**
+* @brief  按固定小数位显示非负数（整数部分至少保留一位 0）
+* @param  value    显示值，已按 10^decimals 放大；范围 0 ~ 9999
+* @param  decimals 小数位数 0~3
+* @retval 无
+* @note   与 bsp_seg_show_number_dp 的区别：不做前导零消隐，整数部分不足时补一位 0，
+*         因此 24/decimals=2 显示 "0.24"、240 显示 "2.40"、2400 显示 "24.00"。
+*         负值或超出 4 位可表示范围时显示 "----"，由调用方自行夹紧。
+*/
+void bsp_seg_show_number_fixed(int32_t value, uint8_t decimals)
+{
+    uint8_t digits[4];
+    uint8_t i;
+    uint8_t low_pos;
+    uint32_t magnitude;
+
+    if ((value < 0) || (value > 9999) || (decimals > 3U))
+    {
+        const uint8_t dashes[4] = { BSP_SEG_DASH_DIGIT, BSP_SEG_DASH_DIGIT,
+                                    BSP_SEG_DASH_DIGIT, BSP_SEG_DASH_DIGIT };
+        bsp_seg_show_digits(dashes, 0U);
+        return;
+    }
+
+    magnitude = (uint32_t)value;
+
+    for (i = 0U; i < 4U; i++)
+    {
+        digits[i] = BSP_SEG_BLANK_DIGIT;
+    }
+
+    /* 先填小数位（右对齐），再填整数位 */
+    for (i = 0U; i < decimals; i++)
+    {
+        digits[3U - i] = (uint8_t)(magnitude % 10U);
+        magnitude /= 10U;
+    }
+
+    low_pos = (uint8_t)(3U - decimals);                 /* 整数部分最低位的位置 */
+    digits[low_pos] = (uint8_t)(magnitude % 10U);       /* 至少保留一位整数位（含 0） */
+    magnitude /= 10U;
+
+    for (i = low_pos; (magnitude > 0U) && (i > 0U); )
+    {
+        i--;
+        digits[i] = (uint8_t)(magnitude % 10U);
+        magnitude /= 10U;
+    }
+
+    if (magnitude > 0U)
+    {
+        const uint8_t dashes[4] = { BSP_SEG_DASH_DIGIT, BSP_SEG_DASH_DIGIT,
+                                    BSP_SEG_DASH_DIGIT, BSP_SEG_DASH_DIGIT };
+        bsp_seg_show_digits(dashes, 0U);
+        return;
+    }
+
+    /* 小数点落在整数部分最低位的右侧 */
+    bsp_seg_show_digits(digits, (decimals > 0U) ? (uint8_t)(1U << low_pos) : 0U);
 }
 
 /**
@@ -300,8 +421,7 @@ void bsp_seg_show_number(int32_t value)
 */
 void bsp_seg_show_digits(const uint8_t digits[4], uint8_t dp_mask)
 {
-    uint8_t buffer[4];
-    rt_base_t level;
+    uint8_t patterns[4];
     uint8_t i;
 
     if (digits == RT_NULL)
@@ -313,23 +433,42 @@ void bsp_seg_show_digits(const uint8_t digits[4], uint8_t dp_mask)
     {
         if (digits[i] < 10U)
         {
-            buffer[i] = seg_font[digits[i]];
+            patterns[i] = seg_font[digits[i]];
         }
         else if (digits[i] == BSP_SEG_DASH_DIGIT)
         {
-            buffer[i] = SEG_PATTERN_DASH;
+            patterns[i] = SEG_PATTERN_DASH;
         }
         else
         {
-            buffer[i] = SEG_PATTERN_BLANK;
+            patterns[i] = SEG_PATTERN_BLANK;
         }
     }
 
-    level = rt_hw_interrupt_disable();
+    seg_commit(patterns, dp_mask);
+}
+
+/**
+* @brief  显示四位 ASCII 文本（用于菜单参数编号、保存结果等）
+* @param  text 恰好 4 个字符，不需要以 '\0' 结尾；
+*              支持 0~9、P/p、E/e、-、空格，其他字符消隐
+* @param  dp_mask 小数点掩码，bit0~bit3 对应第 0~3 位
+* @retval 无
+*/
+void bsp_seg_show_text(const char text[4], uint8_t dp_mask)
+{
+    uint8_t patterns[4];
+    uint8_t i;
+
+    if (text == RT_NULL)
+    {
+        return;
+    }
+
     for (i = 0U; i < 4U; i++)
     {
-        seg_buffer[i] = buffer[i];
+        patterns[i] = seg_char_pattern(text[i]);
     }
-    seg_dp_mask = (uint8_t)(dp_mask & 0x0FU);
-    rt_hw_interrupt_enable(level);
+
+    seg_commit(patterns, dp_mask);
 }

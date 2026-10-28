@@ -17,6 +17,16 @@ virtualFolder:
         - path: ../App/Source/common.c
         - path: ../App/Source/board.c
         - path: ../App/Source/interrupts.c
+        - path: ../App/Source/bsp_gpio.c
+        - path: ../App/Source/bsp_key.c
+        - path: ../App/Source/bsp_seg.c
+        - path: ../App/Source/hx710b.c
+        - path: ../App/Source/sensor.c
+        - path: ../App/Source/sensor_hx710b.c
+        - path: ../App/Source/param.c
+        - path: ../App/Source/app_menu.c
+        - path: ../App/Source/app_measure.c
+        - path: ../App/Source/app_alarm.c
       folders: []
     - name: STDLib
       files:
@@ -183,7 +193,7 @@ targets:
               isChecked: true
               isStartup: true
               mem:
-                size: "0x10000"
+                size: "0xFC00"
                 startAddr: "0x8000000"
               tag: IROM
             - id: 2

@@ -8,6 +8,9 @@
         },
         {
             "path": "../App"
+        },
+        {
+            "path": "../../DOC"
         }
     ],
     "settings": {

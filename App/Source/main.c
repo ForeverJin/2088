@@ -2,7 +2,7 @@
 /**
 * @file               main.c
 * @author             Digital Pressure Switch Project
-* @brief              应用主线程：启动横幅 + 复位原因 + 空闲钩子喂狗 + 一个静态线程示例。
+* @brief              应用主线程：启动横幅 + 复位原因 + 空闲钩子喂狗 + 测量线程。
 *                     板级初始化在board.c的rt_hw_board_init()中完成
 *                     （IWDG/时钟/SysTick），应用代码从这里开始。
 *                     业务代码请在本文件里新增线程，或新建 app_xxx.c 并在
@@ -18,15 +18,24 @@
 /*------------------------------------------includes--------------------------------------------*/
 #include <rtthread.h>
 #include "main.h"
+#include "bsp_gpio.h"
+#include "bsp_key.h"
+#include "bsp_seg.h"
+#include "sensor.h"
+#include "param.h"
+#include "app_measure.h"
+#include "app_alarm.h"
+#include "app_menu.h"
 /*-------------------------------------------defines--------------------------------------------*/
-/* 示例线程参数（无堆静态线程模式：TCB+栈都是静态数组，不能用 rt_thread_create） */
-#define APP_THREAD_STACK_SIZE    (384)                   /* 线程栈：含 rt_kprintf 调用深度 */
-#define APP_THREAD_PRIORITY      (20)                    /* 低于主线程(默认10)，高于idle */
+/* 测量线程参数（无堆静态线程模式：TCB+栈都是静态数组，不能用 rt_thread_create） */
+#define APP_THREAD_STACK_SIZE    (512)                   /* 线程栈：含滤波int64除法与报警日志深度 */
+#define APP_THREAD_PRIORITY      (20)                    /* 低于菜单(15)/主线程(10)，高于idle */
 #define APP_THREAD_TIMESLICE     (10)
-#define APP_PERIOD_MS            (1000)                  /* 示例周期：1s */
+#define APP_SAMPLE_PERIOD_MS     (APP_MEASURE_PERIOD_MS) /* 采样周期：HX710B 10Hz 型号 */
+#define APP_LOG_PERIOD_COUNT     (10U)                   /* 每 10 次采样打印一次（约 1s） */
 /*-------------------------------------------variables-------------------------------------------*/
-static struct rt_thread app_thread;                      /* 示例线程控制块 */
-static rt_uint8_t app_stack[APP_THREAD_STACK_SIZE];      /* 示例线程静态栈 */
+static struct rt_thread app_thread;                      /* 测量线程控制块 */
+static rt_uint8_t app_stack[APP_THREAD_STACK_SIZE];      /* 测量线程静态栈 */
 /*-------------------------------------------functions------------------------------------------*/
 /**
 * @brief  空闲线程钩子：喂独立看门狗
@@ -40,24 +49,59 @@ static void idle_hook_feed_iwdg(void)
 }
 
 /**
-* @brief  示例线程入口：周期打印心跳
+* @brief  测量线程入口：周期读 HX710B，滤波/换算后驱动报警与正常显示
 * @param  parameter 线程参数（未使用）
 * @retval 无
-* @note   DPS_USING_RTT=0 时 rt_kprintf 被静默丢弃，看不到输出属正常；
-*         把 rtconfig.h 的 DPS_USING_RTT 改成 1、接上 J-Link 用 RTT Viewer
-*         即可看到 "app: tick=N"。改周期/栈大小的位置见文件头 defines。
+* @note   传感器单读者：只有本线程访问 HX710B 总线；P99 标定只读取本线程维护的
+*         “最近原始值”快照，因此不需要互斥量。
+*         处理链：sensor_read → app_measure_update（P17 滤波 / P9 换算）→ app_alarm_update
+*         （E.1～E.5、继电器、指示灯）→ app_menu_set_normal_value。
+*         未标定或读超时时显示 "----"（valid=false），日志每秒一次便于现场排查。
 */
 static void app_thread_entry(void *parameter)
 {
-    uint32_t tick = 0U;
+    sensor_value_t sample = { 0, 0, false, false };
+    app_measure_t meas;
+    uint32_t count = 0U;
 
     (void)parameter;
 
     while (1)
     {
-        tick++;
-        rt_kprintf("app: tick=%u\r\n", (unsigned int)tick);
-        rt_thread_mdelay(APP_PERIOD_MS);
+        if (sensor_read(&sample, param_get(), SENSOR_READY_TIMEOUT_MS) == SENSOR_OK)
+        {
+            app_measure_update(&sample, param_get(), &meas);
+        }
+        else
+        {
+            app_measure_mark_invalid(&meas);
+        }
+
+        app_alarm_update(&meas, param_get());
+        app_menu_set_normal_value(meas.value, meas.decimals, meas.valid);
+
+        if (++count >= APP_LOG_PERIOD_COUNT)
+        {
+            count = 0U;
+
+            if (meas.valid)
+            {
+                rt_kprintf("app: raw=%d pressure=%d.%02d value=%d.%02d mode=%d alarm=%d\r\n",
+                           (int)sample.raw,
+                           (int)(meas.pressure / 100),
+                           (int)(meas.pressure % 100),
+                           (int)(meas.value / 100),
+                           (int)(meas.value % 100),
+                           (int)param_get()->display_mode,
+                           (int)app_alarm_display_code());
+            }
+            else
+            {
+                rt_kprintf("app: sensor invalid (timeout or uncalibrated)\r\n");
+            }
+        }
+
+        rt_thread_mdelay(APP_SAMPLE_PERIOD_MS);
     }
 }
 
@@ -87,19 +131,55 @@ int main(void)
     std_rcc_clear_reset_flags();
     rt_kprintf("reset flags: 0x%04X\r\n", (unsigned int)reset_flags);
 
-    /* 创建并启动示例线程（静态线程，无堆模式） */
-    err = rt_thread_init(&app_thread, "app",
+    /* 板级外设初始化（引脚定义见 dps_board.h，依据硬件连接说明）
+     * 顺序：先让继电器/指示灯处于安全电平，再启动数码管扫描线程，最后压力接口。
+     * 初始化后继电器保持释放、指示灯全灭、数码管全灭。 */
+    bsp_gpio_init();
+    bsp_key_init();
+    if (bsp_seg_init() != RT_EOK)
+    {
+        rt_kprintf("!!! seg scan thread init failed\r\n");
+    }
+
+    /* 传感器抽象层：绑定 HX710B 后端并配置引脚。标定数据由 param_init() 之后才可用，
+     * 因此这里只做硬件初始化，换算时再通过 param_get() 读取标定值。 */
+    if (sensor_init(&sensor_hx710b_ops) != SENSOR_OK)
+    {
+        rt_kprintf("!!! sensor init failed\r\n");
+    }
+
+    /* 参数加载：优先读 Flash 最后两页（A/B 双槽）；无合法记录时写入默认值。
+     * 菜单中选中 P8 并确认时调用 param_save() 保存全部参数。 */
+    if (param_init() != PARAM_OK)
+    {
+        rt_kprintf("!!! param init failed, running with defaults\r\n");
+    }
+
+    /* 检测/报警层：无报警时按 P18（常闭/常开）建立继电器初始状态，指示灯复位。
+     * 必须在 param_init() 之后（读取 P18）、测量线程启动之前调用。 */
+    app_alarm_init();
+
+    /* 参数菜单线程：扫描四个按键并驱动数码管，必须在按键/数码管/参数之后启动 */
+    if (app_menu_init() != RT_EOK)
+    {
+        rt_kprintf("!!! menu thread init failed\r\n");
+    }
+
+    rt_kprintf("board: relay/keys/seg/sensor/param/menu/alarm initialized\r\n");
+
+    /* 创建并启动测量线程（静态线程，无堆模式） */
+    err = rt_thread_init(&app_thread, "measure",
                          app_thread_entry, RT_NULL,
                          app_stack, sizeof(app_stack),
                          APP_THREAD_PRIORITY, APP_THREAD_TIMESLICE);
     if (RT_EOK == err)
     {
         rt_thread_startup(&app_thread);
-        rt_kprintf("app thread started, period %d ms\r\n", APP_PERIOD_MS);
+        rt_kprintf("measure thread started, period %d ms\r\n", APP_SAMPLE_PERIOD_MS);
     }
     else
     {
-        rt_kprintf("!!! app thread init failed: %d\r\n", (int)err);
+        rt_kprintf("!!! measure thread init failed: %d\r\n", (int)err);
     }
 
     /* 主线程保活：mdelay让出CPU（idle得以喂狗），主线程不得return */

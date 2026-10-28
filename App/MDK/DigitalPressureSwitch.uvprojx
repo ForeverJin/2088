@@ -18,7 +18,7 @@
           <Vendor>HED</Vendor>
           <PackID>HED.CIU32F032_DFP.1.0.0</PackID>
           <PackURL>https://www.hed.com.cn</PackURL>
-          <Cpu>IRAM(0x20000000,0x00001800) IROM(0x08000000,0x00010000) CPUTYPE("Cortex-M0+") CLOCK(12000000) ELITTLE</Cpu>
+          <Cpu>IRAM(0x20000000,0x00001800) IROM(0x08000000,0x0000FC00) CPUTYPE("Cortex-M0+") CLOCK(12000000) ELITTLE</Cpu>
           <FlashUtilSpec></FlashUtilSpec>
           <StartupFile></StartupFile>
           <FlashDriverDll>UL2CM3(-S0 -C0 -P0 -FD20000000 -FC1800 -FN1 -FF0CIU32F032x8 -FS08000000 -FL010000 -FP0($$Device:CIU32F032x8$CMSIS\Flash\CIU32F032x8.FLM))</FlashDriverDll>
@@ -252,7 +252,7 @@
               <IROM>
                 <Type>1</Type>
                 <StartAddress>0x8000000</StartAddress>
-                <Size>0x10000</Size>
+                <Size>0xFC00</Size>
               </IROM>
               <XRAM>
                 <Type>0</Type>
@@ -277,7 +277,7 @@
               <OCR_RVCT4>
                 <Type>1</Type>
                 <StartAddress>0x8000000</StartAddress>
-                <Size>0x10000</Size>
+                <Size>0xFC00</Size>
               </OCR_RVCT4>
               <OCR_RVCT5>
                 <Type>1</Type>
@@ -408,6 +408,56 @@
               <FileName>interrupts.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Source\interrupts.c</FilePath>
+            </File>
+            <File>
+              <FileName>bsp_gpio.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\bsp_gpio.c</FilePath>
+            </File>
+            <File>
+              <FileName>bsp_key.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\bsp_key.c</FilePath>
+            </File>
+            <File>
+              <FileName>bsp_seg.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\bsp_seg.c</FilePath>
+            </File>
+            <File>
+              <FileName>hx710b.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\hx710b.c</FilePath>
+            </File>
+            <File>
+              <FileName>sensor.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\sensor.c</FilePath>
+            </File>
+            <File>
+              <FileName>sensor_hx710b.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\sensor_hx710b.c</FilePath>
+            </File>
+            <File>
+              <FileName>param.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\param.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_menu.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\app_menu.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_measure.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\app_measure.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_alarm.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\app_alarm.c</FilePath>
             </File>
           </Files>
         </Group>

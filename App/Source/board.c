@@ -58,6 +58,26 @@ void SysTick_Handler(void)
 }
 
 /**
+* @brief  微秒级忙等延时（覆盖 kservice.c 中的 RT_WEAK 空实现）
+* @param  us 延时时长（微秒），建议 >= 1
+* @retval 无
+* @note   只用于 HX710B 这类需要亚微秒级电平保持的位操作。
+*         不能用 std_delayus()：它直接改写 SysTick->LOAD/VAL，会破坏 RT-Thread 节拍。
+*         循环次数按 48MHz 粗略标定（约 3 个周期/次迭代，取偏慢值），
+*         系统时钟变化后需重新核对；此处不追求 1us 精度。
+*/
+void rt_hw_us_delay(rt_uint32_t us)
+{
+    volatile rt_uint32_t loops = us * (SystemCoreClock / 3000000U);
+
+    while (loops > 0U)
+    {
+        loops--;
+        __NOP();
+    }
+}
+
+/**
 * @brief  RT-Thread板级初始化，由rtthread_startup()最先调用
 * @retval 无
 * @note   顺序不可随意调整：看门狗最先（后续任何初始化死等都能被复位救回），

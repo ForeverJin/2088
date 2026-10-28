@@ -40,7 +40,10 @@ extern "C" {
 rt_err_t bsp_seg_init(void);
 void bsp_seg_clear(void);
 void bsp_seg_show_number(int32_t value);
+void bsp_seg_show_number_dp(int32_t value, uint8_t dp_mask);
+void bsp_seg_show_number_fixed(int32_t value, uint8_t decimals);
 void bsp_seg_show_digits(const uint8_t digits[4], uint8_t dp_mask);
+void bsp_seg_show_text(const char text[4], uint8_t dp_mask);
 
 #ifdef __cplusplus
 }
