@@ -36,18 +36,24 @@
 
 /*-------------------------------------------defines--------------------------------------------*/
 #define PARAM_MAGIC                     (0x44505331UL)   /* "DPS1"：D-P-S + 布局版本1 */
-#define PARAM_VERSION                   (0x0002U)        /* 参数布局版本，字段变化必须递增 */
+#define PARAM_VERSION                   (0x0003U)        /* 参数布局版本，字段变化必须递增 */
 #define PARAM_SLOT_NONE                 (0x00000000UL)  /* 尚未从 Flash 加载到记录 */
 
 /* v1 布局：17 个 int32 参数（P1~P18，不含 P8），数据 68 B、整条记录 84 B。
- * 升级到 v2（追加三点标定字段）后仍能读取 v1 记录，避免设备升级丢参数。 */
+ * v2 布局：v1 + 三点标定 6 个 int32，数据 92 B、整条记录 108 B。
+ * v3 布局：v2 + P98 零点 zero_offset，数据 96 B、整条记录 112 B。
+ * 升级到 v3 后仍能读取 v1/v2 记录，避免设备升级丢参数。 */
 #define PARAM_VERSION_LEGACY            (0x0001U)
 #define PARAM_LEGACY_DATA_SIZE          (17U * 4U)
 #define PARAM_LEGACY_RECORD_SIZE        (16U + PARAM_LEGACY_DATA_SIZE)
 
+#define PARAM_VERSION_V2                (0x0002U)
+#define PARAM_V2_DATA_SIZE              (PARAM_LEGACY_DATA_SIZE + (6U * 4U))
+#define PARAM_V2_RECORD_SIZE            (16U + PARAM_V2_DATA_SIZE)
+
 /*-----------------------------------------type define------------------------------------------*/
 /**
-* @brief  Flash 参数记录：16 B 头 + 92 B 数据，共 108 B（4 字节对齐）
+* @brief  Flash 参数记录：16 B 头 + 96 B 数据，共 112 B（4 字节对齐）
 * @note   CRC32 覆盖整条记录，计算时把 crc 字段本身按 0 处理。
 */
 typedef struct
@@ -69,7 +75,8 @@ typedef char param_record_word_check[(sizeof(param_record_t) % sizeof(uint32_t))
 typedef enum
 {
     PARAM_LAYOUT_NONE = 0,                              /**< 空白/损坏/未知版本 */
-    PARAM_LAYOUT_CURRENT,                               /**< 当前版本（含标定字段） */
+    PARAM_LAYOUT_CURRENT,                               /**< v3（P1~P18 + 标定 + 零点） */
+    PARAM_LAYOUT_V2,                                    /**< v2（P1~P18 + 标定，无零点） */
     PARAM_LAYOUT_LEGACY                                 /**< v1（仅 P1~P18） */
 } param_layout_t;
 
@@ -104,13 +111,15 @@ static const dps_param_t s_defaults =
      * 正常显示 "----"，必须先走 P99 标定。 */
     { 0, 0, 0 },                                        /* 标定 ADC 原始值 */
     { 0, 0, 0 },                                        /* 标定压力，0.01 MPa */
+
+    0,                                                  /* P98 零点（DIFF）：默认 0，标定后按需清零 */
 };
 
 static dps_param_t      s_param;                        /* RAM 工作副本 */
 static param_record_t   s_record;                       /* 写记录 / 加载选中槽的暂存 */
 static uint32_t         s_active_slot = PARAM_SLOT_NONE;/* 当前有效槽地址，NONE=未加载 */
 static uint32_t         s_sequence = 0U;                /* 当前有效记录的序号 */
-static bool             s_loaded_legacy = false;        /* 本次加载来自 v1 记录（需要迁移写回） */
+static uint16_t         s_loaded_version = 0U;          /* 本次加载的旧布局版本（0=当前版本，1=v1，2=v2） */
 
 /*-------------------------------------------functions------------------------------------------*/
 /**
@@ -160,13 +169,14 @@ static uint32_t param_crc32(const uint8_t *data, uint32_t length)
 }
 
 /**
-* @brief  按 v1 长度计算整条记录的 CRC32（不复制到 RAM）
-* @param  record Flash 中的 v1 记录起始地址
+* @brief  按旧版布局长度计算整条记录的 CRC32（不复制到 RAM）
+* @param  record      Flash 中的旧版记录起始地址
+* @param  record_size 旧版整条记录长度（v1=84 B，v2=108 B）
 * @retval uint32_t CRC32 结果
-* @note   v1 的 CRC 覆盖 84 B，计算时把 12~15 字节的 crc 字段当 0；
-*         直接按 Flash 内存映射分段计算，避免为迁移再多一个 84 B 缓冲。
+* @note   CRC 覆盖整条记录，计算时把 12~15 字节的 crc 字段当 0；
+*         直接按 Flash 内存映射分段计算，避免为迁移再多一个记录缓冲。
 */
-static uint32_t param_crc32_legacy(const uint8_t *record)
+static uint32_t param_crc32_old(const uint8_t *record, uint32_t record_size)
 {
     uint32_t crc = 0xFFFFFFFFUL;
     uint32_t i;
@@ -179,7 +189,7 @@ static uint32_t param_crc32_legacy(const uint8_t *record)
     {
         crc = param_crc32_update(crc, 0U);
     }
-    for (i = 16U; i < PARAM_LEGACY_RECORD_SIZE; i++)
+    for (i = 16U; i < record_size; i++)
     {
         crc = param_crc32_update(crc, record[i]);
     }
@@ -205,6 +215,12 @@ static param_layout_t param_layout_of(const param_record_t *record)
         return PARAM_LAYOUT_CURRENT;
     }
 
+    if ((record->version == PARAM_VERSION_V2) &&
+        (record->size == (uint16_t)PARAM_V2_DATA_SIZE))
+    {
+        return PARAM_LAYOUT_V2;
+    }
+
     if ((record->version == PARAM_VERSION_LEGACY) &&
         (record->size == (uint16_t)PARAM_LEGACY_DATA_SIZE))
     {
@@ -227,7 +243,7 @@ static bool param_slot_read_legacy(uint32_t address, param_record_t *out)
     const uint8_t *record = (const uint8_t *)address;
     const param_record_t *header = (const param_record_t *)address;
 
-    if (param_crc32_legacy(record) != header->crc)
+    if (param_crc32_old(record, PARAM_LEGACY_RECORD_SIZE) != header->crc)
     {
         return false;
     }
@@ -244,7 +260,36 @@ static bool param_slot_read_legacy(uint32_t address, param_record_t *out)
 }
 
 /**
-* @brief  读取并校验一个参数槽（支持当前版本与 v1 迁移）
+* @brief  读取并校验一条 v2 记录，映射到当前结构（新增的零点字段清零）
+* @param  address 槽起始地址
+* @param  out     输出：映射后的当前格式记录
+* @retval true=记录合法，false=空白/损坏
+* @note   v1~v3 的 P1~P18 与三点标定字段顺序完全一致，直接按字节搬运；
+*         仅追加在末尾的 zero_offset 置 0，因此升级后标定数据不丢失。
+*/
+static bool param_slot_read_v2(uint32_t address, param_record_t *out)
+{
+    const uint8_t *record = (const uint8_t *)address;
+    const param_record_t *header = (const param_record_t *)address;
+
+    if (param_crc32_old(record, PARAM_V2_RECORD_SIZE) != header->crc)
+    {
+        return false;
+    }
+
+    memset(out, 0, sizeof(param_record_t));
+    out->magic = PARAM_MAGIC;
+    out->version = PARAM_VERSION;
+    out->size = (uint16_t)sizeof(dps_param_t);
+    out->sequence = header->sequence;
+    out->crc = header->crc;
+    memcpy(&out->value, record + 16U, PARAM_V2_DATA_SIZE);
+
+    return true;
+}
+
+/**
+* @brief  读取并校验一个参数槽（支持当前版本、v2 与 v1 迁移）
 * @param  address 槽起始地址（512 B 页首）
 * @param  out     校验成功时的记录副本
 * @retval true=记录合法，false=空白/损坏/未知版本
@@ -259,6 +304,11 @@ static bool param_slot_read(uint32_t address, param_record_t *out)
     if (layout == PARAM_LAYOUT_LEGACY)
     {
         return param_slot_read_legacy(address, out);
+    }
+
+    if (layout == PARAM_LAYOUT_V2)
+    {
+        return param_slot_read_v2(address, out);
     }
 
     if (layout != PARAM_LAYOUT_CURRENT)
@@ -353,7 +403,7 @@ param_status_t param_load(void)
     bool second_valid;
     uint32_t chosen_addr;
 
-    s_loaded_legacy = false;
+    s_loaded_version = 0U;
 
     if (!valid_a && !valid_b)
     {
@@ -402,7 +452,21 @@ param_status_t param_load(void)
     s_param = s_record.value;
     s_active_slot = chosen_addr;
     s_sequence = s_record.sequence;
-    s_loaded_legacy = (param_layout_of((const param_record_t *)chosen_addr) == PARAM_LAYOUT_LEGACY);
+
+    switch (param_layout_of((const param_record_t *)chosen_addr))
+    {
+        case PARAM_LAYOUT_LEGACY:
+            s_loaded_version = 1U;
+            break;
+
+        case PARAM_LAYOUT_V2:
+            s_loaded_version = 2U;
+            break;
+
+        default:
+            s_loaded_version = 0U;
+            break;
+    }
 
     return PARAM_OK;
 }
@@ -422,12 +486,21 @@ param_status_t param_init(void)
     status = param_load();
     if (status == PARAM_OK)
     {
-        rt_kprintf("param: loaded slot %c, seq=%u%s\r\n",
-                   (s_active_slot == PARAM_SLOT_A_ADDR) ? 'A' : 'B',
-                   (unsigned int)s_sequence,
-                   s_loaded_legacy ? " (v1)" : "");
+        if (s_loaded_version == 0U)
+        {
+            rt_kprintf("param: loaded slot %c, seq=%u\r\n",
+                       (s_active_slot == PARAM_SLOT_A_ADDR) ? 'A' : 'B',
+                       (unsigned int)s_sequence);
+        }
+        else
+        {
+            rt_kprintf("param: loaded slot %c, seq=%u (v%u)\r\n",
+                       (s_active_slot == PARAM_SLOT_A_ADDR) ? 'A' : 'B',
+                       (unsigned int)s_sequence,
+                       (unsigned int)s_loaded_version);
+        }
 
-        if (s_loaded_legacy)
+        if (s_loaded_version != 0U)
         {
             status = param_save();
             if (status == PARAM_OK)
@@ -441,7 +514,7 @@ param_status_t param_init(void)
                            (int)status);
             }
 
-            s_loaded_legacy = false;
+            s_loaded_version = 0U;
         }
 
         return PARAM_OK;

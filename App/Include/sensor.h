@@ -65,10 +65,10 @@ typedef struct
 */
 typedef struct
 {
-    int32_t raw;                                            /**< 原始值（24 位补码符号扩展） */
-    int32_t pressure;                                       /**< 压力，0.01 MPa；未标定时为 0 */
+    int32_t raw;                                            /**< 原始值（24 位补码符号扩展；HX710B 后端已滤波） */
+    int32_t pressure;                                       /**< 压力，0.01 MPa（已减 P98 零点）；未标定时为 0 */
     bool    calibrated;                                     /**< 标定有效且已换算 */
-    bool    saturated;                                      /**< 超出标定范围，已夹紧到端点 */
+    bool    saturated;                                      /**< 原始值超出三点标定跨度，压力按斜率外推 */
 } sensor_value_t;
 
 /**
@@ -111,9 +111,10 @@ sensor_status_t sensor_read(sensor_value_t *value, const dps_param_t *param, uin
 
 /**
 * @brief  取最近一次原始值（标定采样用）
-* @param  raw 输出：原始值
+* @param  raw 输出：原始值（HX710B 后端返回的是滑窗滤波后的值）
 * @retval SENSOR_OK / SENSOR_ERR_NO_SAMPLE（未采样或超过 SENSOR_RAW_STALE_MS 未更新）
 * @note   只读快照，不访问总线；可在菜单线程调用。
+*         因后端带 10 点滑窗滤波，标定点确认前应等待约 1 s 让窗口收敛到实际压力。
 */
 sensor_status_t sensor_get_last_raw(int32_t *raw);
 
@@ -134,12 +135,14 @@ bool sensor_calibration_valid_arrays(const int32_t raw[SENSOR_CAL_POINTS],
                                      const int32_t pressure[SENSOR_CAL_POINTS]);
 
 /**
-* @brief  按三点标定把原始值换算为压力（分段线性）
+* @brief  按三点标定把原始值换算为压力（分段线性，范围外按最近段斜率外推）
 * @param  raw        原始值
 * @param  param      参数工作副本
 * @param  calibrated 输出：标定是否有效（可为 NULL）
-* @param  saturated  输出：是否超出标定端点被夹紧（可为 NULL）
+* @param  saturated  输出：原始值是否超出三点标定跨度（已外推，可为 NULL）
 * @retval int32_t    压力，0.01 MPa；标定无效时返回 0
+* @note   本函数不减去 P98 零点；sensor_read() 才做零点平移。菜单 P98 采集零点时
+*         直接用本函数取得未平移的当前压力。
 */
 int32_t sensor_raw_to_pressure(int32_t raw, const dps_param_t *param,
                                bool *calibrated, bool *saturated);

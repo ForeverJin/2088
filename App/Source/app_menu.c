@@ -8,7 +8,7 @@
 * @attention
 * 交互状态机：
 *   NORMAL   --短按SET--> SELECT(P01) --UP/DOWN--> 选择其他参数
-*   SELECT   --短按CONFIRM--> EDIT（P8 例外：直接执行 param_save()）
+*   SELECT   --短按CONFIRM--> EDIT（P8 保存、P98 零点清零、P99 三点标定为动作项）
 *   EDIT     --UP/DOWN--> 增减 --短按CONFIRM--> 写回 RAM 并回 SELECT
 *   SELECT/EDIT --长按CONFIRM(1s)--> NORMAL
 *   EDIT     --短按SET--> 放弃修改回 SELECT
@@ -16,6 +16,7 @@
 *
 * 菜单线程是参数 RAM 的唯一写者；测量线程只读参数。
 * 编辑确认只更新运行值，P8（选择态确认）才把全部参数写入 Flash。
+* 动作项例外：P8 保存、P98 零点清零、P99 标定完成都会立即写入 Flash。
 *
 **************************************************************************************************
 * @attention
@@ -49,6 +50,7 @@
 
 #define MENU_ITEM_FLAG_ACTION           (0x01U)     /* P8：命令项，不进入编辑 */
 #define MENU_ITEM_FLAG_CALIBRATION      (0x02U)     /* P99：三点标定入口 */
+#define MENU_ITEM_FLAG_ZERO             (0x04U)     /* P98：零点清零，不进入编辑 */
 #define MENU_ITEM_OFFSET_NONE           (0xFFFFU)
 
 /* 标定压力编辑：0.01 MPa 单位。按住连发超过阈值后步长从 0.10 提升到 1.00 MPa，
@@ -98,7 +100,10 @@ typedef enum
 #define MENU_CALIBRATION_ITEM(p) \
     { (uint8_t)(p), MENU_ITEM_OFFSET_NONE, 0, 0, 1, 0U, MENU_ITEM_FLAG_CALIBRATION }
 
-/* P1~P18 顺序排列；P8 为保存命令；P99 为三点标定入口（说明书之外的工程约定） */
+#define MENU_ZERO_ITEM(p) \
+    { (uint8_t)(p), MENU_ITEM_OFFSET_NONE, 0, 0, 1, 0U, MENU_ITEM_FLAG_ZERO }
+
+/* P1~P18 顺序排列；P8 为保存命令；P98 为零点清零、P99 为三点标定入口（说明书之外的工程约定） */
 static const menu_item_t s_menu_items[] =
 {
     MENU_ITEM(1U,  detect1_sensitivity,     0, 9999, 1,  0U),   /* 比例参数；P9=1 时 kg */
@@ -119,6 +124,7 @@ static const menu_item_t s_menu_items[] =
     MENU_ITEM(16U, limit_pressure,          0, 9999, 10, 2U),   /* 0.01 MPa，0=关闭 */
     MENU_ITEM(17U, filter_time,             0, 999,  1,  0U),   /* ×20 ms */
     MENU_ITEM(18U, relay_polarity,          0, 1,    1,  0U),   /* 0=常闭 1=常开 */
+    MENU_ZERO_ITEM(98U),                                        /* 零点清零：采集当前压力存为 DIFF */
     MENU_CALIBRATION_ITEM(99U),                                 /* 三点标定：编辑压力 + 采样 ADC */
 };
 
@@ -178,6 +184,7 @@ static void menu_handle_up_down(int32_t direction, bool log);
 static void menu_confirm_short(void);
 static void menu_confirm_long(void);
 static void menu_do_save(void);
+static void menu_do_zero(void);
 static void menu_show_select(void);
 static void menu_show_edit(bool on);
 static void menu_show_normal(void);
@@ -396,6 +403,8 @@ static void menu_cal_confirm(void)
         param->cal_raw[i] = s_cal_raw[i];
         param->cal_pressure[i] = s_cal_pressure[i];
     }
+    /* 新标定生效后旧零点失效，一并清零，避免与新标定叠加 */
+    param->zero_offset = 0;
     rt_hw_interrupt_enable(level);
 
     rt_kprintf("menu: calibration complete, saving\r\n");
@@ -526,7 +535,11 @@ static void menu_confirm_short(void)
 
     if (s_state == MENU_STATE_SELECT)
     {
-        if ((s_menu_items[s_index].flags & MENU_ITEM_FLAG_CALIBRATION) != 0U)
+        if ((s_menu_items[s_index].flags & MENU_ITEM_FLAG_ZERO) != 0U)
+        {
+            menu_do_zero();
+        }
+        else if ((s_menu_items[s_index].flags & MENU_ITEM_FLAG_CALIBRATION) != 0U)
         {
             menu_enter_cal();
         }
@@ -648,6 +661,50 @@ static void menu_do_save(void)
     else
     {
         rt_kprintf("menu: param save failed %d\r\n", (int)status);
+        menu_show_code(false, (int)status);
+    }
+}
+
+/**
+* @brief  执行零点清零（P98）：采集当前压力存为 DIFF 并立即保存
+* @retval 无
+* @note   与量产参考工程的“密码 20/25 清零”等效：DIFF = 当前换算压力，
+*         该值不减去旧零点。未标定显示 E-4，采样超时显示 E-3，保存失败沿用 E-1/E-2。
+*/
+static void menu_do_zero(void)
+{
+    dps_param_t *param = param_get();
+    int32_t raw;
+    int32_t pressure;
+    param_status_t status;
+
+    if (!sensor_calibration_valid(param))
+    {
+        rt_kprintf("menu: zero failed, not calibrated\r\n");
+        menu_show_code(false, 4);
+        return;
+    }
+
+    if (sensor_get_last_raw(&raw) != SENSOR_OK)
+    {
+        rt_kprintf("menu: zero failed, no sample\r\n");
+        menu_show_code(false, 3);
+        return;
+    }
+
+    /* 未减旧零点的当前压力（参考工程 DIFF = CalPressur(AD)） */
+    pressure = sensor_raw_to_pressure(raw, param, RT_NULL, RT_NULL);
+    param->zero_offset = pressure;
+    rt_kprintf("menu: zero offset=%d\r\n", (int)pressure);
+
+    status = param_save();
+    if (status == PARAM_OK)
+    {
+        menu_show_code(true, 0);
+    }
+    else
+    {
+        rt_kprintf("menu: zero save failed %d\r\n", (int)status);
         menu_show_code(false, (int)status);
     }
 }

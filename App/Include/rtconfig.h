@@ -50,6 +50,11 @@
 // <c1>线程栈溢出检测
 //#define RT_USING_OVERFLOW_CHECK
 // </c>
+// <c1>ADC 原始值显示（临时调试）
+// <i>1：数码管显示 HX710B 原始值的后 4 位（十进制，含前导 0），参数菜单线程不启动
+// <i>0：正常固件（数码管显示压力/重量，菜单可用）
+#define DPS_USING_ADC_RAW_DISPLAY 0
+// </c>
 // </h>
 
 // <h>钩子函数配置
@@ -116,7 +121,13 @@
 // <c1>调试输出走SEGGER RTT（J-Link读取）
 // <i>1：系统日志/调试/故障打印全部走RTT通道0（需要接J-Link才看得到）
 // <i>0：RTT整体编译剔除，无任何控制台输出，镜像最小
-#define DPS_USING_RTT             0
+#define DPS_USING_RTT             1
+// </c>
+// <c1>日志线程（app_log.c）
+// <i>1：编译日志线程，每秒向RTT通道0打印一行状态；还要求 DPS_USING_RTT=1 才会真正创建线程
+// <i>0：日志线程整体剔除（模块退化为空实现，不占栈）
+// <i>运行期可用RTT下行命令 "log on"/"log off" 开关
+#define DPS_USING_LOG             1
 // </c>
 // </h>
 

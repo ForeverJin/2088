@@ -75,7 +75,8 @@ static bool hx710b_wait_ready(uint32_t timeout_ms)
 * @brief  产生一个 SCK 脉冲并采样 DOUT
 * @param  sample true=在本脉冲采样数据位，false=只发时钟
 * @retval 采样到的数据位（sample=false 时恒为 0）
-* @note   HX710 在 SCK 上升沿移出数据，因此先拉高、延时、再读 DOUT、再拉低。
+* @note   时序与量产参考工程（参考/Core/Src/HX710B.c）一致：SCK 拉高后数据移位，
+*         拉低后再采样，此时 DOUT 已稳定。半周期仍用 rt_hw_us_delay()。
 */
 static uint32_t hx710b_clock_pulse(bool sample)
 {
@@ -84,13 +85,13 @@ static uint32_t hx710b_clock_pulse(bool sample)
     std_gpio_set_pin(DPS_HX710B_SCK_PORT, DPS_HX710B_SCK_PIN);
     rt_hw_us_delay(HX710B_SCK_HALF_US);
 
+    std_gpio_reset_pin(DPS_HX710B_SCK_PORT, DPS_HX710B_SCK_PIN);
+    rt_hw_us_delay(HX710B_SCK_HALF_US);
+
     if (sample)
     {
         bit = std_gpio_get_input_pin(DPS_HX710B_DOUT_PORT, DPS_HX710B_DOUT_PIN) ? 1U : 0U;
     }
-
-    std_gpio_reset_pin(DPS_HX710B_SCK_PORT, DPS_HX710B_SCK_PIN);
-    rt_hw_us_delay(HX710B_SCK_HALF_US);
 
     return bit;
 }

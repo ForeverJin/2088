@@ -25,6 +25,7 @@
 #include "param.h"
 #include "app_measure.h"
 #include "app_alarm.h"
+#include "app_log.h"
 #include "app_menu.h"
 /*-------------------------------------------defines--------------------------------------------*/
 /* 测量线程参数（无堆静态线程模式：TCB+栈都是静态数组，不能用 rt_thread_create） */
@@ -32,10 +33,10 @@
 #define APP_THREAD_PRIORITY      (20)                    /* 低于菜单(15)/主线程(10)，高于idle */
 #define APP_THREAD_TIMESLICE     (10)
 #define APP_SAMPLE_PERIOD_MS     (APP_MEASURE_PERIOD_MS) /* 采样周期：HX710B 10Hz 型号 */
-#define APP_LOG_PERIOD_COUNT     (10U)                   /* 每 10 次采样打印一次（约 1s） */
 /*-------------------------------------------variables-------------------------------------------*/
 static struct rt_thread app_thread;                      /* 测量线程控制块 */
 static rt_uint8_t app_stack[APP_THREAD_STACK_SIZE];      /* 测量线程静态栈 */
+
 /*-------------------------------------------functions------------------------------------------*/
 /**
 * @brief  空闲线程钩子：喂独立看门狗
@@ -56,13 +57,13 @@ static void idle_hook_feed_iwdg(void)
 *         “最近原始值”快照，因此不需要互斥量。
 *         处理链：sensor_read → app_measure_update（P17 滤波 / P9 换算）→ app_alarm_update
 *         （E.1～E.5、继电器、指示灯）→ app_menu_set_normal_value。
-*         未标定或读超时时显示 "----"（valid=false），日志每秒一次便于现场排查。
+*         周期性状态输出由日志线程（app_log.c）负责，本线程只在报警跳变时打印，
+*         避免同一个信息每秒被打印两遍。
 */
 static void app_thread_entry(void *parameter)
 {
     sensor_value_t sample = { 0, 0, false, false };
     app_measure_t meas;
-    uint32_t count = 0U;
 
     (void)parameter;
 
@@ -78,28 +79,25 @@ static void app_thread_entry(void *parameter)
         }
 
         app_alarm_update(&meas, param_get());
-        app_menu_set_normal_value(meas.value, meas.decimals, meas.valid);
 
-        if (++count >= APP_LOG_PERIOD_COUNT)
+#if DPS_USING_ADC_RAW_DISPLAY
+        /* 临时诊断：数码管显示 ADC 原始值的后 4 位（十进制，含前导 0，负数取绝对值）。
+         * 用于手动加压时直接观察原始码变化；此模式下不启动参数菜单线程（见 main()）。 */
         {
-            count = 0U;
+            uint32_t magnitude = (meas.raw < 0) ? (uint32_t)(-meas.raw) : (uint32_t)meas.raw;
+            uint8_t digits[4];
+            uint8_t i;
 
-            if (meas.valid)
+            for (i = 0U; i < 4U; i++)
             {
-                rt_kprintf("app: raw=%d pressure=%d.%02d value=%d.%02d mode=%d alarm=%d\r\n",
-                           (int)sample.raw,
-                           (int)(meas.pressure / 100),
-                           (int)(meas.pressure % 100),
-                           (int)(meas.value / 100),
-                           (int)(meas.value % 100),
-                           (int)param_get()->display_mode,
-                           (int)app_alarm_display_code());
+                digits[3U - i] = (uint8_t)(magnitude % 10U);
+                magnitude /= 10U;
             }
-            else
-            {
-                rt_kprintf("app: sensor invalid (timeout or uncalibrated)\r\n");
-            }
+            bsp_seg_show_digits(digits, 0U);
         }
+#else
+        app_menu_set_normal_value(meas.value, meas.decimals, meas.valid);
+#endif
 
         rt_thread_mdelay(APP_SAMPLE_PERIOD_MS);
     }
@@ -159,13 +157,23 @@ int main(void)
      * 必须在 param_init() 之后（读取 P18）、测量线程启动之前调用。 */
     app_alarm_init();
 
-    /* 参数菜单线程：扫描四个按键并驱动数码管，必须在按键/数码管/参数之后启动 */
+#if !DPS_USING_ADC_RAW_DISPLAY
+    /* 参数菜单线程：扫描四个按键并驱动数码管，必须在按键/数码管/参数之后启动。
+     * ADC 原始值显示模式下数码管由测量线程独占，不启动菜单线程。 */
     if (app_menu_init() != RT_EOK)
     {
         rt_kprintf("!!! menu thread init failed\r\n");
     }
+#endif
 
-    rt_kprintf("board: relay/keys/seg/sensor/param/menu/alarm initialized\r\n");
+    /* 日志线程：每秒向 RTT 打印一行状态，支持运行期 "log on"/"log off"。
+     * DPS_USING_LOG=0 或 DPS_USING_RTT=0 时直接返回，不创建线程。 */
+    if (app_log_init() != RT_EOK)
+    {
+        rt_kprintf("!!! log thread init failed\r\n");
+    }
+
+    rt_kprintf("board: relay/keys/seg/sensor/param/menu/alarm/log initialized\r\n");
 
     /* 创建并启动测量线程（静态线程，无堆模式） */
     err = rt_thread_init(&app_thread, "measure",

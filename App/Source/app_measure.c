@@ -22,6 +22,7 @@
 
 /*------------------------------------------includes--------------------------------------------*/
 #include <rtthread.h>
+#include <rthw.h>
 #include "app_measure.h"
 
 /*-------------------------------------------defines--------------------------------------------*/
@@ -33,8 +34,42 @@
 /*-------------------------------------------variables------------------------------------------*/
 static int32_t s_filter_q16 = 0;                    /* 滤波状态（Q16，单位 0.01 MPa） */
 static bool    s_filter_valid = false;              /* 是否已建立滤波状态 */
+static app_measure_t s_last_measure;                /* 最近一次处理结果（供日志线程读取） */
 
 /*-------------------------------------------functions------------------------------------------*/
+/**
+* @brief  发布处理结果快照
+* @param  result 本次结果
+* @retval 无
+* @note   关中断整体拷贝，避免日志线程读到半新半旧的字段；临界区内只有一次结构体赋值。
+*/
+static void measure_publish(const app_measure_t *result)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+
+    s_last_measure = *result;
+
+    rt_hw_interrupt_enable(level);
+}
+
+/**
+* @brief  取最近一次处理结果
+* @param  out 输出结果
+* @retval 无
+*/
+void app_measure_snapshot(app_measure_t *out)
+{
+    rt_base_t level;
+
+    if (out == RT_NULL)
+    {
+        return;
+    }
+
+    level = rt_hw_interrupt_disable();
+    *out = s_last_measure;
+    rt_hw_interrupt_enable(level);
+}
 /**
 * @brief  计算当前 P17 对应的一阶低通系数
 * @param  param 参数工作副本
@@ -72,6 +107,22 @@ void app_measure_reset(void)
 }
 
 /**
+* @brief  填充一次无效结果
+* @param  out       输出结果
+* @param  saturated 是否饱和
+* @retval 无
+*/
+static void measure_fill_invalid(app_measure_t *out, bool saturated)
+{
+    out->pressure = 0;
+    out->value = 0;
+    out->raw = 0;
+    out->decimals = (uint8_t)APP_MEASURE_DECIMALS;
+    out->valid = false;
+    out->saturated = saturated;
+}
+
+/**
 * @brief  生成一次无效结果
 * @param  out 输出结果
 * @retval 无
@@ -85,12 +136,8 @@ void app_measure_mark_invalid(app_measure_t *out)
 
     /* 断开期间不复用旧滤波状态：重新连上时从第一个有效采样起步，避免长时间拖尾 */
     app_measure_reset();
-
-    out->pressure = 0;
-    out->value = 0;
-    out->decimals = (uint8_t)APP_MEASURE_DECIMALS;
-    out->valid = false;
-    out->saturated = false;
+    measure_fill_invalid(out, false);
+    measure_publish(out);
 }
 
 /**
@@ -115,8 +162,9 @@ void app_measure_update(const sensor_value_t *sample, const dps_param_t *param, 
     if (!sample->calibrated)
     {
         app_measure_reset();
-        app_measure_mark_invalid(out);
-        out->saturated = sample->saturated;
+        measure_fill_invalid(out, sample->saturated);
+        out->raw = sample->raw;
+        measure_publish(out);
         return;
     }
 
@@ -172,6 +220,9 @@ void app_measure_update(const sensor_value_t *sample, const dps_param_t *param, 
     out->decimals = (uint8_t)APP_MEASURE_DECIMALS;
     out->valid = true;
     out->saturated = sample->saturated;
+    out->raw = sample->raw;
+
+    measure_publish(out);
 }
 
 /**

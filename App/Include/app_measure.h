@@ -64,9 +64,10 @@ typedef struct
 {
     int32_t pressure;                               /**< 滤波后压力，0.01 MPa */
     int32_t value;                                  /**< 当前工程量：0.01 MPa 或 0.01 t */
+    int32_t raw;                                    /**< 本次采样的 ADC 原始值（日志用） */
     uint8_t decimals;                               /**< 显示小数位（APP_MEASURE_DECIMALS） */
     bool    valid;                                  /**< 采样成功且标定有效 */
-    bool    saturated;                              /**< 超出标定范围被夹紧 */
+    bool    saturated;                              /**< 原始值超出标定跨度（压力已外推） */
 } app_measure_t;
 
 /*-------------------------------------------functions------------------------------------------*/
@@ -102,6 +103,14 @@ void app_measure_update(const sensor_value_t *sample, const dps_param_t *param, 
 * @retval int32_t 阈值（0.01 MPa 或 0.01 t）；≤0 表示该检测通道关闭
 */
 int32_t app_measure_sensitivity(int32_t sens, const dps_param_t *param);
+
+/**
+* @brief  取最近一次处理结果（日志线程用）
+* @param  out 输出结果（非空）
+* @retval 无
+* @note   关中断整体拷贝，可在测量线程之外的线程调用；尚未处理过任何采样时为全 0、valid=false。
+*/
+void app_measure_snapshot(app_measure_t *out);
 
 /**
 * @brief  压力换算为重量

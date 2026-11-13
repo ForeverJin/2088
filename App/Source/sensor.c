@@ -6,10 +6,13 @@
 *
 **************************************************************************************************
 * @attention
-* 换算公式（分段线性，原始值允许随压力上升或下降）：
+* 换算公式（分段线性，原始值允许随压力上升或下降，与量产参考工程一致）：
 *   第 0 段：P = p0 + (raw - r0) * (p1 - p0) / (r1 - r0)
 *   第 1 段：P = p1 + (raw - r1) * (p2 - p1) / (r2 - r1)
-*   raw 低于 r0 / 高于 r2 时夹紧到 p0 / p2 并置 saturated。
+*   raw 低于 r0 / 高于 r2 时不夹紧，用最近一段的斜率外推，并把 saturated 置 1
+*   （saturated 仅表示“已超出三点标定跨度”，供日志观察，不改变压力值）。
+*   除法按带符号四舍五入取整（对应参考工程 CalPressur 的取整方式）。
+*   sensor_read() 在换算结果上再减去 param->zero_offset（P98 零点，单位 0.01 MPa）。
 * 原始差值最大约 2^23、压力差最大 9999，乘积超出 32 位，必须用 int64_t 中间量。
 *
 * 并发：sensor_read() 只由测量线程调用；最近原始值用关中断快照，菜单线程只读。
@@ -163,6 +166,13 @@ sensor_status_t sensor_read(sensor_value_t *value, const dps_param_t *param, uin
     value->raw = raw;
     value->pressure = sensor_raw_to_pressure(raw, param, &value->calibrated, &value->saturated);
 
+    /* P98 零点：换算结果整体平移（参考工程 CalPressur - DIFF）。
+     * zero_offset 是单个 int32，Cortex-M0+ 上读写原子，无需额外临界区。 */
+    if (value->calibrated)
+    {
+        value->pressure -= param->zero_offset;
+    }
+
     return SENSOR_OK;
 }
 
@@ -225,12 +235,44 @@ bool sensor_calibration_valid(const dps_param_t *param)
 }
 
 /**
-* @brief  按三点标定把原始值换算为压力（分段线性）
+* @brief  带符号四舍五入的整数除法（分母可为负）
+* @param  numerator   分子
+* @param  denominator 分母（非 0）
+* @retval int32_t 商；.5 向远离 0 的方向取整
+* @note   对应参考工程 CalPressur() 的取整方式，先把分母取正，避免负数除法的方向歧义。
+*/
+static int32_t sensor_round_div(int64_t numerator, int32_t denominator)
+{
+    int64_t den = (int64_t)denominator;
+
+    if (den == 0)
+    {
+        return 0;
+    }
+
+    if (den < 0)
+    {
+        numerator = -numerator;
+        den = -den;
+    }
+
+    if (numerator >= 0)
+    {
+        return (int32_t)((numerator + (den / 2)) / den);
+    }
+
+    return (int32_t)((numerator - (den / 2)) / den);
+}
+
+/**
+* @brief  按三点标定把原始值换算为压力（分段线性，范围外按最近段斜率外推）
 * @param  raw        原始值
 * @param  param      参数工作副本
 * @param  calibrated 输出：标定是否有效（可为 NULL）
-* @param  saturated  输出：是否被夹紧（可为 NULL）
+* @param  saturated  输出：原始值是否超出三点标定跨度（已外推，可为 NULL）
 * @retval int32_t    压力，0.01 MPa；标定无效时返回 0
+* @note   不再把越界值夹紧到端点，与量产参考工程 CalPressur() 的外推行为一致。
+*         越界时 saturated 置 true，仅用于日志观察。
 */
 int32_t sensor_raw_to_pressure(int32_t raw, const dps_param_t *param,
                                bool *calibrated, bool *saturated)
@@ -271,23 +313,14 @@ int32_t sensor_raw_to_pressure(int32_t raw, const dps_param_t *param,
 
     rising = (r[1] > r[0]);
 
-    /* 超出标定范围：夹紧到端点。等于端点不算饱和。 */
-    if ((rising && (raw < r[0])) || (!rising && (raw > r[0])))
+    /* 超出三点标定跨度：只置饱和标志，压力仍按最近一段斜率外推（参考工程行为） */
+    if ((rising && ((raw < r[0]) || (raw > r[2]))) ||
+        (!rising && ((raw > r[0]) || (raw < r[2]))))
     {
         if (saturated != RT_NULL)
         {
             *saturated = true;
         }
-        return p[0];
-    }
-
-    if ((rising && (raw > r[2])) || (!rising && (raw < r[2])))
-    {
-        if (saturated != RT_NULL)
-        {
-            *saturated = true;
-        }
-        return p[2];
     }
 
     if (raw == r[0])
@@ -299,22 +332,13 @@ int32_t sensor_raw_to_pressure(int32_t raw, const dps_param_t *param,
         return p[2];
     }
 
-    /* 选择 raw 所在的段：上升取 raw<r1 为第 0 段；下降取 raw>r1 为第 0 段 */
+    /* 选择 raw 所在的段：上升取 raw<r1 为第 0 段；下降取 raw>r1 为第 0 段。
+     * 越界时同样落到最近的一段，从而按该段斜率外推。 */
     seg = (rising ? (raw < r[1]) : (raw > r[1])) ? 0U : 1U;
 
     numerator = (int64_t)(raw - r[seg]) * (int64_t)(p[seg + 1U] - p[seg]);
     denominator = r[seg + 1U] - r[seg];
-    pressure = p[seg] + (int32_t)(numerator / (int64_t)denominator);
-
-    /* 理论上段内插值不会越界；此处兜底，避免异常数据传到显示层 */
-    if (pressure < 0)
-    {
-        pressure = 0;
-    }
-    if (pressure > SENSOR_PRESSURE_MAX)
-    {
-        pressure = SENSOR_PRESSURE_MAX;
-    }
+    pressure = p[seg] + sensor_round_div(numerator, denominator);
 
     return pressure;
 }
