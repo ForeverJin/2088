@@ -81,6 +81,9 @@ static const uint8_t seg_font[10] =
 /* 菜单/报警需要的字母段码 */
 #define SEG_PATTERN_P                   (0x73U)     /* a b e f g：参数编号 P */
 #define SEG_PATTERN_E                   (0x79U)     /* a d e f g：报警/错误 E */
+#define SEG_PATTERN_A                   (0x77U)     /* a b c e f g：标定点 A */
+#define SEG_PATTERN_B                   (0x7CU)     /* c d e f g：标定点 B */
+#define SEG_PATTERN_C                   (0x39U)     /* a d e f：标定点 C */
 
 /* 显示缓存：每位的段码 + 小数点掩码，由写者关中断整体更新 */
 static volatile uint8_t seg_buffer[4];
@@ -154,7 +157,7 @@ static void seg_commit(const uint8_t patterns[4], uint8_t dp_mask)
 
 /**
 * @brief  把 ASCII 字符转换成段码
-* @param  ch 字符：0~9、P/p、E/e、-、空格；其他字符按消隐处理
+* @param  ch 字符：0~9、P/p、E/e、A/a、B/b、C/c、-、空格；其他字符按消隐处理
 * @retval uint8_t 段码，bit 置 1 表示该段点亮
 */
 static uint8_t seg_char_pattern(char ch)
@@ -173,6 +176,18 @@ static uint8_t seg_char_pattern(char ch)
         case 'E':
         case 'e':
             return SEG_PATTERN_E;
+
+        case 'A':
+        case 'a':
+            return SEG_PATTERN_A;
+
+        case 'B':
+        case 'b':
+            return SEG_PATTERN_B;
+
+        case 'C':
+        case 'c':
+            return SEG_PATTERN_C;
 
         case '-':
             return SEG_PATTERN_DASH;
@@ -352,27 +367,22 @@ void bsp_seg_show_number(int32_t value)
 }
 
 /**
-* @brief  按固定小数位显示非负数（整数部分至少保留一位 0）
+* @brief  按固定小数位把数值格式化为 4 位数字与小数点掩码
 * @param  value    显示值，已按 10^decimals 放大；范围 0 ~ 9999
 * @param  decimals 小数位数 0~3
-* @retval 无
-* @note   与 bsp_seg_show_number_dp 的区别：不做前导零消隐，整数部分不足时补一位 0，
-*         因此 24/decimals=2 显示 "0.24"、240 显示 "2.40"、2400 显示 "24.00"。
-*         负值或超出 4 位可表示范围时显示 "----"，由调用方自行夹紧。
+* @param  digits   输出：4 位数字，BSP_SEG_BLANK_DIGIT 表示空位
+* @param  dp_mask  输出：小数点掩码
+* @retval true=格式化成功；false=参数越界或整数部分超出 4 位
 */
-void bsp_seg_show_number_fixed(int32_t value, uint8_t decimals)
+static bool seg_format_fixed(int32_t value, uint8_t decimals, uint8_t digits[4], uint8_t *dp_mask)
 {
-    uint8_t digits[4];
     uint8_t i;
     uint8_t low_pos;
     uint32_t magnitude;
 
-    if ((value < 0) || (value > 9999) || (decimals > 3U))
+    if ((value < 0) || (value > 9999) || (decimals > 3U) || (dp_mask == RT_NULL))
     {
-        const uint8_t dashes[4] = { BSP_SEG_DASH_DIGIT, BSP_SEG_DASH_DIGIT,
-                                    BSP_SEG_DASH_DIGIT, BSP_SEG_DASH_DIGIT };
-        bsp_seg_show_digits(dashes, 0U);
-        return;
+        return false;
     }
 
     magnitude = (uint32_t)value;
@@ -402,14 +412,104 @@ void bsp_seg_show_number_fixed(int32_t value, uint8_t decimals)
 
     if (magnitude > 0U)
     {
+        return false;
+    }
+
+    /* 小数点落在整数部分最低位的右侧 */
+    *dp_mask = (decimals > 0U) ? (uint8_t)(1U << low_pos) : 0U;
+
+    return true;
+}
+
+/**
+* @brief  按固定小数位显示非负数，并可消隐指定显示位
+* @param  value    显示值，已按 10^decimals 放大；范围 0 ~ 9999
+* @param  decimals 小数位数 0~3
+* @param  blank_mask 消隐掩码，bit0~bit3 对应显示位 0~3；置位的位不显示
+* @retval 无
+* @note   供标定页做“选中位闪烁”使用；小数点掩码保持原值，消隐数字时小数点仍可见。
+*         负值或超出 4 位可表示范围时显示 "----"。
+*/
+void bsp_seg_show_number_fixed_mask(int32_t value, uint8_t decimals, uint8_t blank_mask)
+{
+    uint8_t digits[4];
+    uint8_t dp_mask;
+    uint8_t i;
+
+    if (!seg_format_fixed(value, decimals, digits, &dp_mask))
+    {
         const uint8_t dashes[4] = { BSP_SEG_DASH_DIGIT, BSP_SEG_DASH_DIGIT,
                                     BSP_SEG_DASH_DIGIT, BSP_SEG_DASH_DIGIT };
         bsp_seg_show_digits(dashes, 0U);
         return;
     }
 
-    /* 小数点落在整数部分最低位的右侧 */
-    bsp_seg_show_digits(digits, (decimals > 0U) ? (uint8_t)(1U << low_pos) : 0U);
+    for (i = 0U; i < 4U; i++)
+    {
+        if ((blank_mask & (uint8_t)(1U << i)) != 0U)
+        {
+            digits[i] = BSP_SEG_BLANK_DIGIT;
+        }
+    }
+
+    bsp_seg_show_digits(digits, dp_mask);
+}
+
+/**
+* @brief  按固定小数位显示非负数，并让指定显示位闪烁
+* @param  value    显示值，已按 10^decimals 放大；范围 0 ~ 9999
+* @param  decimals 小数位数 0~3
+* @param  digit    闪烁位，0~3（0=最左位，3=最右位）
+* @param  blink_on true=显示该位；false=消隐该位
+* @retval 无
+* @note   供参数页/标定页选位编辑使用。选中位当前为空（前导零被消隐）时，
+*         blink_on 用 0 显示该位，保证操作员能看到当前选中的位置；
+*         选中位有数字时正常显示/消隐。小数点掩码保持原值。
+*/
+void bsp_seg_show_number_fixed_edit(int32_t value, uint8_t decimals, uint8_t digit, bool blink_on)
+{
+    uint8_t digits[4];
+    uint8_t dp_mask;
+
+    if (!seg_format_fixed(value, decimals, digits, &dp_mask))
+    {
+        const uint8_t dashes[4] = { BSP_SEG_DASH_DIGIT, BSP_SEG_DASH_DIGIT,
+                                    BSP_SEG_DASH_DIGIT, BSP_SEG_DASH_DIGIT };
+        bsp_seg_show_digits(dashes, 0U);
+        return;
+    }
+
+    digit &= 0x03U;
+
+    if (blink_on)
+    {
+        if (digits[digit] == BSP_SEG_BLANK_DIGIT)
+        {
+            digits[digit] = 0U;         /* 空白高位补 0，保证选中位可见 */
+        }
+    }
+    else
+    {
+        digits[digit] = BSP_SEG_BLANK_DIGIT;
+        /* 小数点落在该位时一并消隐，避免消隐相只剩一个悬空的小数点 */
+        dp_mask = (uint8_t)(dp_mask & (uint8_t)~(1U << digit));
+    }
+
+    bsp_seg_show_digits(digits, dp_mask);
+}
+
+/**
+* @brief  按固定小数位显示非负数（整数部分至少保留一位 0）
+* @param  value    显示值，已按 10^decimals 放大；范围 0 ~ 9999
+* @param  decimals 小数位数 0~3
+* @retval 无
+* @note   与 bsp_seg_show_number_dp 的区别：不做前导零消隐，整数部分不足时补一位 0，
+*         因此 24/decimals=2 显示 "0.24"、240 显示 "2.40"、2400 显示 "24.00"。
+*         负值或超出 4 位可表示范围时显示 "----"，由调用方自行夹紧。
+*/
+void bsp_seg_show_number_fixed(int32_t value, uint8_t decimals)
+{
+    bsp_seg_show_number_fixed_mask(value, decimals, 0U);
 }
 
 /**
@@ -449,9 +549,9 @@ void bsp_seg_show_digits(const uint8_t digits[4], uint8_t dp_mask)
 }
 
 /**
-* @brief  显示四位 ASCII 文本（用于菜单参数编号、保存结果等）
+* @brief  显示四位 ASCII 文本（用于菜单参数编号、标定点字母、保存结果等）
 * @param  text 恰好 4 个字符，不需要以 '\0' 结尾；
-*              支持 0~9、P/p、E/e、-、空格，其他字符消隐
+*              支持 0~9、P/p、E/e、A/a、B/b、C/c、-、空格，其他字符消隐
 * @param  dp_mask 小数点掩码，bit0~bit3 对应第 0~3 位
 * @retval 无
 */

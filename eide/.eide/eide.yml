@@ -27,6 +27,7 @@ virtualFolder:
         - path: ../App/Source/app_menu.c
         - path: ../App/Source/app_measure.c
         - path: ../App/Source/app_alarm.c
+        - path: ../App/Source/app_log.c
       folders: []
     - name: STDLib
       files:

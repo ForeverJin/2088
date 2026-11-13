@@ -6,9 +6,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Digital Pressure Switch** 的固件工程，目标器件 **CIU32F032x8**（CEC 华大，Cortex-M0+，无 FPU，64 KB Flash / 6 KB SRAM），内核 **RT-Thread Nano v4.1.1**，控制台为 **SEGGER RTT**。
 
-当前已实现：内核移植层、系统时钟、IWDG、SysTick 节拍、RTT 控制台、HardFault 打印、板级 I/O（继电器/光耦输入/指示灯/按键/四位数码管）、HX710B 压力 ADC 位操作驱动、传感器抽象层与三点标定压力换算、P1～P18 参数的 Flash 掉电保持、参数设置菜单、测量处理与检测/报警业务层（P17 滤波、P9 压力/重量换算、E.1～E.5、P18 继电器、指示灯）。
+当前已实现：内核移植层、系统时钟、IWDG、SysTick 节拍、RTT 控制台、HardFault 打印、板级 I/O（继电器/光耦输入/指示灯/按键/四位数码管）、HX710B 压力 ADC 位操作驱动、传感器抽象层与三点标定压力换算、P1～P18 参数的 Flash 掉电保持、参数设置菜单、测量处理与检测/报警业务层（P17 滤波、P9 压力/重量换算、E.1～E.5、P18 继电器、指示灯）、日志线程（周期状态输出，编译期与运行期双开关）。
 
-**尚未实现**：Modbus/RS485、日志线程。这些业务从这份基线增量开发。
+**尚未实现**：Modbus/RS485。这项业务从这份基线增量开发。
 
 资料位置（工程根同级目录，不是仓库内）：
 
@@ -59,7 +59,7 @@ cd "App/MDK"
 
 **测试**：工程没有测试框架，也没有自动化测试。验证方式是编译干净 + 在目标板上通过 RTT 观察行为（`DPS_USING_RTT=1` 编译后用 J-Link RTT Viewer / rtt 工具连通道 0）。
 
-**体积基线**（`DPS_USING_RTT=0`，实测）：`Code=18928 RO=1456 RW=236 ZI=3508`，约 20.1 KB Flash / 3.7 KB SRAM。明显偏离即为回归信号。
+**体积基线**（`DPS_USING_RTT=0`，实测）：`Code=19912 RO=1480 RW=236 ZI=3580`，约 20.9 KB Flash / 3.8 KB SRAM。明显偏离即为回归信号。
 
 ## 新增源文件的登记——最常见的链接错误
 
@@ -88,7 +88,7 @@ startup.s  →  SystemInit (Drivers/CMSIS/Device/system.c)  →  rtthread_startu
 3. `SysTick_Config(SystemCoreClock / RT_TICK_PER_SECOND)` —— 1 ms 节拍（`RT_TICK_PER_SECOND == 1000`）
 4. 控制台 / 堆初始化（仅当打开 `RT_USING_HEAP` 时才初始化堆）
 
-`main()` 的顺序同样是依赖顺序：喂狗钩子 → 复位原因 → `bsp_gpio_init()` → `bsp_key_init()` → `bsp_seg_init()` → `sensor_init(&sensor_hx710b_ops)` → `param_init()` → `app_alarm_init()`（按 P18 建立继电器初始状态）→ `app_menu_init()` → 测量线程。
+`main()` 的顺序同样是依赖顺序：喂狗钩子 → 复位原因 → `bsp_gpio_init()` → `bsp_key_init()` → `bsp_seg_init()` → `sensor_init(&sensor_hx710b_ops)` → `param_init()` → `app_alarm_init()`（按 P18 建立继电器初始状态）→ `app_menu_init()` → `app_log_init()` → 测量线程。
 
 时钟细节：AHB 与 APB 均不分频，因此 PCLK = 48 MHz。**LPUART1 是例外**——它的内核时钟是 RCH 经预分频（常用 /2 ≈ 24 MHz），而 UART1/UART2 直接使用 PCLK。两者的波特率配置不能互相照抄。
 
@@ -104,6 +104,7 @@ startup.s  →  SystemInit (Drivers/CMSIS/Device/system.c)  →  rtthread_startu
 | main | 10 | 384 B | — | 初始化 + 保活 |
 | 菜单 `menu` | 15 | 384 B | 10 ms | 扫描按键、驱动显示、编辑/保存参数 |
 | 测量 `measure` | 20 | 512 B | 100 ms | 读 HX710B、滤波/换算、报警判定、刷新正常显示 |
+| 日志 `log` | 25 | 384 B | 1 s | 周期状态行到 RTT；仅 `DPS_USING_LOG && DPS_USING_RTT` 时存在 |
 | idle | 最低 | 192 B | — | 喂狗钩子 |
 
 预算：每个 TCB 实测 120 B，每个线程栈 256–512 B 起步（一次 `rt_kprintf` 约占用 90–150 B 栈深）。`RT_MAIN_THREAD_STACK_SIZE` 已因初始化调用链从 256 提到 384，不要随意调回。
@@ -130,11 +131,14 @@ P1～P18 存放在 Flash 最后两页，应用 IROM 已收缩到 `0xFC00`：
 0x0800FE00 ~ 0x0800FFFF   参数槽 B（512 B 页）
 ```
 
-- 每次保存写**非活动槽**，记录 = 16 B 头（magic/version/size/sequence/crc）+ 92 B 数据 = 108 B；序号递增 + CRC32（覆盖整条记录，计算时 crc 字段按 0）。写后回读比对，成功才切换活动槽；擦写中掉电则上电回退到旧槽，两槽都坏才回落默认值。当前 `PARAM_VERSION` = 2。
-- **版本迁移**：加载时识别 v1 记录（version=1、size=68、整条 84 B），按旧长度分段校验 CRC，字段原样搬入新结构、标定字段清零；`param_init()` 随后自动 `param_save()` 改写成 v2。迁移写失败只影响落盘，本次运行的 RAM 参数仍然有效，下次上电重试。新增布局版本时按同样方式保留旧版读取路径，否则升级会丢参数。
+- 每次保存写**非活动槽**，记录 = 16 B 头（magic/version/size/sequence/crc）+ 96 B 数据 = 112 B；序号递增 + CRC32（覆盖整条记录，计算时 crc 字段按 0）。写后回读比对，成功才切换活动槽；擦写中掉电则上电回退到旧槽，两槽都坏才回落默认值。当前 `PARAM_VERSION` = 3。
+- **版本迁移**：加载时识别旧布局并按旧长度分段校验 CRC，字段原样搬入新结构，`param_init()` 随后自动 `param_save()` 改写成当前版本；迁移写失败只影响落盘，本次运行的 RAM 参数仍然有效，下次上电重试。新增布局版本时按同样方式保留旧版读取路径，否则升级会丢参数。现有旧布局：
+  - **v1**（version=1、size=68、整条 84 B）：只有 P1～P18，标定与零点字段清零，设备回到未标定状态；
+  - **v2**（version=2、size=92、整条 108 B）：含三点标定，仅新增的 `zero_offset` 清零，标定数据保留。
 - 写前解锁目标页所在的 WRP 位（`FLASH_SINGLE_WRP_SIZE` = 8 KB 一位，1 = 不保护），写完恢复原 WRP 并重新上锁；不要改成无条件清 WRP。
 - P8 是“保存全部参数”命令，**不是持久化字段**，`dps_param_t` 里没有它。
 - 结构体末尾的 `cal_raw[3]` / `cal_pressure[3]` 是三点标定数据（压力单位 0.01 MPa），由 P99 菜单写入；有效性由 `sensor_calibration_valid()` 按“压力递增 + 原始值单调 + 跨度足够”推导，不存标志位，默认全 0 即无效。
+- `zero_offset` 是 P98 写入的零点（DIFF，单位 0.01 MPa），`sensor_read()` 在三点换算后整体减去；P99 标定完成时自动清零。P98 是动作命令，**不改变结构体编号**，只写这个字段。
 - 字段顺序/类型变化会改变掉电存储格式，必须同时递增 `param.c` 的 `PARAM_VERSION`；记录大小必须保持 4 字节整数倍（有编译期断言）。
 - `param_save()` 同步阻塞约 3–5 ms，不可在中断中调用，当前为单写者（菜单线程）。
 - 默认值在 `param.c` 的 `s_defaults`（说明书明确的 P3/P4=2、P18=0，其余未给出项为 0 并标注待确认）；**修改参数范围/步长只改 `app_menu.c` 的 `s_menu_items[]`，改默认值只改 `s_defaults`**。
@@ -154,13 +158,14 @@ P1～P18 存放在 Flash 最后两页，应用 IROM 已收缩到 `0xFC00`：
 
 ## 数码管 / 按键 / 菜单
 
-- `bsp_seg.c`：内部静态线程（优先级 6）每 2 ms 切换一位，整帧 8 ms（125 Hz）。扫描顺序是“关全部位选 → 更新段线 → 开当前位”。`seg_buffer[]`/`seg_dp_mask` 由写者关中断整体更新，业务只调 `bsp_seg_show_number_fixed()`（固定小数、整数位补 0，压力用它）/ `bsp_seg_show_number_dp()` / `bsp_seg_show_digits()` / `bsp_seg_show_text()`。若上板发现四位整体镜像，按注释调整 `seg_digits[]` 的顺序，菜单逻辑不用改。
+- `bsp_seg.c`：内部静态线程（优先级 6）每 2 ms 切换一位，整帧 8 ms（125 Hz）。扫描顺序是“关全部位选 → 更新段线 → 开当前位”。`seg_buffer[]`/`seg_dp_mask` 由写者关中断整体更新，业务只调 `bsp_seg_show_number_fixed()`（固定小数、整数位补 0，压力用它）/ `bsp_seg_show_number_fixed_edit()`（选中位闪烁，空白高位在开相补 0，参数页/P99 用）/ `bsp_seg_show_number_fixed_mask()`（按位消隐，内部复用）/ `bsp_seg_show_number_dp()` / `bsp_seg_show_digits()` / `bsp_seg_show_text()`（支持 0~9、P/E、A/B/C、负号）。若上板发现四位整体镜像，按注释调整 `seg_digits[]` 的顺序，菜单逻辑不用改。
 - `bsp_key.c`：`bsp_key_scan()` 由调用方周期驱动（菜单线程 10 ms），连续 3 次采样一致才认账（约 30 ms）。提供稳定电平 `bsp_key_is_down()` 和读后清除的按下事件 `bsp_key_pressed_event()`。
-- `app_menu.c`：两级菜单状态机。正常显示 →（短按 SET）选择参数 P01…P18 或 P99 →（CONFIRM）编辑数值（闪烁）→（CONFIRM）写回 **RAM**；P08 是动作项，确认时直接 `param_save()`，成功显示 `1`、失败 `E-1`/`E-2`。长按 CONFIRM 1 s 返回正常显示；静置 30 s 自动退出；UP/DOWN 按住 500 ms 后每 100 ms 连发。
-- **P99 三点标定**：进入后逐点编辑已知压力（0.01 MPa，0.10 MPa/步，按住约 2 s 后 1.00 MPa/步），CONFIRM 时取 `sensor_get_last_raw()` 作为该点原始值；第 1、2 点后自动切到下一点并直接显示其压力。第 3 点后校验压力递增 + 原始值单调（允许反相）+ 相邻跨度 ≥ 1000，通过才整体写回参数并**自动 `param_save()`**；失败 `E-4` 不写 RAM/Flash，采样超时 `E-3`。标定用局部缓冲，取消（SET/长按/超时）不破坏已有标定。
-- **编辑确认只改 RAM，必须再执行一次 P8 才写入 Flash**——这是有意的产品语义，不要“顺手”改成编辑即保存。P99 标定完成是唯一例外。
+- `app_menu.c`：密码页 + 参数设置页状态机。正常显示 →（短按 SET/菜单键）密码页 `P01…P18/P08/P98/P99`；UP/DOWN 选择，CONFIRM 进入参数页或执行动作项；密码页短按 SET 返回正常显示，长按 CONFIRM 或 30 s 超时返回正常显示。参数页 SET 选位（范围由 `max_value` 决定），UP/DOWN 按选中位增减，CONFIRM 写回参数并**立即 `param_save()`**，**成功后直接回密码页（不再显示 `1`）**，失败显示 `E-1`/`E-2` 约 800 ms 后回密码页；长按 CONFIRM 或 30 s 超时返回正常显示。UP/DOWN 按住 500 ms 后每 100 ms 连发。
+- **P98 零点清零**：密码页选 P98 后 CONFIRM，采集当前压力存为 `zero_offset` 并**自动 `param_save()`**；未标定 `E-4`、采样超时 `E-3`、保存失败 `E-1`/`E-2`，结果提示后回密码页。零点不改变三点标定数据，只做整体平移。
+- **P99 三点标定**（对照量产参考工程的操作习惯）：密码页选 `P99` 后 CONFIRM 进入；每点先显示 `A`/`B`/`C` 约 1 秒，随后显示该点压力（0.01 MPa，两位小数）。**SET 选位**（个分位→十分位→个位→十位循环），**UP/DOWN 按选中位增减**（1/10/100/1000，即 0.01/0.10/1.00/10.00 MPa，越界不动作），**CONFIRM 取 `sensor_get_last_raw()` 并进入下一点**。第 3 点 CONFIRM 后统一校验压力递增 + 原始值单调（允许反相）+ 相邻跨度 ≥ 1000，通过才整体写回参数、清零 `zero_offset` 并**自动 `param_save()`**，**成功后直接回密码页（不再显示 `1`）**；失败 `E-4` 不写 RAM/Flash；采样失败提示 `E-3` 并停留在当前点，恢复后可重试。标定用局部缓冲，长按 CONFIRM 取消并回正常显示，原标定不变；**标定页不参与 30 s 超时**。
+- **参数页 CONFIRM 立即 `param_save()` 写 Flash**；P8 保留为“保存全部”的快捷命令。选位范围由 `max_value` 的位数决定：≤9 仅个位，≤99 个位/十位，≤999 个位/十位/百位，≤9999 四位；2 位小数参数按 0.01 存储，对应 0.01/0.10/1.00/10.00。SET 在密码页返回正常显示，在参数页/P99 标定页作为“移位”键；CONFIRM 在参数页保存并回密码页，在 P99 标定页确认当前点。
 - 测量线程通过 `app_menu_set_normal_value(value, decimals, valid)` 更新正常显示值（内部关中断更新，避免撕裂）；`valid=false`（未标定/采样超时）显示 `----`；菜单打开期间该值不显示。正常显示态有报警锁存时优先显示 `E.1`～`E.5`（见 `app_alarm_display_code()`），短按确认键触发 `app_alarm_confirm()` 手动恢复。
-- P5/P6/P16 以 2 位小数编辑（存储单位 0.01），P1/P2/P3/P4/P7/P9～P15/P17/P18 为整数；范围与步长集中在 `s_menu_items[]`。
+- P5/P6/P16 以 2 位小数编辑（存储单位 0.01），P1/P2/P3/P4/P7/P9～P15/P17/P18 为整数；范围与显示小数位集中在 `s_menu_items[]`，选位位数由 `max_value` 推导。
 - 按键业务映射集中在 `app_menu.h` 的 `APP_MENU_KEY_*` 四个宏，原理图未标注业务名称，实物核对后只改宏。
 
 ## 测量处理与检测/报警（`app_measure.c` / `app_alarm.c`）
@@ -180,7 +185,8 @@ P1～P18 存放在 Flash 最后两页，应用 IROM 已收缩到 `0xFC00`：
 
 - `sensor_ops_t` 把具体 ADC 与业务隔开；`sensor_init(&sensor_hx710b_ops)` 绑定后端并初始化芯片，`sensor_read()` 返回原始值/压力（0.01 MPa）/`calibrated`/`saturated`。
 - **单读者约定**：只有测量线程访问 HX710B 总线。P99 标定只读 `sensor_get_last_raw()` 维护的最近原始值快照（1 s 内有效），不要从菜单线程或其它线程直接调用 `hx710b_*`，否则会与测量线程争用 SCK/DOUT。
-- 三点换算为分段线性，使用 `int64_t` 中间量（原始差 × 压力差会超 32 位）；越界夹紧到端点并置 `saturated`。原始值允许随压力上升或下降，标定校验按实际方向判断单调性。
+- 三点换算为分段线性，使用 `int64_t` 中间量（原始差 × 压力差会超 32 位），除法带符号四舍五入；**范围外不再夹紧**，按最近一段斜率外推（与量产参考工程 `CalPressur()` 一致），`saturated` 仅表示原始值超出三点标定跨度，供日志观察。原始值允许随压力上升或下降，标定校验按实际方向判断单调性。
+- 换算结果再减去 `param->zero_offset`（P98 零点）后返回；`sensor_raw_to_pressure()` 本身不减零点，P98 采集用的就是未平移的值。
 - 标定数据存在 `dps_param_t` 末尾，sensor 层不拥有存储；菜单是唯一写者，sensor 读取时关中断快照 6 个字段。
 
 ## HX710B 压力采集（`hx710b.c`）
@@ -188,7 +194,13 @@ P1～P18 存放在 Flash 最后两页，应用 IROM 已收缩到 `0xFC00`：
 业务层不直接调用本驱动，统一经 `sensor_hx710b.c` 适配为 `sensor_ops_t`（固定 A 通道增益 128）；`hx710b_init()` 只在后端 init 中被调用。两线位操作：SCK=PF2（输出），DOUT=PF1（输入，外部 5.1k 上拉到 5 V）。DOUT 变低表示一次转换完成；读 24 位补码后补 1/2/3 个脉冲选择**下一次**转换的通道/增益（`HX710B_NEXT_A_GAIN128` / `B_GAIN32` / `A_GAIN64`）。所以改增益后第一次读到的仍是旧增益结果，业务侧应丢弃一次。
 
 - 等待就绪用 `rt_thread_mdelay(1)` + 超时（默认 `HX710B_READY_TIMEOUT_MS` = 400 ms，按 10 Hz 型号留余量），不裸自旋。
-- SCK 半周期用 `rt_hw_us_delay(HX710B_SCK_HALF_US)`，**绝不能用** `std_delayus()`。
+- SCK 半周期用 `rt_hw_us_delay(HX710B_SCK_HALF_US)`，**绝不能用** `std_delayus()`。采样点在 SCK 拉低之后，与量产参考工程（`参考/Core/Src/HX710B.c`）一致。
+- **原始码处理**（`sensor_hx710b.c`，逐条对齐参考工程）：
+  - 保留完整 24 位原码，不做任何移位（参考工程明确“不再 >>10”，只有更早的 51/三屏工程做过 `>>10`）；
+  - 开机预热丢弃前 3 次转换（每次超时 200 ms），避免首帧不稳定值进入测量；
+  - 有效窗口 `(-500<<10, 8192<<10)`，超窗按读取失败处理；
+  - 10 点滑窗滤波：排序后去 3 大 3 小取中间 4 点均值；连续 2 个同向超阈值（10240）样本判为真实阶跃并整窗跟随，单点毛刺由去极值剔除；读失败时窗口保持不变；
+  - P99 标定读取的 `sensor_get_last_raw()` 也是滤波后的原始码，确认前应等约 1 s 让窗口收敛。
 - 仓库没有 HX710B 器件手册，协议按 HX710 系列通用时序实现，首次上板必须实测波形核对；不符时只改 `hx710b.c` 的移位/附加脉冲部分。
 - `hx710b_power_down()` 把 SCK 保持高 100 µs 进入掉电，`hx710b_power_up()` 拉低唤醒（约 100–400 ms 后首帧就绪）。
 
@@ -201,9 +213,32 @@ P1～P18 存放在 Flash 最后两页，应用 IROM 已收缩到 `0xFC00`：
 
 应用代码必须包含 `App/Include/dps_rtt.h`（它按相对路径引入 `SEGGER_RTT.h`，因而在 MDK 和 EIDE 下都不依赖 include path 配置）。**不要**直接 `#include "SEGGER_RTT.h"`。
 
+## 日志线程（`app_log.c`）
+
+日志线程只负责**周期性状态快照**，不接管事件日志：报警跳变（`app_alarm.c`）和菜单操作（`app_menu.c`）仍直接 `rt_kprintf`。线程每 1 s 打印一行（≤ 59 字符，受 `RT_CONSOLEBUF_SIZE`=64 限制）：
+
+```
+L <秒>s P=<压力> W=<重量> r=<原始值> c=<标定有效> s=<饱和> a=<报警码> i=<in1><in2> R=<继电器>
+```
+
+采样无效时 `P=---- W=---- c=0`。`P` 是滤波后压力，`W` 始终按 P10～P13 换算（与 P9 无关）；`r` 是 HX710B 后端滑窗滤波后的原始码（完整 24 位）。数据经 `app_measure_snapshot()` 关中断拷贝，日志线程不访问 HX710B 总线。
+
+**两层开关**：
+
+| 开关 | 位置 | 行为 |
+|---|---|---|
+| `DPS_USING_LOG` | `rtconfig.h` | 0 = 线程整体剔除，`app_log_*` 退化为空实现；1（默认）= 编译进镜像 |
+| `DPS_USING_RTT` | `rtconfig.h` | 必须同时为 1 才创建线程（没有控制台就没有日志）；为 0 时线程同样不创建 |
+| 运行期 | `app_log_set_enabled()` 或 RTT 下行命令 | `log on` / `log off`，关闭后线程仍存活并每秒轮询命令 |
+
+- 关闭时线程**不退出**：否则再也收不到 `log on`。这也是它优先级低（25）、周期 1 s 的原因，开销是一次 `SEGGER_RTT_HasKey()`。
+- 命令按行解析（`\r`/`\n` 结束），最长 15 字符；`log` 或 `help` 打印当前状态与可用命令。
+- 栈 384 B（链接器实测最深 300 B）；`DPS_USING_LOG=1 && DPS_USING_RTT=1` 时镜像约 +1.9 KB Flash / +1.7 KB SRAM（含 RTT 缓冲）。
+- 已验证四种宏组合均可编译：`(RTT,LOG)` = (0,1)/(1,1)/(1,0)。
+
 ## 源码布局与职责
 
-- `App/Source/` —— `main.c`（入口、复位原因、初始化顺序、测量线程）、`board.c`（RT-Thread 板级移植：SysTick、`rt_hw_board_init`、`rt_hw_us_delay`、控制台输出）、`common.c`（系统时钟、IWDG，以及后续通用外设初始化）、`interrupts.c`（NMI/SVC 与强定义的 HardFault）、`bsp_gpio.c`（继电器/光耦/指示灯）、`bsp_key.c`（按键消抖）、`bsp_seg.c`（数码管扫描线程与显示格式化）、`hx710b.c`（压力 ADC 位操作）、`sensor.c`（传感器抽象层、三点标定换算）、`sensor_hx710b.c`（HX710B 后端适配）、`param.c`（参数默认值与 Flash 持久化）、`app_menu.c`（参数菜单线程与 P99 标定）、`app_measure.c`（P17 滤波与 P9 压力/重量换算）、`app_alarm.c`（检测/报警状态机、继电器与指示灯）
+- `App/Source/` —— `main.c`（入口、复位原因、初始化顺序、测量线程）、`board.c`（RT-Thread 板级移植：SysTick、`rt_hw_board_init`、`rt_hw_us_delay`、控制台输出）、`common.c`（系统时钟、IWDG，以及后续通用外设初始化）、`interrupts.c`（NMI/SVC 与强定义的 HardFault）、`bsp_gpio.c`（继电器/光耦/指示灯）、`bsp_key.c`（按键消抖）、`bsp_seg.c`（数码管扫描线程与显示格式化）、`hx710b.c`（压力 ADC 位操作）、`sensor.c`（传感器抽象层、三点标定换算与外推、零点减法）、`sensor_hx710b.c`（HX710B 后端：开机预热、异常码剔除、10 点滑窗滤波）、`param.c`（参数默认值与 Flash 持久化）、`app_menu.c`（参数菜单线程、P98 零点与 P99 标定）、`app_measure.c`（P17 滤波与 P9 压力/重量换算）、`app_alarm.c`（检测/报警状态机、继电器与指示灯）、`app_log.c`（日志线程与编译期/运行期开关）
 - `App/Include/` —— `rtconfig.h`（内核配置）、`dps_board.h`（引脚唯一来源）、`dps_rtt.h`、`common.h`、`main.h`、`interrupts.h`、`sensor.h`、各 BSP/业务头文件
 - `Drivers/` —— 厂商 STD 库（18 个 `std_*.c` 全部编入，链接器丢弃未引用函数）与 CMSIS；是 `../CIU32F032_STDLib_V1.0.1/Drivers/` 的副本，升级时从上游同步并保持两套工程登记一致
 - `rtthread-nano/` —— RT-Thread Nano 源码子集；**只有两套工程文件里列出的文件会被编译**（不是整棵树）

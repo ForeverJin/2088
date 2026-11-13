@@ -6,17 +6,33 @@
 *
 **************************************************************************************************
 * @attention
-* 交互状态机：
-*   NORMAL   --短按SET--> SELECT(P01) --UP/DOWN--> 选择其他参数
-*   SELECT   --短按CONFIRM--> EDIT（P8 保存、P98 零点清零、P99 三点标定为动作项）
-*   EDIT     --UP/DOWN--> 增减 --短按CONFIRM--> 写回 RAM 并回 SELECT
-*   SELECT/EDIT --长按CONFIRM(1s)--> NORMAL
-*   EDIT     --短按SET--> 放弃修改回 SELECT
-*   FEEDBACK --800ms--> SELECT（显示保存结果）
+* 交互状态机（密码页 + 参数设置页）：
+*   NORMAL   --短按SET(菜单键)--> SELECT(密码页, P01)
+*   SELECT   --UP/DOWN--> 选择 P01…P18/P08/P98/P99
+*   SELECT   --短按CONFIRM(确定键)--> EDIT（参数页）/ P8 保存 / P98 零点 / P99 标定
+*   SELECT   --短按SET--> NORMAL；长按CONFIRM 或 30s 超时--> NORMAL
+*   EDIT     --短按SET--> 选位（选位范围由参数范围决定）
+*   EDIT     --UP/DOWN--> 按选中位增减
+*   EDIT     --短按CONFIRM--> 写回参数并立即 param_save()，成功后直接回 SELECT；失败提示后回 SELECT
+*   EDIT     --长按CONFIRM 或 30s 超时--> NORMAL
+*   FEEDBACK --800ms--> SELECT（参数保存/P8/P98/P99 结果）
+*
+*   参数页选位范围：max≤9 仅个位；max≤99 个位/十位；max≤999 个位/十位/百位；
+*   max≤9999 四位。2 位小数参数（P5/P6/P16）按 0.01 存储，对应
+*   0.01/0.10/1.00/10.00 四档。
+*
+*   P99 三点标定（对照参考工程的操作习惯）：
+*     SELECT(P99) --短按CONFIRM--> CAL_EDIT
+*     每点进入先显示 A/B/C 约 1 秒，随后显示数值；
+*     SET     --选位（个分位→十分位→个位→十位循环）
+*     UP/DOWN --按选中位增减（0.01/0.10/1.00/10.00 MPa）
+*     CONFIRM --采样当前原始值，保存该点并进入下一点
+*     第三点 CONFIRM 后统一校验三点，通过才写回参数并保存；失败显示 E-4，原标定不变。
+*     结果提示后回 SELECT（密码页）；CAL_EDIT --长按CONFIRM--> NORMAL（取消）；
+*     标定页不参与 30s 超时。
 *
 * 菜单线程是参数 RAM 的唯一写者；测量线程只读参数。
-* 编辑确认只更新运行值，P8（选择态确认）才把全部参数写入 Flash。
-* 动作项例外：P8 保存、P98 零点清零、P99 标定完成都会立即写入 Flash。
+* 参数页确定即 param_save() 写 Flash；P8 保留为“保存全部”的命令项。
 *
 **************************************************************************************************
 * @attention
@@ -53,16 +69,14 @@
 #define MENU_ITEM_FLAG_ZERO             (0x04U)     /* P98：零点清零，不进入编辑 */
 #define MENU_ITEM_OFFSET_NONE           (0xFFFFU)
 
-/* 标定压力编辑：0.01 MPa 单位。按住连发超过阈值后步长从 0.10 提升到 1.00 MPa，
- * 避免 0~99.99 MPa 需要几百次按键。 */
-#define MENU_CAL_STEP_SLOW              (10)        /* 0.10 MPa */
-#define MENU_CAL_STEP_FAST              (100)       /* 1.00 MPa */
-#define MENU_CAL_FAST_AFTER_TICKS       (20U)       /* 连发 20 次（约 2 s）后加速 */
+/* P99 三点标定：进入每个标定点时先显示 A/B/C 约 1 秒，随后用 4 位数值编辑。
+ * SET 选位，UP/DOWN 按位增减，CONFIRM 确认并进入下一点。 */
+#define MENU_CAL_BANNER_TICKS           (100U)      /* 1000 ms */
 
 /*-----------------------------------------type define------------------------------------------*/
 /**
 * @brief  菜单项元数据
-* @note   min/max/step/decimals 是待产品确认的工程假设（说明书 Q-09 未给出范围/步长），
+* @note   min/max/decimals 是待产品确认的工程假设（说明书 Q-09 未给出范围/显示位数），
 *         后续确认后只改本表。P5/P6 的单位随 P9 变化（0.01 MPa 或 0.01 t），
 *         P16 恒为 0.01 MPa，三者统一按 2 位小数显示与编辑。
 */
@@ -71,8 +85,7 @@ typedef struct
     uint8_t  number;                                /**< P 编号 1~18 */
     uint16_t offset;                                /**< dps_param_t 字段偏移；动作项为 NONE */
     int32_t  min_value;                             /**< 最小值 */
-    int32_t  max_value;                             /**< 最大值 */
-    int32_t  step;                                  /**< 每次增减步长 */
+    int32_t  max_value;                             /**< 最大值，同时决定可选数字位 */
     uint8_t  decimals;                              /**< 显示小数位 */
     uint8_t  flags;                                 /**< MENU_ITEM_FLAG_ACTION */
 } menu_item_t;
@@ -83,47 +96,47 @@ typedef struct
 typedef enum
 {
     MENU_STATE_NORMAL = 0,                          /**< 正常显示测量值 */
-    MENU_STATE_SELECT,                              /**< 选择参数号 */
-    MENU_STATE_EDIT,                                /**< 编辑参数值 */
-    MENU_STATE_CAL_EDIT,                            /**< 编辑标定点压力并采样 */
+    MENU_STATE_SELECT,                              /**< 密码页：选择参数号 */
+    MENU_STATE_EDIT,                                /**< 参数设置页：按位编辑 */
+    MENU_STATE_CAL_EDIT,                            /**< 三点标定：A/B/C 逐点编辑，CONFIRM 确认 */
     MENU_STATE_FEEDBACK                             /**< 显示保存结果 */
 } menu_state_t;
 
 /*-------------------------------------------variables------------------------------------------*/
-#define MENU_ITEM(p, field, min, max, step, decimals) \
+#define MENU_ITEM(p, field, min, max, decimals) \
     { (uint8_t)(p), (uint16_t)offsetof(dps_param_t, field), (int32_t)(min), (int32_t)(max), \
-      (int32_t)(step), (uint8_t)(decimals), 0U }
+      (uint8_t)(decimals), 0U }
 
 #define MENU_ACTION_ITEM(p) \
-    { (uint8_t)(p), MENU_ITEM_OFFSET_NONE, 0, 0, 1, 0U, MENU_ITEM_FLAG_ACTION }
+    { (uint8_t)(p), MENU_ITEM_OFFSET_NONE, 0, 0, 0U, MENU_ITEM_FLAG_ACTION }
 
 #define MENU_CALIBRATION_ITEM(p) \
-    { (uint8_t)(p), MENU_ITEM_OFFSET_NONE, 0, 0, 1, 0U, MENU_ITEM_FLAG_CALIBRATION }
+    { (uint8_t)(p), MENU_ITEM_OFFSET_NONE, 0, 0, 0U, MENU_ITEM_FLAG_CALIBRATION }
 
 #define MENU_ZERO_ITEM(p) \
-    { (uint8_t)(p), MENU_ITEM_OFFSET_NONE, 0, 0, 1, 0U, MENU_ITEM_FLAG_ZERO }
+    { (uint8_t)(p), MENU_ITEM_OFFSET_NONE, 0, 0, 0U, MENU_ITEM_FLAG_ZERO }
 
 /* P1~P18 顺序排列；P8 为保存命令；P98 为零点清零、P99 为三点标定入口（说明书之外的工程约定） */
 static const menu_item_t s_menu_items[] =
 {
-    MENU_ITEM(1U,  detect1_sensitivity,     0, 9999, 1,  0U),   /* 比例参数；P9=1 时 kg */
-    MENU_ITEM(2U,  detect2_sensitivity,     0, 9999, 1,  0U),   /* 比例参数；P9=1 时 kg */
-    MENU_ITEM(3U,  detect1_delay_s,         0, 999,  1,  0U),   /* 秒 */
-    MENU_ITEM(4U,  detect2_delay_s,         0, 999,  1,  0U),   /* 秒 */
-    MENU_ITEM(5U,  overload_upper,          0, 9999, 10, 2U),   /* 0.01 MPa / 0.01 t，0=关闭 */
-    MENU_ITEM(6U,  overload_lower,          0, 9999, 10, 2U),   /* 0.01 MPa / 0.01 t，0=关闭 */
-    MENU_ITEM(7U,  alarm_auto_recover,      0, 1,    1,  0U),   /* 0=手动 1=自动 */
+    MENU_ITEM(1U,  detect1_sensitivity,     0, 9999, 0U),   /* 比例参数；P9=1 时 kg */
+    MENU_ITEM(2U,  detect2_sensitivity,     0, 9999, 0U),   /* 比例参数；P9=1 时 kg */
+    MENU_ITEM(3U,  detect1_delay_s,         0, 999,  0U),   /* 秒 */
+    MENU_ITEM(4U,  detect2_delay_s,         0, 999,  0U),   /* 秒 */
+    MENU_ITEM(5U,  overload_upper,          0, 9999, 2U),   /* 0.01 MPa / 0.01 t，0=关闭 */
+    MENU_ITEM(6U,  overload_lower,          0, 9999, 2U),   /* 0.01 MPa / 0.01 t，0=关闭 */
+    MENU_ITEM(7U,  alarm_auto_recover,      0, 1,    0U),   /* 0=手动 1=自动 */
     MENU_ACTION_ITEM(8U),                                       /* 保存全部参数 */
-    MENU_ITEM(9U,  display_mode,            0, 1,    1,  0U),   /* 0=压力 1=重量 */
-    MENU_ITEM(10U, cylinder_diameter_mm,    0, 999,  1,  0U),   /* mm */
-    MENU_ITEM(11U, cylinder_count,          0, 99,   1,  0U),   /* 支 */
-    MENU_ITEM(12U, elevator_accel_ratio,    0, 2000, 1,  0U),   /* 千分比倍率，1000=1.0 */
-    MENU_ITEM(13U, platform_weight,         0, 9999, 1,  0U),   /* 平台自重 kg */
-    MENU_ITEM(14U, reserved_p14,            0, 9999, 1,  0U),   /* 保留 */
-    MENU_ITEM(15U, reserved_p15,            0, 9999, 1,  0U),   /* 保留 */
-    MENU_ITEM(16U, limit_pressure,          0, 9999, 10, 2U),   /* 0.01 MPa，0=关闭 */
-    MENU_ITEM(17U, filter_time,             0, 999,  1,  0U),   /* ×20 ms */
-    MENU_ITEM(18U, relay_polarity,          0, 1,    1,  0U),   /* 0=常闭 1=常开 */
+    MENU_ITEM(9U,  display_mode,            0, 1,    0U),   /* 0=压力 1=重量 */
+    MENU_ITEM(10U, cylinder_diameter_mm,    0, 999,  0U),   /* mm */
+    MENU_ITEM(11U, cylinder_count,          0, 99,   0U),   /* 支 */
+    MENU_ITEM(12U, elevator_accel_ratio,    0, 2000, 0U),   /* 千分比倍率，1000=1.0 */
+    MENU_ITEM(13U, platform_weight,         0, 9999, 0U),   /* 平台自重 kg */
+    MENU_ITEM(14U, reserved_p14,            0, 9999, 0U),   /* 保留 */
+    MENU_ITEM(15U, reserved_p15,            0, 9999, 0U),   /* 保留 */
+    MENU_ITEM(16U, limit_pressure,          0, 9999, 2U),   /* 0.01 MPa，0=关闭 */
+    MENU_ITEM(17U, filter_time,             0, 999,  0U),   /* ×20 ms */
+    MENU_ITEM(18U, relay_polarity,          0, 1,    0U),   /* 0=常闭 1=常开 */
     MENU_ZERO_ITEM(98U),                                        /* 零点清零：采集当前压力存为 DIFF */
     MENU_CALIBRATION_ITEM(99U),                                 /* 三点标定：编辑压力 + 采样 ADC */
 };
@@ -136,6 +149,8 @@ static rt_uint8_t       s_menu_stack[MENU_THREAD_STACK_SIZE];
 static menu_state_t     s_state = MENU_STATE_NORMAL;
 static uint8_t          s_index = 0U;
 static int32_t          s_edit_value = 0;
+static uint8_t          s_edit_digit = 3U;          /* 当前选中的显示位：0=最高位 3=个位/个分位 */
+static uint8_t          s_edit_digit_min = 0U;      /* 允许选中的最高位，由参数范围决定 */
 static uint16_t         s_state_ticks = 0U;
 static uint16_t         s_blink_ticks = 0U;
 static uint16_t         s_feedback_ticks = 0U;
@@ -148,11 +163,20 @@ static uint8_t          s_normal_decimals = 0U;
 static bool             s_normal_valid = false;
 
 /* 三点标定：进入 P99 时从参数拷贝，全部完成后才整体写回并保存；
- * 中途取消（SET/长按/超时）丢弃局部缓冲，不破坏已有标定。 */
+ * 中途取消（长按 CONFIRM）丢弃局部缓冲，不破坏已有标定。
+ * 标定页无 30 s 超时，只能通过第三点 CONFIRM 完成或长按 CONFIRM 取消退出。 */
 static uint8_t          s_cal_index = 0U;
 static int32_t          s_cal_pressure[PARAM_CAL_POINTS];
 static int32_t          s_cal_raw[PARAM_CAL_POINTS];
-static uint16_t         s_cal_repeat_ticks = 0U;    /* UP/DOWN 连发计数，用于编辑加速 */
+static uint8_t          s_cal_digit = 3U;           /* 当前选中的显示位：0=十位 1=个位 2=十分位 3=个分位 */
+static uint16_t         s_cal_banner_ticks = 0U;    /* A/B/C 提示剩余节拍 */
+static uint16_t         s_cal_notice_ticks = 0U;    /* 标定点采样失败提示剩余节拍 */
+static const char       s_cal_labels[PARAM_CAL_POINTS][4] =
+{
+    { 'A', ' ', ' ', ' ' },
+    { 'B', ' ', ' ', ' ' },
+    { 'C', ' ', ' ', ' ' },
+};
 
 /* 按键长按/连发状态 */
 static bool             s_confirm_wait_release = false;
@@ -172,21 +196,25 @@ static int32_t *menu_field_ptr(const menu_item_t *item);
 static void menu_enter_normal(void);
 static void menu_enter_select(bool reset_index);
 static void menu_enter_edit(void);
+static uint8_t menu_edit_positions(const menu_item_t *item);
+static void menu_edit_select_digit(void);
+static void menu_edit_adjust(int32_t direction);
+static void menu_edit_show_value(void);
 static void menu_enter_cal(void);
 static void menu_cal_cancel(void);
-static void menu_cal_confirm(void);
+static void menu_cal_select_digit(void);
+static void menu_cal_confirm_point(void);
 static void menu_cal_adjust(int32_t direction);
-static void menu_show_code(bool ok, int code);
+static void menu_cal_show_value(void);
+static void menu_show_error(int code);
 static void menu_select_next(bool log);
 static void menu_select_prev(bool log);
-static void menu_adjust(int32_t delta);
 static void menu_handle_up_down(int32_t direction, bool log);
 static void menu_confirm_short(void);
 static void menu_confirm_long(void);
 static void menu_do_save(void);
 static void menu_do_zero(void);
 static void menu_show_select(void);
-static void menu_show_edit(bool on);
 static void menu_show_normal(void);
 static void menu_show_feedback(void);
 static void menu_refresh_display(void);
@@ -217,7 +245,7 @@ static void menu_enter_normal(void)
 }
 
 /**
-* @brief  进入参数选择态
+* @brief  进入密码页（参数选择页）
 * @param  reset_index true=从 P1 开始（由正常显示进入时）
 * @retval 无
 */
@@ -235,14 +263,39 @@ static void menu_enter_select(bool reset_index)
 }
 
 /**
-* @brief  进入编辑态：把当前字段值拷到局部编辑变量
+* @brief  按参数范围计算可选数字位数
+* @param  item 菜单项
+* @retval 1~4：个位、十位、百位、千位
+* @note   例如 max=9 只能选个位，max=99 可选个位/十位，max=9999 四位都可选。
+*/
+static uint8_t menu_edit_positions(const menu_item_t *item)
+{
+    if (item->max_value <= 9)
+    {
+        return 1U;
+    }
+    if (item->max_value <= 99)
+    {
+        return 2U;
+    }
+    if (item->max_value <= 999)
+    {
+        return 3U;
+    }
+
+    return 4U;
+}
+
+/**
+* @brief  进入参数设置页：把当前字段值拷到局部编辑变量，初始化选位
 * @retval 无
-* @note   字段值超出当前假设范围时先夹紧，确认后写回夹紧值。
+* @note   字段值超出范围时先夹紧；起始选中个位/个分位，可选最高位由参数范围决定。
 */
 static void menu_enter_edit(void)
 {
     const menu_item_t *item = &s_menu_items[s_index];
     int32_t *field = menu_field_ptr(item);
+    uint8_t positions = menu_edit_positions(item);
 
     s_edit_value = *field;
     if (s_edit_value < item->min_value)
@@ -254,6 +307,8 @@ static void menu_enter_edit(void)
         s_edit_value = item->max_value;
     }
 
+    s_edit_digit = 3U;
+    s_edit_digit_min = (uint8_t)(4U - positions);
     s_state = MENU_STATE_EDIT;
     s_state_ticks = 0U;
     s_blink_ticks = 0U;
@@ -269,6 +324,7 @@ static void menu_enter_edit(void)
 * @retval 无
 * @note   局部缓冲保证中途取消不会破坏已有标定；第三点确认并校验通过后才整体写回。
 *         已标定过的设备重新进入时直接显示上一点的标定压力，现场只需按实际压力微调。
+*         每点进入时先显示 A/B/C 约 1 秒，然后显示数值；起始选中个分位（0.01 MPa）。
 */
 static void menu_enter_cal(void)
 {
@@ -292,48 +348,62 @@ static void menu_enter_cal(void)
 
     s_cal_index = 0U;
     s_edit_value = s_cal_pressure[0];
-    s_cal_repeat_ticks = 0U;
+    s_cal_digit = 3U;
+    s_cal_banner_ticks = MENU_CAL_BANNER_TICKS;
+    s_cal_notice_ticks = 0U;
     s_state = MENU_STATE_CAL_EDIT;
     s_state_ticks = 0U;
     s_blink_ticks = 0U;
     s_blink_on = true;
     s_display_dirty = true;
 
-    rt_kprintf("menu: calibrate point 1, pressure=%d\r\n", (int)s_edit_value);
+    rt_kprintf("menu: cal point A, pressure=%d\r\n", (int)s_edit_value);
 }
 
 /**
-* @brief  取消本次标定，丢弃局部缓冲并回到 P99 选择态
+* @brief  取消本次标定，丢弃局部缓冲并回到正常显示
 * @retval 无
 */
 static void menu_cal_cancel(void)
 {
+    s_cal_banner_ticks = 0U;
+    s_cal_notice_ticks = 0U;
     rt_kprintf("menu: calibration cancelled\r\n");
-    menu_enter_select(false);
+    menu_enter_normal();
 }
 
 /**
-* @brief  标定编辑态按方向键：0.01 MPa 单位调整，按住连发后加速
+* @brief  标定编辑态选位：SET 短按循环选择闪烁位
+* @retval 无
+* @note   顺序与参考工程一致：个分位(0.01) -> 十分位(0.10) -> 个位(1.00) -> 十位(10.00) -> 回到个分位。
+*/
+static void menu_cal_select_digit(void)
+{
+    s_cal_digit = (s_cal_digit == 0U) ? 3U : (uint8_t)(s_cal_digit - 1U);
+    s_cal_banner_ticks = 0U;        /* 选位后立即显示数值 */
+    s_cal_notice_ticks = 0U;
+    s_blink_ticks = 0U;
+    s_blink_on = true;
+    s_display_dirty = true;
+    s_state_ticks = 0U;
+
+    rt_kprintf("menu: cal digit=%u\r\n", (unsigned int)s_cal_digit);
+}
+
+/**
+* @brief  标定编辑态按方向键：按当前选中的显示位增减
 * @param  direction >0=上，<0=下
 * @retval 无
-* @note   连发计数由 menu_handle_up_down 维护；每次新按下会清零，保证从慢速开始。
+* @note   步长表与显示位对应：0=十位(1000)、1=个位(100)、2=十分位(10)、3=个分位(1)。
+*         越界不动作（不夹紧），避免按十位编辑时跨位跳变。
 */
 static void menu_cal_adjust(int32_t direction)
 {
-    int32_t step = (s_cal_repeat_ticks >= MENU_CAL_FAST_AFTER_TICKS) ?
-                   MENU_CAL_STEP_FAST : MENU_CAL_STEP_SLOW;
+    static const int32_t step_table[4] = { 1000, 100, 10, 1 };
+    int32_t step = step_table[s_cal_digit];
     int32_t next = s_edit_value + ((direction > 0) ? step : -step);
 
-    if (next < 0)
-    {
-        next = 0;
-    }
-    if (next > SENSOR_PRESSURE_MAX)
-    {
-        next = SENSOR_PRESSURE_MAX;
-    }
-
-    if (next != s_edit_value)
+    if ((next >= 0) && (next <= SENSOR_PRESSURE_MAX))
     {
         s_edit_value = next;
         s_blink_ticks = 0U;         /* 改动后立即显示新值，避免停在消隐相位 */
@@ -341,58 +411,65 @@ static void menu_cal_adjust(int32_t direction)
         s_display_dirty = true;
     }
 
+    s_cal_banner_ticks = 0U;        /* 按键后立即显示数值 */
+    s_cal_notice_ticks = 0U;
     s_state_ticks = 0U;
 }
 
 /**
-* @brief  标定编辑态确认：采样当前 ADC 作为该点原始值；第三点后校验并保存
+* @brief  标定编辑态 CONFIRM：采样当前 ADC 作为该点原始值，并进入下一点
 * @retval 无
 * @note   采样不访问总线，只取测量线程维护的最近原始值，避免与测量线程争用 SCK/DOUT。
-*         采样失败显示 E-3；三点不自洽（压力非递增/原始值非单调）显示 E-4 且不写 RAM/Flash。
+*         采样失败停留在当前点并短暂提示 E-3；三点不自洽（压力非递增/原始值非单调）
+*         显示 E-4 且不写 RAM/Flash；第三点通过后统一写回并保存。
 */
-static void menu_cal_confirm(void)
+static void menu_cal_confirm_point(void)
 {
     dps_param_t *param;
+    param_status_t status;
     int32_t raw;
     rt_base_t level;
     uint8_t i;
 
     s_state_ticks = 0U;
+    s_cal_banner_ticks = 0U;
 
     if (sensor_get_last_raw(&raw) != SENSOR_OK)
     {
-        rt_kprintf("menu: calibrate point %u sample failed\r\n",
-                   (unsigned int)(s_cal_index + 1U));
-        menu_show_code(false, 3);
+        rt_kprintf("menu: cal point %c sample failed\r\n", (char)('A' + s_cal_index));
+        s_cal_notice_ticks = MENU_FEEDBACK_TICKS;
+        s_display_dirty = true;
         return;
     }
 
     s_cal_pressure[s_cal_index] = s_edit_value;
     s_cal_raw[s_cal_index] = raw;
 
-    rt_kprintf("menu: cal point %u raw=%d pressure=%d\r\n",
-               (unsigned int)(s_cal_index + 1U), (int)raw, (int)s_edit_value);
+    rt_kprintf("menu: cal point %c raw=%d pressure=%d\r\n",
+               (char)('A' + s_cal_index), (int)raw, (int)s_edit_value);
 
     if (s_cal_index < (uint8_t)(PARAM_CAL_POINTS - 1U))
     {
-        /* 自动切到下一点，直接显示该点压力并进入编辑态 */
+        /* 进入下一点：沿用该点原有标定压力，显示 A/B/C 提示后进入编辑 */
         s_cal_index++;
         s_edit_value = s_cal_pressure[s_cal_index];
-        s_cal_repeat_ticks = 0U;
+        s_cal_digit = 3U;
+        s_cal_banner_ticks = MENU_CAL_BANNER_TICKS;
+        s_cal_notice_ticks = 0U;
         s_blink_ticks = 0U;
         s_blink_on = true;
         s_state_ticks = 0U;
         s_display_dirty = true;
 
-        rt_kprintf("menu: calibrate point %u, pressure=%d\r\n",
-                   (unsigned int)(s_cal_index + 1U), (int)s_edit_value);
+        rt_kprintf("menu: cal point %c, pressure=%d\r\n",
+                   (char)('A' + s_cal_index), (int)s_edit_value);
         return;
     }
 
     if (!sensor_calibration_valid_arrays(s_cal_raw, s_cal_pressure))
     {
         rt_kprintf("menu: calibration invalid (raw monotonic / pressure increasing)\r\n");
-        menu_show_code(false, 4);
+        menu_show_error(4);
         return;
     }
 
@@ -408,7 +485,42 @@ static void menu_cal_confirm(void)
     rt_hw_interrupt_enable(level);
 
     rt_kprintf("menu: calibration complete, saving\r\n");
-    menu_do_save();
+
+    status = param_save();
+    if (status == PARAM_OK)
+    {
+        rt_kprintf("menu: param save ok\r\n");
+        menu_enter_select(false);
+    }
+    else
+    {
+        rt_kprintf("menu: param save failed %d\r\n", (int)status);
+        menu_show_error((int)status);
+    }
+}
+
+/**
+* @brief  显示标定页当前内容：采样失败提示 / A/B/C 提示 / 数值与选中位闪烁
+* @retval 无
+*/
+static void menu_cal_show_value(void)
+{
+    const char notice[4] = { 'E', '-', '3', ' ' };
+
+    if (s_cal_notice_ticks > 0U)
+    {
+        bsp_seg_show_text(notice, 0U);
+        return;
+    }
+
+    if (s_cal_banner_ticks > 0U)
+    {
+        bsp_seg_show_text(s_cal_labels[s_cal_index % PARAM_CAL_POINTS], 0U);
+        return;
+    }
+
+    /* 选中位闪烁；空白高位在开相显示横线，保证能看到当前选中的位置 */
+    bsp_seg_show_number_fixed_edit(s_edit_value, SENSOR_PRESSURE_DECIMALS, s_cal_digit, s_blink_on);
 }
 
 /**
@@ -446,25 +558,42 @@ static void menu_select_prev(bool log)
 }
 
 /**
-* @brief  按步长调整编辑值并夹紧到 [min, max]
-* @param  delta 增量（正负 step）
+* @brief  参数页选位：SET 短按循环选择闪烁位
 * @retval 无
+* @note   只在参数范围允许的位数内循环，例如范围 0~9 只能停在个位。
 */
-static void menu_adjust(int32_t delta)
+static void menu_edit_select_digit(void)
 {
+    if (s_edit_digit > s_edit_digit_min)
+    {
+        s_edit_digit--;
+    }
+    else
+    {
+        s_edit_digit = 3U;
+    }
+
+    s_blink_ticks = 0U;
+    s_blink_on = true;
+    s_display_dirty = true;
+    s_state_ticks = 0U;
+}
+
+/**
+* @brief  参数页按选中位增减
+* @param  direction >0=上，<0=下
+* @retval 无
+* @note   步长表与显示位对应：0=千位(1000)、1=百位(100)、2=十位(10)、3=个位(1)；
+*         结果超出 [min,max] 时不动作，避免按高位编辑时跨位跳变。
+*/
+static void menu_edit_adjust(int32_t direction)
+{
+    static const int32_t step_table[4] = { 1000, 100, 10, 1 };
     const menu_item_t *item = &s_menu_items[s_index];
-    int32_t next = s_edit_value + delta;
+    int32_t step = step_table[s_edit_digit];
+    int32_t next = s_edit_value + ((direction > 0) ? step : -step);
 
-    if (next < item->min_value)
-    {
-        next = item->min_value;
-    }
-    if (next > item->max_value)
-    {
-        next = item->max_value;
-    }
-
-    if (next != s_edit_value)
+    if ((next >= item->min_value) && (next <= item->max_value))
     {
         s_edit_value = next;
         s_blink_ticks = 0U;         /* 改动后立即显示新值，避免停在消隐相位 */
@@ -476,15 +605,25 @@ static void menu_adjust(int32_t delta)
 }
 
 /**
+* @brief  显示参数页当前值，选中位闪烁
+* @retval 无
+*/
+static void menu_edit_show_value(void)
+{
+    const menu_item_t *item = &s_menu_items[s_index];
+
+    bsp_seg_show_number_fixed_edit(s_edit_value, item->decimals, s_edit_digit, s_blink_on);
+}
+
+/**
 * @brief  处理 UP/DOWN 的方向动作
 * @param  direction >0=上，<0=下
 * @param  log       true=打印选择日志
 * @retval 无
+* @note   参数页和 P99 标定页都按当前选中的显示位增减，连发由 menu_process_keys 的按住计时负责。
 */
 static void menu_handle_up_down(int32_t direction, bool log)
 {
-    const menu_item_t *item;
-
     s_state_ticks = 0U;
 
     if (s_state == MENU_STATE_SELECT)
@@ -500,21 +639,12 @@ static void menu_handle_up_down(int32_t direction, bool log)
     }
     else if (s_state == MENU_STATE_EDIT)
     {
-        item = &s_menu_items[s_index];
-        menu_adjust((direction > 0) ? item->step : -item->step);
+        /* 按当前选中的显示位增减 */
+        menu_edit_adjust(direction);
     }
     else if (s_state == MENU_STATE_CAL_EDIT)
     {
-        /* log=true 表示本次是新按下（非连发），连发计数清零后从慢速步长开始 */
-        if (log)
-        {
-            s_cal_repeat_ticks = 0U;
-        }
-        else if (s_cal_repeat_ticks < 0xFFFFU)
-        {
-            s_cal_repeat_ticks++;
-        }
-
+        /* 按当前选中的显示位增减；连发由 menu_process_keys 的按住计时负责 */
         menu_cal_adjust(direction);
     }
     else
@@ -524,12 +654,14 @@ static void menu_handle_up_down(int32_t direction, bool log)
 }
 
 /**
-* @brief  CONFIRM 短按：选择态进入编辑（P8 执行保存），编辑态写回 RAM
+* @brief  CONFIRM 短按：密码页进入参数页/动作项，参数页立即保存并回密码页，
+*         P99 标定页确认当前点并进入下一点
 * @retval 无
 */
 static void menu_confirm_short(void)
 {
     int32_t *field;
+    param_status_t status;
 
     s_state_ticks = 0U;
 
@@ -558,11 +690,24 @@ static void menu_confirm_short(void)
         *field = s_edit_value;
         rt_kprintf("menu: set P%02u = %d\r\n",
                    (unsigned int)s_menu_items[s_index].number, (int)s_edit_value);
-        menu_enter_select(false);
+
+        /* 参数页按确定立即落盘，成功后回密码页 */
+        status = param_save();
+        if (status == PARAM_OK)
+        {
+            rt_kprintf("menu: param save ok\r\n");
+            menu_enter_select(false);
+        }
+        else
+        {
+            rt_kprintf("menu: param save failed %d\r\n", (int)status);
+            menu_show_error((int)status);
+        }
     }
     else if (s_state == MENU_STATE_CAL_EDIT)
     {
-        menu_cal_confirm();
+        /* 标定页 CONFIRM 确认当前点并进入下一点 */
+        menu_cal_confirm_point();
     }
     else if (s_state == MENU_STATE_NORMAL)
     {
@@ -580,7 +725,7 @@ static void menu_confirm_short(void)
 }
 
 /**
-* @brief  CONFIRM 长按：放弃编辑并返回正常显示
+* @brief  CONFIRM 长按：放弃编辑 / 取消标定并返回正常显示
 * @retval 无
 */
 static void menu_confirm_long(void)
@@ -594,8 +739,7 @@ static void menu_confirm_long(void)
     }
     else if (s_state == MENU_STATE_CAL_EDIT)
     {
-        rt_kprintf("menu: calibration cancelled\r\n");
-        menu_enter_normal();
+        menu_cal_cancel();
     }
     else if (s_state == MENU_STATE_SELECT)
     {
@@ -608,36 +752,26 @@ static void menu_confirm_long(void)
 }
 
 /**
-* @brief  显示操作结果并进入提示态
-* @param  ok   true=成功显示 "1"
+* @brief  显示保存/操作失败代码并进入提示态；提示结束后回密码页
 * @param  code 失败码（取绝对值，显示 "E-n"，n>9 时按 9 显示）
 * @retval 无
+* @note   保存成功不再显示 "1"，直接回密码页；只有失败才进入本提示态。
 */
-static void menu_show_code(bool ok, int code)
+static void menu_show_error(int code)
 {
-    if (ok)
+    if (code < 0)
     {
-        s_feedback_text[0] = '1';
-        s_feedback_text[1] = ' ';
-        s_feedback_text[2] = ' ';
-        s_feedback_text[3] = ' ';
+        code = -code;
     }
-    else
+    if (code > 9)
     {
-        if (code < 0)
-        {
-            code = -code;
-        }
-        if (code > 9)
-        {
-            code = 9;
-        }
+        code = 9;
+    }
 
-        s_feedback_text[0] = 'E';
-        s_feedback_text[1] = '-';
-        s_feedback_text[2] = (char)('0' + code);
-        s_feedback_text[3] = ' ';
-    }
+    s_feedback_text[0] = 'E';
+    s_feedback_text[1] = '-';
+    s_feedback_text[2] = (char)('0' + code);
+    s_feedback_text[3] = ' ';
 
     s_state = MENU_STATE_FEEDBACK;
     s_feedback_ticks = MENU_FEEDBACK_TICKS;
@@ -646,7 +780,7 @@ static void menu_show_code(bool ok, int code)
 }
 
 /**
-* @brief  执行保存（P8 或三点标定完成）并进入结果提示态
+* @brief  执行保存（P8）并进入结果提示态
 * @retval 无
 */
 static void menu_do_save(void)
@@ -656,12 +790,12 @@ static void menu_do_save(void)
     if (status == PARAM_OK)
     {
         rt_kprintf("menu: param save ok\r\n");
-        menu_show_code(true, 0);
+        menu_enter_select(false);
     }
     else
     {
         rt_kprintf("menu: param save failed %d\r\n", (int)status);
-        menu_show_code(false, (int)status);
+        menu_show_error((int)status);
     }
 }
 
@@ -681,14 +815,14 @@ static void menu_do_zero(void)
     if (!sensor_calibration_valid(param))
     {
         rt_kprintf("menu: zero failed, not calibrated\r\n");
-        menu_show_code(false, 4);
+        menu_show_error(4);
         return;
     }
 
     if (sensor_get_last_raw(&raw) != SENSOR_OK)
     {
         rt_kprintf("menu: zero failed, no sample\r\n");
-        menu_show_code(false, 3);
+        menu_show_error(3);
         return;
     }
 
@@ -700,17 +834,17 @@ static void menu_do_zero(void)
     status = param_save();
     if (status == PARAM_OK)
     {
-        menu_show_code(true, 0);
+        menu_enter_select(false);
     }
     else
     {
         rt_kprintf("menu: zero save failed %d\r\n", (int)status);
-        menu_show_code(false, (int)status);
+        menu_show_error((int)status);
     }
 }
 
 /**
-* @brief  显示选择态参数号（P01~P18）
+* @brief  显示密码页参数号（P01~P99）
 * @retval 无
 */
 static void menu_show_select(void)
@@ -724,30 +858,6 @@ static void menu_show_select(void)
     text[3] = ' ';
 
     bsp_seg_show_text(text, 0U);
-}
-
-/**
-* @brief  显示编辑态数值（on=false 时全灭，实现闪烁）
-* @param  on true=显示，false=消隐
-* @retval 无
-*/
-static void menu_show_edit(bool on)
-{
-    if (!on)
-    {
-        bsp_seg_clear();
-        return;
-    }
-
-    if (s_state == MENU_STATE_CAL_EDIT)
-    {
-        /* 标定压力按固定两位小数显示，0 显示 "0.00" */
-        bsp_seg_show_number_fixed(s_edit_value, SENSOR_PRESSURE_DECIMALS);
-    }
-    else
-    {
-        bsp_seg_show_number_fixed(s_edit_value, s_menu_items[s_index].decimals);
-    }
 }
 
 /**
@@ -838,8 +948,11 @@ static void menu_refresh_display(void)
             break;
 
         case MENU_STATE_EDIT:
+            menu_edit_show_value();
+            break;
+
         case MENU_STATE_CAL_EDIT:
-            menu_show_edit(s_blink_on);
+            menu_cal_show_value();
             break;
 
         case MENU_STATE_FEEDBACK:
@@ -889,16 +1002,18 @@ static void menu_process_keys(void)
         }
         else if (s_state == MENU_STATE_EDIT)
         {
-            rt_kprintf("menu: cancel edit\r\n");
-            menu_enter_select(false);
+            /* 参数页 SET 作为“移位”键，循环选择闪烁位 */
+            menu_edit_select_digit();
         }
         else if (s_state == MENU_STATE_CAL_EDIT)
         {
-            menu_cal_cancel();
+            /* 标定页 SET 作为“移位”键，循环选择闪烁位 */
+            menu_cal_select_digit();
         }
         else
         {
-            /* SELECT：说明书只定义 SET 进入菜单，选择态不重复动作 */
+            /* 密码页 SET 返回主页面 */
+            menu_enter_normal();
         }
     }
 
@@ -989,13 +1104,12 @@ static void menu_process_keys(void)
 }
 
 /**
-* @brief  状态计时：菜单超时、编辑闪烁、保存结果提示
+* @brief  状态计时：菜单超时、标定点提示、编辑闪烁、保存结果提示
 * @retval 无
 */
 static void menu_update_state(void)
 {
-    if ((s_state == MENU_STATE_SELECT) || (s_state == MENU_STATE_EDIT) ||
-        (s_state == MENU_STATE_CAL_EDIT))
+    if ((s_state == MENU_STATE_SELECT) || (s_state == MENU_STATE_EDIT))
     {
         s_state_ticks++;
         if (s_state_ticks >= MENU_IDLE_TIMEOUT_TICKS)
@@ -1003,6 +1117,28 @@ static void menu_update_state(void)
             rt_kprintf("menu: timeout\r\n");
             menu_enter_normal();
             return;
+        }
+    }
+
+    if (s_state == MENU_STATE_CAL_EDIT)
+    {
+        /* 标定页不参与 30 s 超时；A/B/C 提示和采样失败提示各自倒计时 */
+        if (s_cal_banner_ticks > 0U)
+        {
+            s_cal_banner_ticks--;
+            if (s_cal_banner_ticks == 0U)
+            {
+                s_display_dirty = true;
+            }
+        }
+
+        if (s_cal_notice_ticks > 0U)
+        {
+            s_cal_notice_ticks--;
+            if (s_cal_notice_ticks == 0U)
+            {
+                s_display_dirty = true;
+            }
         }
     }
 
@@ -1023,6 +1159,7 @@ static void menu_update_state(void)
             s_feedback_ticks--;
             if (s_feedback_ticks == 0U)
             {
+                /* 所有参数/动作/标定结果提示结束后都回密码页 */
                 menu_enter_select(false);
             }
         }
@@ -1071,7 +1208,11 @@ rt_err_t app_menu_init(void)
     s_normal_decimals = 0U;
     s_normal_valid = false;
     s_cal_index = 0U;
-    s_cal_repeat_ticks = 0U;
+    s_cal_digit = 3U;
+    s_cal_banner_ticks = 0U;
+    s_cal_notice_ticks = 0U;
+    s_edit_digit = 3U;
+    s_edit_digit_min = 0U;
     s_confirm_wait_release = false;
     s_confirm_handled = false;
     s_confirm_ticks = 0U;
