@@ -79,21 +79,24 @@
 // </e>
 
 // <h>IPC(线程间通信)配置
-// <i>当前未使用IPC；需要时取消注释，并把 ipc.c 加回工程的 RT-Thread 分组
+// <i>已启用；ipc.c 已登记到 uvprojx 与 eide.yml 的 RT-Thread 分组。
+// <i>无 heap，只能用静态对象：rt_sem_init/rt_mutex_init/rt_event_init/rt_mb_init/rt_mq_init，
+// <i>不能用对应的 *_create/*_delete（整段被 RT_USING_HEAP 包住）。
+// <i>不用哪类就注释掉，可省 Flash；ENABLE 后需重新编译。
 // <c1>使用信号量
-//#define RT_USING_SEMAPHORE
+#define RT_USING_SEMAPHORE
 // </c>
 // <c1>使用互斥量
-//#define RT_USING_MUTEX
+#define RT_USING_MUTEX
 // </c>
 // <c1>使用事件
-//#define RT_USING_EVENT
+#define RT_USING_EVENT
 // </c>
 // <c1>使用邮箱
-//#define RT_USING_MAILBOX
+#define RT_USING_MAILBOX
 // </c>
 // <c1>使用消息队列
-//#define RT_USING_MESSAGEQUEUE
+#define RT_USING_MESSAGEQUEUE
 // </c>
 // </h>
 

@@ -32,7 +32,7 @@ void SVC_Handler(void);
 /* PendSV/SysTick/HardFault 由 RT-Thread 端口提供（context_rvds.S / board.c） */
 
 /* 外设中断服务程序入口：按需在此追加 */
-/* void XXX_IRQHandler(void); */
+void EXTI0_1_IRQHandler(void);       /* EXTI 线 0/1：PF1 = HX710B DOUT 下降沿 */
 
 #ifdef __cplusplus
 }

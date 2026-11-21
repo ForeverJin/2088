@@ -252,7 +252,7 @@
               <IROM>
                 <Type>1</Type>
                 <StartAddress>0x8000000</StartAddress>
-                <Size>0xFC00</Size>
+                <Size>0xfc00</Size>
               </IROM>
               <XRAM>
                 <Type>0</Type>
@@ -277,7 +277,7 @@
               <OCR_RVCT4>
                 <Type>1</Type>
                 <StartAddress>0x8000000</StartAddress>
-                <Size>0xFC00</Size>
+                <Size>0xfc00</Size>
               </OCR_RVCT4>
               <OCR_RVCT5>
                 <Type>1</Type>
@@ -459,6 +459,11 @@
               <FileType>1</FileType>
               <FilePath>..\Source\app_alarm.c</FilePath>
             </File>
+            <File>
+              <FileName>app_log.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\app_log.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -578,6 +583,11 @@
               <FileName>idle.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\rtthread-nano\rt-thread\src\idle.c</FilePath>
+            </File>
+            <File>
+              <FileName>ipc.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\rtthread-nano\rt-thread\src\ipc.c</FilePath>
             </File>
             <File>
               <FileName>irq.c</FileName>

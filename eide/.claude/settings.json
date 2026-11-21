@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(command -v pdftotext)",
+      "Bash(command -v python)",
+      "Bash(command -v python3)",
+      "Bash(python -c \"import pypdf; print\\('pypdf ok'\\)\")",
+      "Bash(python -c \"import fitz; print\\('fitz ok'\\)\")",
+      "Bash(pdftotext -layout \"DOC/C78447_模数转换芯片ADC_HX710B_规格书_WJ210830 \\(1\\).PDF\" -)",
+      "Bash(python -I -c ' *)",
+      "Bash(sed -n '95,220p' /tmp/hx710b.txt)",
+      "Read(//tmp/**)"
+    ]
+  }
+}

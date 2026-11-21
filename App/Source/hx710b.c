@@ -10,8 +10,11 @@
 *   1. 不使用 std_delayus()/std_delayms()：它们直接改写 SysTick 装载值，会破坏
 *      RT-Thread 的 1ms 节拍（进而影响调度与 IWDG 喂狗）。这里改用 board.c 提供的
 *      rt_hw_us_delay()（NOP 循环），只用于 SCK 的亚微秒级电平保持。
-*   2. 等待转换完成用 rt_thread_mdelay(1) + 超时判断，不裸自旋，保证 idle 线程能喂狗。
+*   2. 等待转换完成：默认由 PF1 下降沿 EXTI 释放信号量，读取线程用 rt_sem_take()
+*      阻塞等待（保留超时，绝不永久阻塞）；HX710B_USING_DOUT_EXTI=0 时退回 1ms 轮询。
 *   3. 读一次数据约 25 个脉冲 × 2us，远小于 60us 的掉电门限。
+*   4. DOUT 在读取期间是数据线，24 位数据中的 1→0 会产生下降沿。因此读数据前后
+*      必须关闭/重新打开 EXTI 下降沿触发，否则数据位会被误当成“转换完成”。
 *
 **************************************************************************************************
 * @attention
@@ -24,6 +27,11 @@
 #include <rtthread.h>
 #include <rthw.h>
 #include "hx710b.h"
+
+/*-------------------------------------------variables------------------------------------------*/
+#if HX710B_USING_DOUT_EXTI
+static struct rt_semaphore s_ready_sem;     /* 一次“转换完成”对应一个令牌 */
+#endif
 
 /*-------------------------------------------functions------------------------------------------*/
 /**
@@ -39,9 +47,52 @@ bool hx710b_is_ready(void)
 * @brief  等待数据就绪
 * @param  timeout_ms 超时时间（ms），0 表示只查询一次
 * @retval true=就绪，false=超时
+* @note   EXTI 模式下每次等待最多消费一个令牌：
+*         - 引脚已低时用 rt_sem_trytake() 顺手清掉 ISR 放的令牌，避免稳态下
+*           信号量计数随每次转换无界增长（初始化时可能尚无令牌，取不到也算就绪）；
+*         - 陈旧令牌会让 take 立即返回但引脚仍为高，循环会继续等真正的下降沿；
+*         - 超时必须保留：永久阻塞会让传感器失效时 idle 继续喂狗，IWDG 无法复位。
 */
 static bool hx710b_wait_ready(uint32_t timeout_ms)
 {
+#if HX710B_USING_DOUT_EXTI
+    rt_tick_t deadline;
+
+    if (hx710b_is_ready())
+    {
+        (void)rt_sem_trytake(&s_ready_sem);
+        return true;
+    }
+
+    if (timeout_ms == 0U)
+    {
+        return false;
+    }
+
+    deadline = rt_tick_get() + rt_tick_from_millisecond((rt_int32_t)timeout_ms);
+
+    while (1)
+    {
+        rt_int32_t remain;
+
+        if (hx710b_is_ready())
+        {
+            (void)rt_sem_trytake(&s_ready_sem);
+            return true;
+        }
+
+        remain = (rt_int32_t)(deadline - rt_tick_get());
+        if (remain <= 0)
+        {
+            return false;
+        }
+
+        if (rt_sem_take(&s_ready_sem, remain) != RT_EOK)
+        {
+            return false;
+        }
+    }
+#else
     rt_tick_t start;
     rt_tick_t timeout_ticks;
 
@@ -69,6 +120,7 @@ static bool hx710b_wait_ready(uint32_t timeout_ms)
     }
 
     return true;
+#endif
 }
 
 /**
@@ -105,6 +157,9 @@ static uint32_t hx710b_clock_pulse(bool sample)
 void hx710b_init(void)
 {
     std_gpio_init_t init;
+#if HX710B_USING_DOUT_EXTI
+    std_exti_init_t exti;
+#endif
 
     std_rcc_gpio_clk_enable(DPS_GPIOF_CLK);
 
@@ -124,7 +179,41 @@ void hx710b_init(void)
     init.mode = GPIO_MODE_INPUT;
     init.pull = GPIO_NOPULL;
     std_gpio_init(DPS_HX710B_DOUT_PORT, &init);
+
+#if HX710B_USING_DOUT_EXTI
+    /* 信号量必须先于 EXTI/NVIC 初始化，避免 ISR 访问未初始化对象 */
+    (void)rt_sem_init(&s_ready_sem, "hx710b", 0, RT_IPC_FLAG_FIFO);
+
+    std_exti_struct_init(&exti);
+    exti.line_id = DPS_HX710B_DOUT_EXTI_LINE;
+    exti.mode    = EXTI_MODE_INTERRUPT;
+    exti.trigger = EXTI_TRIGGER_FALLING;
+    exti.gpio_id = DPS_HX710B_DOUT_EXTI_PORT;
+
+    /* 先清掉初始化前的残留边沿，再配置下降沿触发 */
+    std_exti_clear_pending(exti.line_id);
+    std_exti_init(&exti);
+
+    /* 有意在此处配置 NVIC：hx710b_init() 由 main() -> sensor_init() 调用，
+     * 早于测量线程启动；放在这里可让 sensor 抽象层继续隐藏 HX710B 细节。 */
+    NVIC_SetPriority(DPS_HX710B_DOUT_EXTI_IRQn, NVIC_PRIO_3);
+    NVIC_EnableIRQ(DPS_HX710B_DOUT_EXTI_IRQn);
+#endif
 }
+
+#if HX710B_USING_DOUT_EXTI
+/**
+* @brief  DOUT 下降沿中断处理（由 EXTI0_1_IRQHandler 调用）
+* @retval 无
+* @note   ISR 里只清挂起位并释放“转换完成”令牌，不读数据、不延时。
+*         读取期间下降沿触发已被 hx710b_read_raw() 关闭，不会收到数据位翻转。
+*/
+void hx710b_dout_falling_isr(void)
+{
+    std_exti_clear_pending(DPS_HX710B_DOUT_EXTI_LINE);
+    (void)rt_sem_release(&s_ready_sem);
+}
+#endif
 
 /**
 * @brief  读取一次原始转换值
@@ -158,6 +247,11 @@ int32_t hx710b_read_raw(int32_t *raw, hx710b_next_t next, uint32_t timeout_ms)
         return HX710B_ERR_TIMEOUT;
     }
 
+#if HX710B_USING_DOUT_EXTI
+    /* 读取期间 DOUT 变成数据线，1→0 会产生下降沿；先关触发，避免假令牌 */
+    std_exti_falling_trigger_disable(DPS_HX710B_DOUT_EXTI_LINE);
+#endif
+
     /* 24 位数据，MSB 在前 */
     for (i = 0U; i < 24U; i++)
     {
@@ -170,6 +264,12 @@ int32_t hx710b_read_raw(int32_t *raw, hx710b_next_t next, uint32_t timeout_ms)
     {
         (void)hx710b_clock_pulse(false);
     }
+
+#if HX710B_USING_DOUT_EXTI
+    /* 清掉读取期间可能残留的挂起位，再恢复下降沿触发 */
+    std_exti_clear_pending(DPS_HX710B_DOUT_EXTI_LINE);
+    std_exti_falling_trigger_enable(DPS_HX710B_DOUT_EXTI_LINE);
+#endif
 
     /* 24 位补码符号扩展到 32 位 */
     if ((value & 0x00800000UL) != 0U)

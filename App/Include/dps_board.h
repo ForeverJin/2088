@@ -134,6 +134,12 @@ extern "C" {
 #define DPS_HX710B_SCK_PORT             GPIOF
 #define DPS_HX710B_SCK_PIN              GPIO_PIN_2          /* PF2，时钟输出（外部 5.1k 上拉到 5V） */
 
+/* PF1 对应 EXTI 线 1，端口选择 GPIOF（见 std_exti.h 的 std_exti_set_gpio）。
+ * 该线用于“转换完成”（DOUT 下降沿）中断，读取数据期间必须关闭下降沿触发。 */
+#define DPS_HX710B_DOUT_EXTI_LINE       EXTI_LINE_GPIO_PIN1
+#define DPS_HX710B_DOUT_EXTI_PORT       EXTI_GPIOF
+#define DPS_HX710B_DOUT_EXTI_IRQn       EXTI0_1_IRQn
+
 /************************************************************************************************/
 /*                                     HX710B 时序参数                                          */
 /************************************************************************************************/

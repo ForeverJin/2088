@@ -7,6 +7,10 @@
 *                     接口：DOUT 低表示一次转换就绪；拉低 SCK 后逐位送出 24 位补码数据，
 *                     之后再补 1~3 个时钟脉冲，选择下一次转换的通道/增益（HX710 系列惯例）。
 *
+*                     就绪等待有两种实现，由 HX710B_USING_DOUT_EXTI 选择：
+*                       =1：PF1 下降沿 EXTI 中断释放信号量，读取线程阻塞等待（默认）；
+*                       =0：1ms 轮询 DOUT 电平（原实现，硬件电平未确认时可退回）。
+*
 **************************************************************************************************
 * @attention
 * 本仓库没有 HX710B 器件手册，以下参数按 HX710 系列通用时序实现，首次上板必须实测波形核对：
@@ -38,6 +42,13 @@ extern "C" {
 /*------------------------------------------includes--------------------------------------------*/
 #include "dps_board.h"
 
+/*-------------------------------------------defines--------------------------------------------*/
+/* 1=DOUT 下降沿中断+信号量；0=保留 1ms 轮询（PF1 的 5V 电平未确认时可一键退回）。
+ * 两种实现共用 hx710b_read_raw() 的对外语义：timeout_ms=0 表示只查询一次。 */
+#ifndef HX710B_USING_DOUT_EXTI
+#define HX710B_USING_DOUT_EXTI          1
+#endif
+
 /*-----------------------------------------type define------------------------------------------*/
 /**
 * @brief  附加脉冲数：决定"下一次转换"的通道与增益
@@ -66,6 +77,11 @@ bool hx710b_is_ready(void);
 int32_t hx710b_read_raw(int32_t *raw, hx710b_next_t next, uint32_t timeout_ms);
 void hx710b_power_down(void);
 void hx710b_power_up(void);
+
+#if HX710B_USING_DOUT_EXTI
+/* EXTI0_1_IRQHandler 调用：清中断挂起位并释放“转换完成”信号量 */
+void hx710b_dout_falling_isr(void);
+#endif
 
 #ifdef __cplusplus
 }

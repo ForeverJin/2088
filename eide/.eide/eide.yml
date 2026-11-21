@@ -58,6 +58,7 @@ virtualFolder:
         - path: ../rtthread-nano/rt-thread/src/clock.c
         - path: ../rtthread-nano/rt-thread/src/components.c
         - path: ../rtthread-nano/rt-thread/src/idle.c
+        - path: ../rtthread-nano/rt-thread/src/ipc.c
         - path: ../rtthread-nano/rt-thread/src/irq.c
         - path: ../rtthread-nano/rt-thread/src/kservice.c
         - path: ../rtthread-nano/rt-thread/src/object.c

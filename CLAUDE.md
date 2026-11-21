@@ -160,7 +160,7 @@ P1～P18 存放在 Flash 最后两页，应用 IROM 已收缩到 `0xFC00`：
 
 - `bsp_seg.c`：内部静态线程（优先级 6）每 2 ms 切换一位，整帧 8 ms（125 Hz）。扫描顺序是“关全部位选 → 更新段线 → 开当前位”。`seg_buffer[]`/`seg_dp_mask` 由写者关中断整体更新，业务只调 `bsp_seg_show_number_fixed()`（固定小数、整数位补 0，压力用它）/ `bsp_seg_show_number_fixed_edit()`（选中位闪烁，空白高位在开相补 0，参数页/P99 用）/ `bsp_seg_show_number_fixed_mask()`（按位消隐，内部复用）/ `bsp_seg_show_number_dp()` / `bsp_seg_show_digits()` / `bsp_seg_show_text()`（支持 0~9、P/E、A/B/C、负号）。若上板发现四位整体镜像，按注释调整 `seg_digits[]` 的顺序，菜单逻辑不用改。
 - `bsp_key.c`：`bsp_key_scan()` 由调用方周期驱动（菜单线程 10 ms），连续 3 次采样一致才认账（约 30 ms）。提供稳定电平 `bsp_key_is_down()` 和读后清除的按下事件 `bsp_key_pressed_event()`。
-- `app_menu.c`：密码页 + 参数设置页状态机。正常显示 →（短按 SET/菜单键）密码页 `P01…P18/P08/P98/P99`；UP/DOWN 选择，CONFIRM 进入参数页或执行动作项；密码页短按 SET 返回正常显示，长按 CONFIRM 或 30 s 超时返回正常显示。参数页 SET 选位（范围由 `max_value` 决定），UP/DOWN 按选中位增减，CONFIRM 写回参数并**立即 `param_save()`**，**成功后直接回密码页（不再显示 `1`）**，失败显示 `E-1`/`E-2` 约 800 ms 后回密码页；长按 CONFIRM 或 30 s 超时返回正常显示。UP/DOWN 按住 500 ms 后每 100 ms 连发。
+- `app_menu.c`：密码页 + 参数设置页状态机。正常显示 →（短按 SET/菜单键）密码页 `P01…P99`（连续编号，UP/DOWN 逐个选择；其中只有 P1～P18、P8、P98、P99 有定义，P19～P97 可选中但 CONFIRM 不执行动作）；CONFIRM 进入参数页或执行动作项；密码页短按 SET 返回正常显示，长按 CONFIRM 或 30 s 超时返回正常显示。参数页 SET 选位（范围由 `max_value` 决定），UP/DOWN 按选中位增减，CONFIRM 写回参数并**立即 `param_save()`**，**成功后直接回密码页（不再显示 `1`）**，失败显示 `E-1`/`E-2` 约 800 ms 后回密码页；长按 CONFIRM 或 30 s 超时返回正常显示。UP/DOWN 按住 500 ms 后每 100 ms 连发。
 - **P98 零点清零**：密码页选 P98 后 CONFIRM，采集当前压力存为 `zero_offset` 并**自动 `param_save()`**；未标定 `E-4`、采样超时 `E-3`、保存失败 `E-1`/`E-2`，结果提示后回密码页。零点不改变三点标定数据，只做整体平移。
 - **P99 三点标定**（对照量产参考工程的操作习惯）：密码页选 `P99` 后 CONFIRM 进入；每点先显示 `A`/`B`/`C` 约 1 秒，随后显示该点压力（0.01 MPa，两位小数）。**SET 选位**（个分位→十分位→个位→十位循环），**UP/DOWN 按选中位增减**（1/10/100/1000，即 0.01/0.10/1.00/10.00 MPa，越界不动作），**CONFIRM 取 `sensor_get_last_raw()` 并进入下一点**。第 3 点 CONFIRM 后统一校验压力递增 + 原始值单调（允许反相）+ 相邻跨度 ≥ 1000，通过才整体写回参数、清零 `zero_offset` 并**自动 `param_save()`**，**成功后直接回密码页（不再显示 `1`）**；失败 `E-4` 不写 RAM/Flash；采样失败提示 `E-3` 并停留在当前点，恢复后可重试。标定用局部缓冲，长按 CONFIRM 取消并回正常显示，原标定不变；**标定页不参与 30 s 超时**。
 - **参数页 CONFIRM 立即 `param_save()` 写 Flash**；P8 保留为“保存全部”的快捷命令。选位范围由 `max_value` 的位数决定：≤9 仅个位，≤99 个位/十位，≤999 个位/十位/百位，≤9999 四位；2 位小数参数按 0.01 存储，对应 0.01/0.10/1.00/10.00。SET 在密码页返回正常显示，在参数页/P99 标定页作为“移位”键；CONFIRM 在参数页保存并回密码页，在 P99 标定页确认当前点。
@@ -193,7 +193,7 @@ P1～P18 存放在 Flash 最后两页，应用 IROM 已收缩到 `0xFC00`：
 
 业务层不直接调用本驱动，统一经 `sensor_hx710b.c` 适配为 `sensor_ops_t`（固定 A 通道增益 128）；`hx710b_init()` 只在后端 init 中被调用。两线位操作：SCK=PF2（输出），DOUT=PF1（输入，外部 5.1k 上拉到 5 V）。DOUT 变低表示一次转换完成；读 24 位补码后补 1/2/3 个脉冲选择**下一次**转换的通道/增益（`HX710B_NEXT_A_GAIN128` / `B_GAIN32` / `A_GAIN64`）。所以改增益后第一次读到的仍是旧增益结果，业务侧应丢弃一次。
 
-- 等待就绪用 `rt_thread_mdelay(1)` + 超时（默认 `HX710B_READY_TIMEOUT_MS` = 400 ms，按 10 Hz 型号留余量），不裸自旋。
+- 等待就绪默认走 **PF1 下降沿 EXTI + 信号量**：`hx710b.c` 的 `s_ready_sem` 由 `interrupts.c` 的 `EXTI0_1_IRQHandler` 释放，测量线程用 `rt_sem_take()` 阻塞等待（**保留超时**，默认 `HX710B_READY_TIMEOUT_MS` = 400 ms；永久阻塞会让传感器失效时 IWDG 无法复位）。读取 24 位期间 DOUT 是数据线，必须临时关闭下降沿触发、读完清 pending 再打开。`hx710b.h` 的 `HX710B_USING_DOUT_EXTI=0` 可退回 1 ms 轮询。
 - SCK 半周期用 `rt_hw_us_delay(HX710B_SCK_HALF_US)`，**绝不能用** `std_delayus()`。采样点在 SCK 拉低之后，与量产参考工程（`参考/Core/Src/HX710B.c`）一致。
 - **原始码处理**（`sensor_hx710b.c`，逐条对齐参考工程）：
   - 保留完整 24 位原码，不做任何移位（参考工程明确“不再 >>10”，只有更早的 51/三屏工程做过 `>>10`）；
@@ -238,7 +238,7 @@ L <秒>s P=<压力> W=<重量> r=<原始值> c=<标定有效> s=<饱和> a=<报�
 
 ## 源码布局与职责
 
-- `App/Source/` —— `main.c`（入口、复位原因、初始化顺序、测量线程）、`board.c`（RT-Thread 板级移植：SysTick、`rt_hw_board_init`、`rt_hw_us_delay`、控制台输出）、`common.c`（系统时钟、IWDG，以及后续通用外设初始化）、`interrupts.c`（NMI/SVC 与强定义的 HardFault）、`bsp_gpio.c`（继电器/光耦/指示灯）、`bsp_key.c`（按键消抖）、`bsp_seg.c`（数码管扫描线程与显示格式化）、`hx710b.c`（压力 ADC 位操作）、`sensor.c`（传感器抽象层、三点标定换算与外推、零点减法）、`sensor_hx710b.c`（HX710B 后端：开机预热、异常码剔除、10 点滑窗滤波）、`param.c`（参数默认值与 Flash 持久化）、`app_menu.c`（参数菜单线程、P98 零点与 P99 标定）、`app_measure.c`（P17 滤波与 P9 压力/重量换算）、`app_alarm.c`（检测/报警状态机、继电器与指示灯）、`app_log.c`（日志线程与编译期/运行期开关）
+- `App/Source/` —— `main.c`（入口、复位原因、初始化顺序、测量线程）、`board.c`（RT-Thread 板级移植：SysTick、`rt_hw_board_init`、`rt_hw_us_delay`、控制台输出）、`common.c`（系统时钟、IWDG，以及后续通用外设初始化）、`interrupts.c`（NMI/SVC、EXTI0_1 中断、强定义的 HardFault）、`bsp_gpio.c`（继电器/光耦/指示灯）、`bsp_key.c`（按键消抖）、`bsp_seg.c`（数码管扫描线程与显示格式化）、`hx710b.c`（压力 ADC 位操作）、`sensor.c`（传感器抽象层、三点标定换算与外推、零点减法）、`sensor_hx710b.c`（HX710B 后端：开机预热、异常码剔除、10 点滑窗滤波）、`param.c`（参数默认值与 Flash 持久化）、`app_menu.c`（参数菜单线程、P98 零点与 P99 标定）、`app_measure.c`（P17 滤波与 P9 压力/重量换算）、`app_alarm.c`（检测/报警状态机、继电器与指示灯）、`app_log.c`（日志线程与编译期/运行期开关）
 - `App/Include/` —— `rtconfig.h`（内核配置）、`dps_board.h`（引脚唯一来源）、`dps_rtt.h`、`common.h`、`main.h`、`interrupts.h`、`sensor.h`、各 BSP/业务头文件
 - `Drivers/` —— 厂商 STD 库（18 个 `std_*.c` 全部编入，链接器丢弃未引用函数）与 CMSIS；是 `../CIU32F032_STDLib_V1.0.1/Drivers/` 的副本，升级时从上游同步并保持两套工程登记一致
 - `rtthread-nano/` —— RT-Thread Nano 源码子集；**只有两套工程文件里列出的文件会被编译**（不是整棵树）
@@ -253,7 +253,7 @@ L <秒>s P=<压力> W=<重量> r=<原始值> c=<标定有效> s=<饱和> a=<报�
 - **中断服务程序**：在 `interrupts.c` 实现，在 `interrupts.h` 声明。
 - **绝不定义** `PendSV_Handler`、`SysTick_Handler`、`HardFault_Handler` —— 它们分别由 `rtthread-nano/.../context_rvds.S` 与 `App/Source/board.c` 提供，重复定义是链接错误。
 - **不要关闭** `RT_USING_LIBC`（armcc 下 `rtthread.h` 的 `va_list` 依赖它）和 `RT_USING_IDLE_HOOK`（`rt_thread_idle_sethook` 的声明来源，喂狗依赖它）。
-- **启用 IPC**（信号量/互斥量/事件/邮箱/消息队列）：在 `rtconfig.h` 打开对应宏，**同时**把 `rtthread-nano/rt-thread/src/ipc.c` 加进两套工程文件。
+- **IPC 已启用**（信号量/互斥量/事件/邮箱/消息队列，见 `rtconfig.h`）；`rtthread-nano/rt-thread/src/ipc.c` **已登记**在两套工程文件里，不要再加第二次。只保留用到的类型时，注释掉 `rtconfig.h` 里对应的 `RT_USING_*` 宏即可（链接器本就会丢弃未引用的 IPC 函数，宏只影响对象类型表与 TCB 字段）。无堆模式下只能用静态对象（`rt_sem_init`/`rt_mutex_init`/`rt_event_init`/`rt_mb_init`/`rt_mq_init`），`*_create`/`*_delete` 不可用。
 - **代码风格**：`.clang-format` 位于 `eide/` —— Microsoft 基础风格，4 空格缩进，不用 Tab，不限列宽，Linux 大括号风格，case 标签缩进，连续赋值对齐。沿用现有的分节注释风格（`/*---- includes ----*/`、Doxygen `@brief/@param/@retval/@note` 文件头）。
 
 ## 硬件 / 调试备注

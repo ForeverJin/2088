@@ -8,7 +8,7 @@
 * @attention
 * 交互状态机（密码页 + 参数设置页）：
 *   NORMAL   --短按SET(菜单键)--> SELECT(密码页, P01)
-*   SELECT   --UP/DOWN--> 选择 P01…P18/P08/P98/P99
+*   SELECT   --UP/DOWN--> 选择 P01…P99（连续编号；未定义的 P19~P97 可选中但不执行动作）
 *   SELECT   --短按CONFIRM(确定键)--> EDIT（参数页）/ P8 保存 / P98 零点 / P99 标定
 *   SELECT   --短按SET--> NORMAL；长按CONFIRM 或 30s 超时--> NORMAL
 *   EDIT     --短按SET--> 选位（选位范围由参数范围决定）
@@ -69,6 +69,11 @@
 #define MENU_ITEM_FLAG_ZERO             (0x04U)     /* P98：零点清零，不进入编辑 */
 #define MENU_ITEM_OFFSET_NONE           (0xFFFFU)
 
+/* 密码页可选编号范围：P1~P99 连续，UP/DOWN 逐个递增/递减，不再从 P18 直接跳到 P98。
+ * 表内未定义的编号（P19~P97）只参与显示和选择，CONFIRM 不执行任何动作。 */
+#define MENU_NUMBER_MIN                 (1U)
+#define MENU_NUMBER_MAX                 (99U)
+
 /* P99 三点标定：进入每个标定点时先显示 A/B/C 约 1 秒，随后用 4 位数值编辑。
  * SET 选位，UP/DOWN 按位增减，CONFIRM 确认并进入下一点。 */
 #define MENU_CAL_BANNER_TICKS           (100U)      /* 1000 ms */
@@ -82,7 +87,7 @@
 */
 typedef struct
 {
-    uint8_t  number;                                /**< P 编号 1~18 */
+    uint8_t  number;                                /**< P 编号 1~99（仅表内列出的编号有定义） */
     uint16_t offset;                                /**< dps_param_t 字段偏移；动作项为 NONE */
     int32_t  min_value;                             /**< 最小值 */
     int32_t  max_value;                             /**< 最大值，同时决定可选数字位 */
@@ -117,6 +122,7 @@ typedef enum
     { (uint8_t)(p), MENU_ITEM_OFFSET_NONE, 0, 0, 0U, MENU_ITEM_FLAG_ZERO }
 
 /* P1~P18 顺序排列；P8 为保存命令；P98 为零点清零、P99 为三点标定入口（说明书之外的工程约定） */
+/* 密码页按编号 P1~P99 连续选择，本表只列有定义的项；其余编号由 menu_current_item() 返回 NULL。 */
 static const menu_item_t s_menu_items[] =
 {
     MENU_ITEM(1U,  detect1_sensitivity,     0, 9999, 0U),   /* 比例参数；P9=1 时 kg */
@@ -147,7 +153,7 @@ static struct rt_thread s_menu_thread;
 static rt_uint8_t       s_menu_stack[MENU_THREAD_STACK_SIZE];
 
 static menu_state_t     s_state = MENU_STATE_NORMAL;
-static uint8_t          s_index = 0U;
+static uint8_t          s_number = MENU_NUMBER_MIN; /* 密码页当前选中的参数号 1~99 */
 static int32_t          s_edit_value = 0;
 static uint8_t          s_edit_digit = 3U;          /* 当前选中的显示位：0=最高位 3=个位/个分位 */
 static uint8_t          s_edit_digit_min = 0U;      /* 允许选中的最高位，由参数范围决定 */
@@ -233,6 +239,27 @@ static int32_t *menu_field_ptr(const menu_item_t *item)
 }
 
 /**
+* @brief  按当前选中的参数号查找菜单项
+* @retval 找到返回菜单项指针；P19~P97 等未定义编号返回 RT_NULL
+* @note   密码页编号范围是 P1~P99，但参数表只列有定义的项，因此用线性查找。
+*         表只有 20 项，且在菜单线程里调用，开销可忽略。
+*/
+static const menu_item_t *menu_current_item(void)
+{
+    uint8_t i;
+
+    for (i = 0U; i < MENU_ITEM_COUNT; i++)
+    {
+        if (s_menu_items[i].number == s_number)
+        {
+            return &s_menu_items[i];
+        }
+    }
+
+    return RT_NULL;
+}
+
+/**
 * @brief  进入正常显示态
 * @retval 无
 */
@@ -253,13 +280,13 @@ static void menu_enter_select(bool reset_index)
 {
     if (reset_index)
     {
-        s_index = 0U;
+        s_number = MENU_NUMBER_MIN;
     }
 
     s_state = MENU_STATE_SELECT;
     s_state_ticks = 0U;
     s_display_dirty = true;
-    rt_kprintf("menu: select P%02u\r\n", (unsigned int)s_menu_items[s_index].number);
+    rt_kprintf("menu: select P%02u\r\n", (unsigned int)s_number);
 }
 
 /**
@@ -293,9 +320,17 @@ static uint8_t menu_edit_positions(const menu_item_t *item)
 */
 static void menu_enter_edit(void)
 {
-    const menu_item_t *item = &s_menu_items[s_index];
-    int32_t *field = menu_field_ptr(item);
-    uint8_t positions = menu_edit_positions(item);
+    const menu_item_t *item = menu_current_item();
+    int32_t *field;
+    uint8_t positions;
+
+    if (item == RT_NULL)
+    {
+        return;                     /* 未定义编号：不进入编辑 */
+    }
+
+    field = menu_field_ptr(item);
+    positions = menu_edit_positions(item);
 
     s_edit_value = *field;
     if (s_edit_value < item->min_value)
@@ -530,13 +565,13 @@ static void menu_cal_show_value(void)
 */
 static void menu_select_next(bool log)
 {
-    s_index = (uint8_t)((s_index + 1U) % MENU_ITEM_COUNT);
+    s_number = (s_number >= MENU_NUMBER_MAX) ? MENU_NUMBER_MIN : (uint8_t)(s_number + 1U);
     s_state_ticks = 0U;
     s_display_dirty = true;
 
     if (log)
     {
-        rt_kprintf("menu: select P%02u\r\n", (unsigned int)s_menu_items[s_index].number);
+        rt_kprintf("menu: select P%02u\r\n", (unsigned int)s_number);
     }
 }
 
@@ -547,13 +582,13 @@ static void menu_select_next(bool log)
 */
 static void menu_select_prev(bool log)
 {
-    s_index = (uint8_t)((s_index + MENU_ITEM_COUNT - 1U) % MENU_ITEM_COUNT);
+    s_number = (s_number <= MENU_NUMBER_MIN) ? MENU_NUMBER_MAX : (uint8_t)(s_number - 1U);
     s_state_ticks = 0U;
     s_display_dirty = true;
 
     if (log)
     {
-        rt_kprintf("menu: select P%02u\r\n", (unsigned int)s_menu_items[s_index].number);
+        rt_kprintf("menu: select P%02u\r\n", (unsigned int)s_number);
     }
 }
 
@@ -589,9 +624,14 @@ static void menu_edit_select_digit(void)
 static void menu_edit_adjust(int32_t direction)
 {
     static const int32_t step_table[4] = { 1000, 100, 10, 1 };
-    const menu_item_t *item = &s_menu_items[s_index];
+    const menu_item_t *item = menu_current_item();
     int32_t step = step_table[s_edit_digit];
     int32_t next = s_edit_value + ((direction > 0) ? step : -step);
+
+    if (item == RT_NULL)
+    {
+        return;
+    }
 
     if ((next >= item->min_value) && (next <= item->max_value))
     {
@@ -610,9 +650,12 @@ static void menu_edit_adjust(int32_t direction)
 */
 static void menu_edit_show_value(void)
 {
-    const menu_item_t *item = &s_menu_items[s_index];
+    const menu_item_t *item = menu_current_item();
 
-    bsp_seg_show_number_fixed_edit(s_edit_value, item->decimals, s_edit_digit, s_blink_on);
+    if (item != RT_NULL)
+    {
+        bsp_seg_show_number_fixed_edit(s_edit_value, item->decimals, s_edit_digit, s_blink_on);
+    }
 }
 
 /**
@@ -660,6 +703,7 @@ static void menu_handle_up_down(int32_t direction, bool log)
 */
 static void menu_confirm_short(void)
 {
+    const menu_item_t *item;
     int32_t *field;
     param_status_t status;
 
@@ -667,15 +711,22 @@ static void menu_confirm_short(void)
 
     if (s_state == MENU_STATE_SELECT)
     {
-        if ((s_menu_items[s_index].flags & MENU_ITEM_FLAG_ZERO) != 0U)
+        item = menu_current_item();
+
+        if (item == RT_NULL)
+        {
+            /* P19~P97 等未定义编号：可以选中查看，但不执行任何动作 */
+            rt_kprintf("menu: P%02u undefined\r\n", (unsigned int)s_number);
+        }
+        else if ((item->flags & MENU_ITEM_FLAG_ZERO) != 0U)
         {
             menu_do_zero();
         }
-        else if ((s_menu_items[s_index].flags & MENU_ITEM_FLAG_CALIBRATION) != 0U)
+        else if ((item->flags & MENU_ITEM_FLAG_CALIBRATION) != 0U)
         {
             menu_enter_cal();
         }
-        else if ((s_menu_items[s_index].flags & MENU_ITEM_FLAG_ACTION) != 0U)
+        else if ((item->flags & MENU_ITEM_FLAG_ACTION) != 0U)
         {
             menu_do_save();
         }
@@ -686,10 +737,17 @@ static void menu_confirm_short(void)
     }
     else if (s_state == MENU_STATE_EDIT)
     {
-        field = menu_field_ptr(&s_menu_items[s_index]);
+        item = menu_current_item();
+        if (item == RT_NULL)
+        {
+            menu_enter_normal();
+            return;
+        }
+
+        field = menu_field_ptr(item);
         *field = s_edit_value;
         rt_kprintf("menu: set P%02u = %d\r\n",
-                   (unsigned int)s_menu_items[s_index].number, (int)s_edit_value);
+                   (unsigned int)item->number, (int)s_edit_value);
 
         /* 参数页按确定立即落盘，成功后回密码页 */
         status = param_save();
@@ -850,7 +908,7 @@ static void menu_do_zero(void)
 static void menu_show_select(void)
 {
     char text[4];
-    uint8_t number = s_menu_items[s_index].number;
+    uint8_t number = s_number;
 
     text[0] = 'P';
     text[1] = (char)('0' + (number / 10U));
@@ -1091,7 +1149,8 @@ static void menu_process_keys(void)
         }
         else
         {
-            if (!s_confirm_handled)
+            if (!s_confirm_handled) 
+            
             {
                 menu_confirm_short();
             }
@@ -1198,7 +1257,7 @@ rt_err_t app_menu_init(void)
     rt_err_t result;
 
     s_state = MENU_STATE_NORMAL;
-    s_index = 0U;
+    s_number = MENU_NUMBER_MIN;
     s_edit_value = 0;
     s_state_ticks = 0U;
     s_blink_ticks = 0U;
