@@ -1,7 +1,7 @@
 /************************************************************************************************/
 /**
 * @file               app_measure.h
-* @author             Digital Pressure Switch Project
+* @author             2088 Project
 * @brief              测量处理层：P17 滤波、P9 压力/重量选择、P1/P2 灵敏度换算。
 *
 *                     纯计算模块，不访问总线、不建线程。由测量线程每 APP_MEASURE_PERIOD_MS
@@ -16,7 +16,7 @@
 * 工程约定（说明书 Q-12/Q-14 未定义，待产品确认后只需改本文件）：
 *   1. P17“过滤波动积分时间”按一阶低通实现，时间常数 tau = P17 × 20 ms：
 *      alpha = Ts / (Ts + tau)，Ts = APP_MEASURE_PERIOD_MS。P17 = 0 时不滤波。
-*      说明书未规定采样周期，HX710B 为 10 Hz，故 Ts 取 100 ms，P17 的一个单位小于一个采样
+*      说明书未规定采样周期，CS1237 默认 10 Hz，故 Ts 取 100 ms，P17 的一个单位小于一个采样
 *      周期时实际效果按最强一档（alpha 接近 1）处理。
 *   2. 重量换算（P9=1）：
 *        m_kg = P(0.01MPa) × D(mm)² × 缸数 / 1249
@@ -50,7 +50,7 @@ extern "C" {
 /*-------------------------------------------defines--------------------------------------------*/
 #define APP_MEASURE_PERIOD_MS           (100U)      /* 测量线程周期，也是滤波的采样周期 Ts */
 #define APP_MEASURE_DECIMALS            (2U)        /* 压力 0.01 MPa / 重量 0.01 t，均 2 位小数 */
-#define APP_MEASURE_VALUE_MAX           (SENSOR_PRESSURE_MAX) /* 四位数码管上限 9999 */
+#define APP_MEASURE_VALUE_MAX           (SENSOR_PRESSURE_MAX) /* 4 位数值上限 9999 */
 
 /* 重量换算常数，见文件头说明 */
 #define APP_WEIGHT_KG_DIVISOR           (1249L)     /* kg = P × D² × n / 1249 */

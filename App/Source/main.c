@@ -1,7 +1,7 @@
 /************************************************************************************************/
 /**
 * @file               main.c
-* @author             Digital Pressure Switch Project
+* @author             2088 Project
 * @brief              应用主线程：启动横幅 + 复位原因 + 空闲钩子喂狗 + 测量线程。
 *                     板级初始化在board.c的rt_hw_board_init()中完成
 *                     （IWDG/时钟/SysTick），应用代码从这里开始。
@@ -20,8 +20,9 @@
 #include "main.h"
 #include "bsp_gpio.h"
 #include "bsp_key.h"
-#include "bsp_seg.h"
+#include "display.h"
 #include "sensor.h"
+#include "sensor_temp.h"
 #include "param.h"
 #include "app_measure.h"
 #include "app_alarm.h"
@@ -32,7 +33,7 @@
 #define APP_THREAD_STACK_SIZE    (512)                   /* 线程栈：含滤波int64除法与报警日志深度 */
 #define APP_THREAD_PRIORITY      (20)                    /* 低于菜单(15)/主线程(10)，高于idle */
 #define APP_THREAD_TIMESLICE     (10)
-#define APP_SAMPLE_PERIOD_MS     (APP_MEASURE_PERIOD_MS) /* 采样周期：HX710B 10Hz 型号 */
+#define APP_SAMPLE_PERIOD_MS     (APP_MEASURE_PERIOD_MS) /* 采样周期：CS1237 默认 10Hz */
 /*-------------------------------------------variables-------------------------------------------*/
 static struct rt_thread app_thread;                      /* 测量线程控制块 */
 static rt_uint8_t app_stack[APP_THREAD_STACK_SIZE];      /* 测量线程静态栈 */
@@ -50,13 +51,14 @@ static void idle_hook_feed_iwdg(void)
 }
 
 /**
-* @brief  测量线程入口：周期读 HX710B，滤波/换算后驱动报警与正常显示
+* @brief  测量线程入口：周期读 CS1237，滤波/换算后驱动报警
 * @param  parameter 线程参数（未使用）
 * @retval 无
-* @note   传感器单读者：只有本线程访问 HX710B 总线；P99 标定只读取本线程维护的
+* @note   传感器单读者：只有本线程访问 CS1237 总线；P99 标定只读取本线程维护的
 *         “最近原始值”快照，因此不需要互斥量。
-*         处理链：sensor_read → app_measure_update（P17 滤波 / P9 换算）→ app_alarm_update
-*         （E.1～E.5、继电器、指示灯）→ app_menu_set_normal_value。
+*         处理链：sensor_temp_update（每秒一次，PT100）
+*         → sensor_read → app_measure_update（P17 滤波 / P9 换算）→ app_alarm_update
+*         （E.1～E.5、继电器、指示灯）。
 *         周期性状态输出由日志线程（app_log.c）负责，本线程只在报警跳变时打印，
 *         避免同一个信息每秒被打印两遍。
 */
@@ -69,6 +71,10 @@ static void app_thread_entry(void *parameter)
 
     while (1)
     {
+        /* PT100 温度：内部按 SENSOR_TEMP_PERIOD_MS 限速，未到周期立即返回。
+         * 温度更新到 sensor 层后，曲面模型（n>1）才有可用的温度输入。 */
+        (void)sensor_temp_update();
+
         if (sensor_read(&sample, param_get(), SENSOR_READY_TIMEOUT_MS) == SENSOR_OK)
         {
             app_measure_update(&sample, param_get(), &meas);
@@ -79,25 +85,6 @@ static void app_thread_entry(void *parameter)
         }
 
         app_alarm_update(&meas, param_get());
-
-#if DPS_USING_ADC_RAW_DISPLAY
-        /* 临时诊断：数码管显示 ADC 原始值的后 4 位（十进制，含前导 0，负数取绝对值）。
-         * 用于手动加压时直接观察原始码变化；此模式下不启动参数菜单线程（见 main()）。 */
-        {
-            uint32_t magnitude = (meas.raw < 0) ? (uint32_t)(-meas.raw) : (uint32_t)meas.raw;
-            uint8_t digits[4];
-            uint8_t i;
-
-            for (i = 0U; i < 4U; i++)
-            {
-                digits[3U - i] = (uint8_t)(magnitude % 10U);
-                magnitude /= 10U;
-            }
-            bsp_seg_show_digits(digits, 0U);
-        }
-#else
-        app_menu_set_normal_value(meas.value, meas.decimals, meas.valid);
-#endif
 
         rt_thread_mdelay(APP_SAMPLE_PERIOD_MS);
     }
@@ -130,21 +117,36 @@ int main(void)
     rt_kprintf("reset flags: 0x%04X\r\n", (unsigned int)reset_flags);
 
     /* 板级外设初始化（引脚定义见 dps_board.h，依据硬件连接说明）
-     * 顺序：先让继电器/指示灯处于安全电平，再启动数码管扫描线程，最后压力接口。
-     * 初始化后继电器保持释放、指示灯全灭、数码管全灭。 */
+     * 顺序：先让继电器/指示灯处于安全电平，再初始化按键，最后压力接口。
+     * 初始化后继电器保持释放、指示灯全灭。 */
     bsp_gpio_init();
     bsp_key_init();
-    if (bsp_seg_init() != RT_EOK)
-    {
-        rt_kprintf("!!! seg scan thread init failed\r\n");
-    }
 
-    /* 传感器抽象层：绑定 HX710B 后端并配置引脚。标定数据由 param_init() 之后才可用，
+    /* 显示抽象层：后端由 rtconfig.h 的 DPS_DISPLAY_* 选择。
+     * 应用只调用 display_*；换屏时新增/替换 backend，不改本文件。 */
+    if (display_init(DISPLAY_DEFAULT_OPS) != RT_EOK)
+    {
+        rt_kprintf("!!! display init failed: %s\r\n", DISPLAY_DEFAULT_OPS->name);
+    }
+    else
+    {
+        rt_kprintf("display: %s ready\r\n", display_name());
+    }
+#if DPS_DISPLAY_SELFTEST
+    display_test_pattern();
+#endif
+
+    /* 传感器抽象层：绑定 CS1237 后端并配置引脚。标定数据由 param_init() 之后才可用，
      * 因此这里只做硬件初始化，换算时再通过 param_get() 读取标定值。 */
-    if (sensor_init(&sensor_hx710b_ops) != SENSOR_OK)
+    if (sensor_init(&sensor_cs1237_ops) != SENSOR_OK)
     {
         rt_kprintf("!!! sensor init failed\r\n");
     }
+
+    /* PT100 温度采集（PA3/ADC_IN3）：更新 sensor 层的温度输入，供曲面模型使用。
+     * 必须在 sensor_init() 之后，sensor_init() 会清空温度状态。 */
+    sensor_temp_init();
+    rt_kprintf("temp: PT100 on ADC_IN3 (PA3) ready\r\n");
 
     /* 参数加载：优先读 Flash 最后两页（A/B 双槽）；无合法记录时写入默认值。
      * 菜单中选中 P8 并确认时调用 param_save() 保存全部参数。 */
@@ -153,18 +155,20 @@ int main(void)
         rt_kprintf("!!! param init failed, running with defaults\r\n");
     }
 
+#if DPS_USING_SENSOR_FIT && DPS_USING_CAL_SELFTEST
+    /* 标定算法自检：合成数据拟合/反解，结果打印到 RTT；仅调试构建启用。 */
+    sensor_cal_selftest();
+#endif
+
     /* 检测/报警层：无报警时按 P18（常闭/常开）建立继电器初始状态，指示灯复位。
      * 必须在 param_init() 之后（读取 P18）、测量线程启动之前调用。 */
     app_alarm_init();
 
-#if !DPS_USING_ADC_RAW_DISPLAY
-    /* 参数菜单线程：扫描四个按键并驱动数码管，必须在按键/数码管/参数之后启动。
-     * ADC 原始值显示模式下数码管由测量线程独占，不启动菜单线程。 */
+    /* 参数菜单线程：扫描三个按键并推进菜单状态机，必须在按键/参数之后启动。 */
     if (app_menu_init() != RT_EOK)
     {
         rt_kprintf("!!! menu thread init failed\r\n");
     }
-#endif
 
     /* 日志线程：每秒向 RTT 打印一行状态，支持运行期 "log on"/"log off"。
      * DPS_USING_LOG=0 或 DPS_USING_RTT=0 时直接返回，不创建线程。 */
@@ -173,7 +177,7 @@ int main(void)
         rt_kprintf("!!! log thread init failed\r\n");
     }
 
-    rt_kprintf("board: relay/keys/seg/sensor/param/menu/alarm/log initialized\r\n");
+    rt_kprintf("board: relay/keys/sensor/param/menu/alarm/log initialized\r\n");
 
     /* 创建并启动测量线程（静态线程，无堆模式） */
     err = rt_thread_init(&app_thread, "measure",

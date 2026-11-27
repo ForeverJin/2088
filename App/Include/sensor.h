@@ -1,17 +1,21 @@
 /************************************************************************************************/
 /**
 * @file               sensor.h
-* @author             Digital Pressure Switch Project
+* @author             2088 Project
 * @brief              压力传感器抽象层：原始值 → 压力的统一入口与三点标定换算。
 *
-*                     业务层只与本文件交互，不直接调用 hx710b_*：
+*                     业务层只与本文件交互，不直接调用 cs1237_*：
 *                       - sensor_init()            绑定后端并初始化芯片；
 *                       - sensor_read()            读一次原始值并换算压力（仅测量线程调用）；
-*                       - sensor_get_last_raw()    取最近一次原始值，供 P99 标定采样；
+*                       - sensor_get_last_raw()    取最近一次原始值，供 P99/P97 标定采样；
 *                       - sensor_calibration_valid() / sensor_raw_to_pressure()
-*                                                  标定有效性与分段线性换算。
+*                                                  标定有效性与换算（三点分段线性，或曲面模型）；
+*                       - sensor_set_temperature() 温度输入，供曲面模型使用（由 sensor_temp.c 的 PT100 采集更新）；
 *
-*                     单读者约定：只有测量线程访问 HX710B 总线。菜单线程做标定时不发起新的
+*                     DPS_USING_SENSOR_FIT=1 时优先使用 sensor_cal.c 的多点/温度补偿曲面模型，
+*                     模型无效或温度失效时回退三点分段线性；=0 时行为与旧版完全一致。
+*
+*                     单读者约定：只有测量线程访问 CS1237 总线。菜单线程做标定时不发起新的
 *                     总线操作，只读取 sensor_read() 维护的最近原始值快照，因此不需要互斥量。
 *
 **************************************************************************************************
@@ -39,15 +43,17 @@ extern "C" {
 /*------------------------------------------includes--------------------------------------------*/
 #include <rtthread.h>
 #include "param.h"
+#include "sensor_cal.h"
 
 /*-------------------------------------------defines--------------------------------------------*/
 #define SENSOR_CAL_POINTS               (PARAM_CAL_POINTS)  /* 标定点数，与参数结构共用 */
 #define SENSOR_PRESSURE_DECIMALS        (2U)                /* 压力显示 2 位小数（0.01 MPa） */
-#define SENSOR_PRESSURE_MAX             (9999)              /* 99.99 MPa，4 位数码管上限 */
+#define SENSOR_PRESSURE_MAX             (9999)              /* 99.99 MPa，4 位数值上限 */
 #define SENSOR_CAL_MIN_SPAN             (1000)              /* 相邻标定点最小原始跨度 */
 
-#define SENSOR_READY_TIMEOUT_MS         (400U)              /* 单次转换等待上限（10 Hz 型号） */
+#define SENSOR_READY_TIMEOUT_MS         (500U)              /* 单次转换等待上限（CS1237 10Hz 首帧约 302ms） */
 #define SENSOR_RAW_STALE_MS             (1000U)             /* 原始值超过该时间未更新即视为无效 */
+#define SENSOR_TEMP_STALE_MS            (5000U)             /* 温度超过该时间未更新即视为无效 */
 
 /*-----------------------------------------type define------------------------------------------*/
 /**
@@ -65,7 +71,7 @@ typedef struct
 */
 typedef struct
 {
-    int32_t raw;                                            /**< 原始值（24 位补码符号扩展；HX710B 后端已滤波） */
+    int32_t raw;                                            /**< 原始值（24 位补码符号扩展；CS1237 后端已滤波） */
     int32_t pressure;                                       /**< 压力，0.01 MPa（已减 P98 零点）；未标定时为 0 */
     bool    calibrated;                                     /**< 标定有效且已换算 */
     bool    saturated;                                      /**< 原始值超出三点标定跨度，压力按斜率外推 */
@@ -84,13 +90,13 @@ typedef enum
 } sensor_status_t;
 
 /*-------------------------------------------variables------------------------------------------*/
-/** 内置 HX710B 后端（sensor_hx710b.c） */
-extern const sensor_ops_t sensor_hx710b_ops;
+/** 内置 CS1237 后端（sensor_cs1237.c） */
+extern const sensor_ops_t sensor_cs1237_ops;
 
 /*-------------------------------------------functions------------------------------------------*/
 /**
 * @brief  绑定后端并初始化传感器
-* @param  ops 后端操作表（通常传 &sensor_hx710b_ops）
+* @param  ops 后端操作表（通常传 &sensor_cs1237_ops）
 * @retval SENSOR_OK / SENSOR_ERR_PARAM / SENSOR_ERR_NOT_INIT（后端 init 失败）
 * @note   必须在调度器启动后调用；后端 init 会配置 GPIO，应在板级 I/O 初始化之后。
 */
@@ -111,12 +117,57 @@ sensor_status_t sensor_read(sensor_value_t *value, const dps_param_t *param, uin
 
 /**
 * @brief  取最近一次原始值（标定采样用）
-* @param  raw 输出：原始值（HX710B 后端返回的是滑窗滤波后的值）
+* @param  raw 输出：原始值（CS1237 后端返回的是滑窗滤波后的值）
 * @retval SENSOR_OK / SENSOR_ERR_NO_SAMPLE（未采样或超过 SENSOR_RAW_STALE_MS 未更新）
 * @note   只读快照，不访问总线；可在菜单线程调用。
 *         因后端带 10 点滑窗滤波，标定点确认前应等待约 1 s 让窗口收敛到实际压力。
 */
 sensor_status_t sensor_get_last_raw(int32_t *raw);
+
+/**
+* @brief  取最近一次原始值及其更新节拍（标定稳定采集用）
+* @param  raw  输出：原始值（CS1237 后端返回的是滑窗滤波后的值）
+* @param  tick 输出：该值更新时的系统节拍
+* @retval SENSOR_OK / SENSOR_ERR_PARAM / SENSOR_ERR_NO_SAMPLE
+* @note   与 sensor_get_last_raw() 相同，但额外返回时间戳，供菜单线程判断
+*         “SET 确认之后是否有新样本”以及连续稳定采样。
+*/
+sensor_status_t sensor_get_last_raw_with_tick(int32_t *raw, rt_tick_t *tick);
+
+/**
+* @brief  更新当前传感器温度（由 sensor_temp.c 的 PT100 驱动调用）
+* @param  t_01c 温度，0.1 ℃
+* @param  valid true=本次值有效；false=传感器故障
+* @retval 无
+* @note   任意线程可调用；内部关中断更新。超过 SENSOR_TEMP_STALE_MS 未更新视为无效。
+*/
+void sensor_set_temperature(int32_t t_01c, bool valid);
+
+/**
+* @brief  取当前传感器温度
+* @param  t_01c 输出：温度，0.1 ℃
+* @retval true=有效；false=无效或超时
+*/
+bool sensor_get_temperature(int32_t *t_01c);
+
+#if DPS_USING_SENSOR_FIT
+/**
+* @brief  从参数工作副本加载曲面模型（关中断快照）
+* @param  param 参数工作副本
+* @param  model 输出：模型
+* @retval 无
+*/
+void sensor_cal_model_load(const dps_param_t *param, sensor_cal_model_t *model);
+
+/**
+* @brief  把曲面模型写入参数工作副本（关中断写入，不落 Flash）
+* @param  param 参数工作副本
+* @param  model 模型
+* @retval 无
+* @note   写入后需调用 param_save() 持久化（同步阻塞，须在非中断上下文）。
+*/
+void sensor_cal_model_store(dps_param_t *param, const sensor_cal_model_t *model);
+#endif
 
 /**
 * @brief  判断三点标定数据是否可用

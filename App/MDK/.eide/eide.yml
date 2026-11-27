@@ -1,0 +1,384 @@
+version: "4.1"
+name: "2088"
+type: ARM
+deviceName: null
+packDir: null
+srcDirs: []
+virtualFolder:
+  name: <virtual_root>
+  files: []
+  folders:
+    - name: User
+      files:
+        - path: ../Source/main.c
+      folders: []
+    - name: BSP
+      files:
+        - path: ../Source/common.c
+        - path: ../Source/board.c
+        - path: ../Source/interrupts.c
+        - path: ../Source/bsp_gpio.c
+        - path: ../Source/bsp_key.c
+        - path: ../Source/ht1620.c
+        - path: ../Source/display_lcm59020.c
+        - path: ../Source/display_st7567.c
+        - path: ../Source/display.c
+        - path: ../Source/cs1237.c
+        - path: ../Source/sensor.c
+        - path: ../Source/sensor_cs1237.c
+        - path: ../Source/sensor_cal.c
+        - path: ../Source/sensor_temp.c
+        - path: ../Source/param.c
+        - path: ../Source/app_menu.c
+        - path: ../Source/app_measure.c
+        - path: ../Source/app_alarm.c
+        - path: ../Source/app_log.c
+      folders: []
+    - name: u8g2
+      files:
+        - path: ../u8g2/u8g2_setup.c
+        - path: ../u8g2/u8g2_buffer.c
+        - path: ../u8g2/u8g2_hvline.c
+        - path: ../u8g2/u8g2_ll_hvline.c
+        - path: ../u8g2/u8g2_font.c
+        - path: ../u8g2/u8g2_intersection.c
+        - path: ../u8g2/u8g2_box.c
+        - path: ../u8g2/u8g2_circle.c
+        - path: ../u8g2/u8g2_kerning.c
+        - path: ../u8g2/u8x8_8x8.c
+        - path: ../u8g2/u8x8_capture.c
+        - path: ../u8g2/u8x8_u16toa.c
+        - path: ../u8g2/u8g2_font_5x7_tf.c
+        - path: ../u8g2/u8x8_setup.c
+        - path: ../u8g2/u8x8_display.c
+        - path: ../u8g2/u8x8_cad.c
+        - path: ../u8g2/u8x8_byte.c
+        - path: ../u8g2/u8x8_gpio.c
+        - path: ../u8g2/u8x8_d_st7567.c
+      folders: []
+    - name: STDLib
+      files:
+        - path: ../../Drivers/Lib/Source/std.c
+        - path: ../../Drivers/Lib/Source/std_adc.c
+        - path: ../../Drivers/Lib/Source/std_comp.c
+        - path: ../../Drivers/Lib/Source/std_crc.c
+        - path: ../../Drivers/Lib/Source/std_dma.c
+        - path: ../../Drivers/Lib/Source/std_exti.c
+        - path: ../../Drivers/Lib/Source/std_flash.c
+        - path: ../../Drivers/Lib/Source/std_gpio.c
+        - path: ../../Drivers/Lib/Source/std_i2c.c
+        - path: ../../Drivers/Lib/Source/std_lptim.c
+        - path: ../../Drivers/Lib/Source/std_lpuart.c
+        - path: ../../Drivers/Lib/Source/std_pmu.c
+        - path: ../../Drivers/Lib/Source/std_rcc.c
+        - path: ../../Drivers/Lib/Source/std_rtc.c
+        - path: ../../Drivers/Lib/Source/std_spi.c
+        - path: ../../Drivers/Lib/Source/std_tim.c
+        - path: ../../Drivers/Lib/Source/std_uart.c
+      folders: []
+    - name: CMSIS
+      files:
+        - path: ../../Drivers/CMSIS/Device/system.c
+      folders: []
+    - name: RT-Thread
+      files:
+        - path: ../../rtthread-nano/rt-thread/src/clock.c
+        - path: ../../rtthread-nano/rt-thread/src/components.c
+        - path: ../../rtthread-nano/rt-thread/src/idle.c
+        - path: ../../rtthread-nano/rt-thread/src/ipc.c
+        - path: ../../rtthread-nano/rt-thread/src/irq.c
+        - path: ../../rtthread-nano/rt-thread/src/kservice.c
+        - path: ../../rtthread-nano/rt-thread/src/object.c
+        - path: ../../rtthread-nano/rt-thread/src/scheduler.c
+        - path: ../../rtthread-nano/rt-thread/src/thread.c
+        - path: ../../rtthread-nano/rt-thread/src/timer.c
+      folders:
+        - name: port
+          files:
+            - path: ../../rtthread-nano/rt-thread/libcpu/arm/cortex-m0/cpuport.c
+            - path: ../../rtthread-nano/rt-thread/libcpu/arm/cortex-m0/context_rvds.S
+          folders: []
+    - name: Startup
+      files:
+        - path: startup.s
+      folders: []
+    - name: SEGGER RTT
+      files:
+        - path: ../../segger-rtt/RTT/SEGGER_RTT.c
+        - path: ../../segger-rtt/RTT/SEGGER_RTT_printf.c
+      folders: []
+dependenceList: []
+outDir: build
+miscInfo:
+  uid: ffb8ca510683b54455b28ac6b73cd57d
+targets:
+  "2088":
+    cppPreprocessAttrs:
+      defineList:
+        - DPS_DISPLAY_LCM59020=1
+        - DPS_DISPLAY_ST7567=0
+      incList:
+        - ../../Drivers/Lib/Include
+        - ../../Drivers/CMSIS/Core
+        - ../../Drivers/CMSIS/Device
+        - ../Include
+        - ../u8g2
+        - ../../rtthread-nano/rt-thread/include
+        - ../../segger-rtt/RTT
+        - ../../segger-rtt/Config
+        - .cmsis/include
+        - RTE/_2088
+      libList: []
+    excludeList: []
+    settings:
+      debugger: cortex-debug
+    toolchain: AC5
+    toolchainConfigMap:
+      AC5:
+        archExtensions: ""
+        cpuType: Cortex-M0+
+        floatingPointHardware: none
+        options:
+          version: 4
+          afterBuildTasks: []
+          asm-compiler:
+            defines: []
+          beforeBuildTasks: []
+          c/cpp-compiler:
+            CXX_FLAGS: --diag_suppress=1 --diag_suppress=1295
+            C_FLAGS: --diag_suppress=1 --diag_suppress=1295
+            c99-mode: true
+            one-elf-section-per-function: true
+            optimization: level-0
+            warnings: all-warnings
+          global:
+            output-debug-info: enable
+            use-microLIB: true
+          linker:
+            $outputTaskExcludes:
+              - .bin
+            output-format: elf
+            ro-base: "0x00000000"
+            rw-base: "0x20000000"
+            xo-base: ""
+        scatterFilePath: ""
+        storageLayout:
+          RAM:
+            - id: 1
+              isChecked: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              noInit: false
+              tag: RAM
+            - id: 2
+              isChecked: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              noInit: false
+              tag: RAM
+            - id: 3
+              isChecked: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              noInit: false
+              tag: RAM
+            - id: 1
+              isChecked: true
+              mem:
+                size: "0x1800"
+                startAddr: "0x20000000"
+              noInit: false
+              tag: IRAM
+            - id: 2
+              isChecked: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              noInit: false
+              tag: IRAM
+          ROM:
+            - id: 1
+              isChecked: false
+              isStartup: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              tag: ROM
+            - id: 2
+              isChecked: false
+              isStartup: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              tag: ROM
+            - id: 3
+              isChecked: false
+              isStartup: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              tag: ROM
+            - id: 1
+              isChecked: true
+              isStartup: true
+              mem:
+                size: "0xfc00"
+                startAddr: "0x8000000"
+              tag: IROM
+            - id: 2
+              isChecked: false
+              isStartup: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              tag: IROM
+        useCustomScatterFile: false
+    uploadConfigMap:
+      JLink:
+        baseAddr: ""
+        bin: ""
+        cpuInfo:
+          cpuName: "null"
+          vendor: "null"
+        otherCmds: ""
+        proType: 1
+        speed: 8000
+    uploader: JLink
+  "2088_ST7567":
+    cppPreprocessAttrs:
+      defineList:
+        - DPS_DISPLAY_LCM59020=0
+        - DPS_DISPLAY_ST7567=1
+      incList:
+        - ../../Drivers/Lib/Include
+        - ../../Drivers/CMSIS/Core
+        - ../../Drivers/CMSIS/Device
+        - ../Include
+        - ../u8g2
+        - ../../rtthread-nano/rt-thread/include
+        - ../../segger-rtt/RTT
+        - ../../segger-rtt/Config
+        - .cmsis/include
+        - RTE/_2088
+      libList: []
+    excludeList: []
+    settings:
+      debugger: cortex-debug
+    toolchain: AC5
+    toolchainConfigMap:
+      AC5:
+        archExtensions: ""
+        cpuType: Cortex-M0+
+        floatingPointHardware: none
+        options:
+          version: 4
+          afterBuildTasks: []
+          asm-compiler:
+            defines: []
+          beforeBuildTasks: []
+          c/cpp-compiler:
+            CXX_FLAGS: --diag_suppress=1 --diag_suppress=1295
+            C_FLAGS: --diag_suppress=1 --diag_suppress=1295
+            c99-mode: true
+            one-elf-section-per-function: true
+            optimization: level-0
+            warnings: all-warnings
+          global:
+            output-debug-info: enable
+            use-microLIB: true
+          linker:
+            $outputTaskExcludes:
+              - .bin
+            output-format: elf
+            ro-base: "0x00000000"
+            rw-base: "0x20000000"
+            xo-base: ""
+        scatterFilePath: ""
+        storageLayout:
+          RAM:
+            - id: 1
+              isChecked: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              noInit: false
+              tag: RAM
+            - id: 2
+              isChecked: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              noInit: false
+              tag: RAM
+            - id: 3
+              isChecked: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              noInit: false
+              tag: RAM
+            - id: 1
+              isChecked: true
+              mem:
+                size: "0x1800"
+                startAddr: "0x20000000"
+              noInit: false
+              tag: IRAM
+            - id: 2
+              isChecked: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              noInit: false
+              tag: IRAM
+          ROM:
+            - id: 1
+              isChecked: false
+              isStartup: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              tag: ROM
+            - id: 2
+              isChecked: false
+              isStartup: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              tag: ROM
+            - id: 3
+              isChecked: false
+              isStartup: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              tag: ROM
+            - id: 1
+              isChecked: true
+              isStartup: true
+              mem:
+                size: "0xfc00"
+                startAddr: "0x8000000"
+              tag: IROM
+            - id: 2
+              isChecked: false
+              isStartup: false
+              mem:
+                size: "0x0"
+                startAddr: "0x0"
+              tag: IROM
+        useCustomScatterFile: false
+    uploadConfigMap:
+      JLink:
+        baseAddr: ""
+        bin: ""
+        cpuInfo:
+          cpuName: "null"
+          vendor: "null"
+        otherCmds: ""
+        proType: 1
+        speed: 8000
+    uploader: JLink

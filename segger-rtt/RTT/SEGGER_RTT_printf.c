@@ -52,13 +52,13 @@ Purpose : Replacement for printf to write formatted data via RTT
 Revision: $Rev: 17697 $
 ----------------------------------------------------------------------
 */
-/* Digital Pressure Switch local patch: compile gate driven by rtconfig.h.
+/* 2088 local patch: compile gate driven by rtconfig.h.
  * Undefined macro => RTT compiled in (upstream standalone default). */
 #include "rtconfig.h"
 #if defined(DPS_USING_RTT) && DPS_USING_RTT
 
 #include "SEGGER_RTT.h"
-/* Digital Pressure Switch local patch: conf via file-relative path (see SEGGER_RTT.h) */
+/* 2088 local patch: conf via file-relative path (see SEGGER_RTT.h) */
 #include "../Config/SEGGER_RTT_Conf.h"
 
 /*********************************************************************
@@ -508,5 +508,5 @@ int SEGGER_RTT_printf(unsigned BufferIndex, const char * sFormat, ...) {
   va_end(ParamList);
   return r;
 }
-#endif /* Digital Pressure Switch local patch end: DPS_USING_RTT compile gate */
+#endif /* 2088 local patch end: DPS_USING_RTT compile gate */
 /*************************** End of file ****************************/

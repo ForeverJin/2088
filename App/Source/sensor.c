@@ -1,8 +1,14 @@
 /************************************************************************************************/
 /**
 * @file               sensor.c
-* @author             Digital Pressure Switch Project
+* @author             2088 Project
 * @brief              压力传感器抽象层实现：后端分发、原始值缓存、三点标定换算。
+*
+*                     DPS_USING_SENSOR_FIT=1 时先尝试 sensor_cal.c 的曲面模型：
+*                       - 模型有效且（n==1 或温度有效）→ 由 raw、t 反解压力；
+*                       - 模型无效/温度失效/反解失败 → 回退下面的三点分段线性。
+*                     温度为 0.1 ℃，由 sensor_temp.c 的 PT100 驱动调用 sensor_set_temperature()
+*                     更新；超过 SENSOR_TEMP_STALE_MS 未更新视为无效。
 *
 **************************************************************************************************
 * @attention
@@ -34,6 +40,9 @@ static const sensor_ops_t *s_ops = RT_NULL;         /* 已绑定的后端 */
 static volatile int32_t    s_last_raw = 0;          /* 最近一次原始值 */
 static volatile rt_tick_t  s_last_tick = 0;         /* 最近一次原始值的时间戳 */
 static volatile bool       s_has_sample = false;    /* 是否已经有过一次成功读取 */
+static volatile int32_t    s_temperature = 0;       /* 最近一次温度，0.1 ℃ */
+static volatile rt_tick_t  s_temp_tick = 0;         /* 温度更新时间戳 */
+static volatile bool       s_temp_valid = false;    /* 温度是否有效 */
 
 /*-------------------------------------------functions------------------------------------------*/
 /**
@@ -116,6 +125,9 @@ sensor_status_t sensor_init(const sensor_ops_t *ops)
     s_has_sample = false;
     s_last_raw = 0;
     s_last_tick = 0U;
+    s_temperature = 0;
+    s_temp_tick = 0U;
+    s_temp_valid = false;
 
     if (ops->init() != 0)
     {
@@ -181,11 +193,11 @@ sensor_status_t sensor_read(sensor_value_t *value, const dps_param_t *param, uin
 * @param  raw 输出
 * @retval SENSOR_OK / SENSOR_ERR_PARAM / SENSOR_ERR_NO_SAMPLE
 */
-sensor_status_t sensor_get_last_raw(int32_t *raw)
+sensor_status_t sensor_get_last_raw_with_tick(int32_t *raw, rt_tick_t *tick)
 {
     rt_base_t level;
     int32_t value;
-    rt_tick_t tick;
+    rt_tick_t sample_tick;
     bool has_sample;
 
     if (raw == RT_NULL)
@@ -195,7 +207,7 @@ sensor_status_t sensor_get_last_raw(int32_t *raw)
 
     level = rt_hw_interrupt_disable();
     value = s_last_raw;
-    tick = s_last_tick;
+    sample_tick = s_last_tick;
     has_sample = s_has_sample;
     rt_hw_interrupt_enable(level);
 
@@ -204,15 +216,165 @@ sensor_status_t sensor_get_last_raw(int32_t *raw)
         return SENSOR_ERR_NO_SAMPLE;
     }
 
-    if ((rt_tick_t)(rt_tick_get() - tick) > rt_tick_from_millisecond((rt_int32_t)SENSOR_RAW_STALE_MS))
+    if ((rt_tick_t)(rt_tick_get() - sample_tick) >
+        rt_tick_from_millisecond((rt_int32_t)SENSOR_RAW_STALE_MS))
     {
         return SENSOR_ERR_NO_SAMPLE;
     }
 
     *raw = value;
+    if (tick != RT_NULL)
+    {
+        *tick = sample_tick;
+    }
 
     return SENSOR_OK;
 }
+
+/**
+* @brief  取最近一次原始值（标定采样用）
+* @param  raw 输出
+* @retval SENSOR_OK / SENSOR_ERR_PARAM / SENSOR_ERR_NO_SAMPLE
+*/
+sensor_status_t sensor_get_last_raw(int32_t *raw)
+{
+    return sensor_get_last_raw_with_tick(raw, RT_NULL);
+}
+
+/**
+* @brief  更新当前温度（供 NTC/PT100 温度驱动调用）
+* @param  t_01c 温度，0.1 ℃
+* @param  valid true=有效；false=传感器故障
+* @retval 无
+* @note   任意线程可调用；关中断更新三个字段，避免读到半新半旧的值。
+*/
+void sensor_set_temperature(int32_t t_01c, bool valid)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+
+    s_temperature = t_01c;
+    s_temp_tick = rt_tick_get();
+    s_temp_valid = valid;
+
+    rt_hw_interrupt_enable(level);
+}
+
+/**
+* @brief  取当前温度
+* @param  t_01c 输出：温度，0.1 ℃
+* @retval true=有效；false=无温度源、故障或超时
+*/
+bool sensor_get_temperature(int32_t *t_01c)
+{
+    rt_base_t level;
+    int32_t value;
+    rt_tick_t tick;
+    bool valid;
+
+    if (t_01c == RT_NULL)
+    {
+        return false;
+    }
+
+    level = rt_hw_interrupt_disable();
+    value = s_temperature;
+    tick = s_temp_tick;
+    valid = s_temp_valid;
+    rt_hw_interrupt_enable(level);
+
+    if (!valid)
+    {
+        return false;
+    }
+
+    if ((rt_tick_t)(rt_tick_get() - tick) >
+        rt_tick_from_millisecond((rt_int32_t)SENSOR_TEMP_STALE_MS))
+    {
+        return false;
+    }
+
+    *t_01c = value;
+
+    return true;
+}
+
+#if DPS_USING_SENSOR_FIT
+/**
+* @brief  从参数工作副本加载曲面模型（关中断快照）
+* @param  param 参数工作副本
+* @param  model 输出：模型
+* @retval 无
+* @note   菜单线程写参数、测量线程读参数，15 个字段需整体一致。
+*/
+void sensor_cal_model_load(const dps_param_t *param, sensor_cal_model_t *model)
+{
+    rt_base_t level;
+    uint8_t a;
+    uint8_t b;
+
+    if ((param == RT_NULL) || (model == RT_NULL))
+    {
+        return;
+    }
+
+    level = rt_hw_interrupt_disable();
+
+    model->m = (uint8_t)param->cal_model_m;
+    model->n = (uint8_t)param->cal_model_n;
+    model->p_center = param->cal_p_center;
+    model->p_half = param->cal_p_half;
+    model->t_center = param->cal_t_center;
+    model->t_half = param->cal_t_half;
+
+    for (a = 0U; a < 3U; a++)
+    {
+        for (b = 0U; b < 3U; b++)
+        {
+            model->c[a][b] = param->cal_c[a][b];
+        }
+    }
+
+    rt_hw_interrupt_enable(level);
+}
+
+/**
+* @brief  把曲面模型写入参数工作副本（关中断写入，不落 Flash）
+* @param  param 参数工作副本
+* @param  model 模型
+* @retval 无
+* @note   写入后由调用方执行 param_save()。
+*/
+void sensor_cal_model_store(dps_param_t *param, const sensor_cal_model_t *model)
+{
+    rt_base_t level;
+    uint8_t a;
+    uint8_t b;
+
+    if ((param == RT_NULL) || (model == RT_NULL))
+    {
+        return;
+    }
+
+    level = rt_hw_interrupt_disable();
+
+    param->cal_model_m = (int32_t)model->m;
+    param->cal_model_n = (int32_t)model->n;
+    param->cal_p_center = model->p_center;
+    param->cal_p_half = model->p_half;
+    param->cal_t_center = model->t_center;
+    param->cal_t_half = model->t_half;
+
+    for (a = 0U; a < 3U; a++)
+    {
+        for (b = 0U; b < 3U; b++)
+        {
+            param->cal_c[a][b] = model->c[a][b];
+        }
+    }
+
+    rt_hw_interrupt_enable(level);
+}
+#endif /* DPS_USING_SENSOR_FIT */
 
 /**
 * @brief  判断三点标定数据是否可用
@@ -228,6 +390,20 @@ bool sensor_calibration_valid(const dps_param_t *param)
     {
         return false;
     }
+
+#if DPS_USING_SENSOR_FIT
+    {
+        sensor_cal_model_t model;
+        int32_t t_01c;
+
+        sensor_cal_model_load(param, &model);
+        if (sensor_cal_model_is_valid(&model) &&
+            ((model.n == 1U) || sensor_get_temperature(&t_01c)))
+        {
+            return true;
+        }
+    }
+#endif
 
     sensor_cal_snapshot(param, raw, pressure);
 
@@ -298,6 +474,36 @@ int32_t sensor_raw_to_pressure(int32_t raw, const dps_param_t *param,
     {
         return 0;
     }
+
+#if DPS_USING_SENSOR_FIT
+    {
+        sensor_cal_model_t model;
+        int32_t t_01c = 0;
+        int32_t model_pressure = 0;
+        bool temp_valid;
+        bool extrapolated = false;
+
+        sensor_cal_model_load(param, &model);
+        temp_valid = sensor_get_temperature(&t_01c);
+
+        /* 曲面模型优先；n>1 时必须有有效温度。失败则回退三点分段线性。 */
+        if (sensor_cal_model_is_valid(&model) &&
+            ((model.n == 1U) || temp_valid) &&
+            (sensor_cal_eval(&model, raw, t_01c, &model_pressure, &extrapolated) == SENSOR_CAL_OK))
+        {
+            if (calibrated != RT_NULL)
+            {
+                *calibrated = true;
+            }
+            if (saturated != RT_NULL)
+            {
+                *saturated = extrapolated;
+            }
+
+            return model_pressure;
+        }
+    }
+#endif
 
     sensor_cal_snapshot(param, r, p);
 

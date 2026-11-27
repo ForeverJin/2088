@@ -15,6 +15,6 @@
 
 version: "2.1"
 options:
-    DigitalPressureSwitch:
+    "2088":
         files: {}
         virtualPathFiles: {}

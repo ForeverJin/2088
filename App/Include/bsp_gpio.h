@@ -1,7 +1,7 @@
 /************************************************************************************************/
 /**
 * @file               bsp_gpio.h
-* @author             Digital Pressure Switch Project
+* @author             2088 Project
 * @brief              离散 I/O 驱动：继电器输出、两路光耦输入、三个指示灯。
 *                     引脚定义见 dps_board.h。
 *

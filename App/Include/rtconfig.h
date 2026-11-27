@@ -29,11 +29,45 @@
 #define RT_USING_LIBC
 // </c>
 
+// <h>项目功能开关
+// <c1>多点/温度补偿标定（曲面拟合）
+// <i>0：三点分段线性（默认，行为与旧版一致）
+// <i>1：启用 sensor_cal 曲面模型；模型无效/温度失效时自动回退三点
+#define DPS_USING_SENSOR_FIT          1
+// </c>
+// <c1>标定算法自检（需要 DPS_USING_SENSOR_FIT=1）
+// <i>1：main() 启动时用合成数据跑拟合/反解自检，结果打印到 RTT
+// <i>注意：需要同时把 DPS_USING_LOG 设为 0（6 KB SRAM 不够两者并存）
+#define DPS_USING_CAL_SELFTEST        0
+// </c>
+// <c1>显示方案：LCM59020 段码 LCD（HT1620 三线，第一版硬件）
+// <i>EIDE 的两个 Target 用 -D 覆盖本项；没有外部定义时默认 LCM59020
+#ifndef DPS_DISPLAY_LCM59020
+#define DPS_DISPLAY_LCM59020          1
+#endif
+// </c>
+// <c1>显示方案：ZKYD-COG12864B-035 图形 LCD（ST7567 4-SPI + 硬件 SPI2 + u8g2，第二版）
+// <i>第二版引脚在 dps_board.h 中仍是占位，待原理图确认；与上一项必须且只能选一个
+#ifndef DPS_DISPLAY_ST7567
+#define DPS_DISPLAY_ST7567            0
+#endif
+// </c>
+// <c1>显示自检
+// <i>1：main() 启动时通过通用 display API 显示 12345678 + 全部图标/单位/半量程刻度
+#define DPS_DISPLAY_SELFTEST          0
+// </c>
+// </h>
+
 // <o>main 线程栈大小 <1-4086>
 //  <i>默认: 512
-//  <i>main 会调用 bsp_seg_init/app_menu_init/param_init；链接器 callgraph 实测
+//  <i>main 会调用 bsp_key_init/app_menu_init/param_init；链接器 callgraph 实测
 //  <i>最深调用链约 248 B，取 384 B 留余量（256 B 只剩几字节，风险过高）。
+//  <i>开启标定自检时调用链含软浮点，提高到 512 B。
+#if DPS_USING_CAL_SELFTEST
+#define RT_MAIN_THREAD_STACK_SIZE     512
+#else
 #define RT_MAIN_THREAD_STACK_SIZE     384
+#endif
 
 // <o>idle 线程栈大小（RT-Thread线程，非中断栈；当前idle钩子仅喂IWDG，192够用）
 #define IDLE_THREAD_STACK_SIZE        192
@@ -49,11 +83,6 @@
 #define RT_DEBUG_INIT 0
 // <c1>线程栈溢出检测
 //#define RT_USING_OVERFLOW_CHECK
-// </c>
-// <c1>ADC 原始值显示（临时调试）
-// <i>1：数码管显示 HX710B 原始值的后 4 位（十进制，含前导 0），参数菜单线程不启动
-// <i>0：正常固件（数码管显示压力/重量，菜单可用）
-#define DPS_USING_ADC_RAW_DISPLAY 0
 // </c>
 // </h>
 
@@ -119,8 +148,8 @@
 #define RT_USING_CONSOLE
 // </c>
 // <o>控制台缓冲区大小 <1-1024>
-//  <i>static数组，直接占用RAM；最长打印行约44字符
-#define RT_CONSOLEBUF_SIZE          64
+//  <i>static数组，直接占用RAM；最长打印行约70字符（日志行加了温度 T=）
+#define RT_CONSOLEBUF_SIZE          96
 // <c1>调试输出走SEGGER RTT（J-Link读取）
 // <i>1：系统日志/调试/故障打印全部走RTT通道0（需要接J-Link才看得到）
 // <i>0：RTT整体编译剔除，无任何控制台输出，镜像最小

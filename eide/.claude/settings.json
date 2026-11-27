@@ -9,7 +9,8 @@
       "Bash(pdftotext -layout \"DOC/C78447_模数转换芯片ADC_HX710B_规格书_WJ210830 \\(1\\).PDF\" -)",
       "Bash(python -I -c ' *)",
       "Bash(sed -n '95,220p' /tmp/hx710b.txt)",
-      "Read(//tmp/**)"
+      "Read(//tmp/**)",
+      "Bash(gcc --version)"
     ]
   }
 }

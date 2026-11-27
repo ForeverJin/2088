@@ -1,7 +1,7 @@
 /************************************************************************************************/
 /**
 * @file               dps_rtt.h
-* @author             Digital Pressure Switch Project
+* @author             2088 Project
 * @brief              SEGGER RTT 统一入口：按 DPS_USING_RTT 门控，路径按文件
 *                     相对定位（不依赖工程 include path，MDK/EIDE 通吃）。
 *

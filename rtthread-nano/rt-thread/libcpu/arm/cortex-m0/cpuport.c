@@ -97,7 +97,7 @@ extern rt_thread_t rt_current_thread;
 /**
  * fault exception handling
  */
-/* Digital Pressure Switch local patch: marked weak so the application (interrupts.c) can provide
+/* 2088 local patch: marked weak so the application (interrupts.c) can provide
  * a robust fault printer with bounded UART waits instead of rt_kprintf. */
 RT_WEAK void rt_hw_hard_fault_exception(struct exception_stack_frame *contex)
 {

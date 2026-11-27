@@ -9,11 +9,11 @@ App/MDK/*.uvguix.*
 
 # EIDE 构建输出
 eide/build/
-App/MDK/DigitalPressureSwitch.uvoptx
-App/MDK/DigitalPressureSwitch.uvprojx
-App/MDK/DigitalPressureSwitch.uvoptx
-App/MDK/DigitalPressureSwitch.uvoptx
-App/MDK/DigitalPressureSwitch.uvprojx
+App/MDK/2088.uvoptx
+App/MDK/2088.uvprojx
+App/MDK/2088.uvoptx
+App/MDK/2088.uvoptx
+App/MDK/2088.uvprojx
 App/MDK/rebuild_log.txt
-App/MDK/DigitalPressureSwitch.uvoptx
-App/MDK/DigitalPressureSwitch.uvprojx
+App/MDK/2088.uvoptx
+App/MDK/2088.uvprojx

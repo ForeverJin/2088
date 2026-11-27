@@ -1,13 +1,13 @@
 /************************************************************************************************/
 /**
 * @file               app_log.c
-* @author             Digital Pressure Switch Project
+* @author             2088 Project
 * @brief              日志线程实现：每秒打印一行运行状态，支持编译期/运行期开关。
 *
 **************************************************************************************************
 * @attention
 * 线程模型（无堆、静态线程）：
-*   优先级 25，栈 320 B，周期 APP_LOG_PERIOD_MS。关闭日志时线程不退出，只跳过打印，
+*   优先级 25，栈 512 B，周期 APP_LOG_PERIOD_MS。关闭日志时线程不退出，只跳过打印，
 *   这样仍能通过 RTT 下行命令重新打开（退出线程后就再也收不到命令）。
 *
 * 运行期开关走 RTT 通道 0 的下行缓冲：每秒轮询 SEGGER_RTT_HasKey()/Read()，
@@ -28,6 +28,7 @@
 #include "app_measure.h"
 #include "app_alarm.h"
 #include "bsp_gpio.h"
+#include "sensor.h"
 
 #if DPS_USING_LOG && DPS_USING_RTT
 #include "dps_rtt.h"
@@ -49,17 +50,45 @@ static uint8_t          s_cmd_length = 0U;
 /*-------------------------------------------functions------------------------------------------*/
 #if DPS_USING_LOG && DPS_USING_RTT
 /**
+* @brief  把当前 PT100 温度格式化为一行内的短文本
+* @param  buf  输出缓冲
+* @param  size 缓冲大小
+* @retval 无
+* @note   有效时输出 "25.3"/"-5.0"（0.1 °C），无效时输出 "--"。
+*         温度可能为负，整数除法不能直接用 %d.%d 打印，先取绝对值再补符号。
+*/
+static void app_log_format_temp(char *buf, rt_size_t size)
+{
+    int32_t t_01c;
+    int32_t t_abs;
+
+    if (!sensor_get_temperature(&t_01c))
+    {
+        rt_snprintf(buf, size, "--");
+        return;
+    }
+
+    t_abs = (t_01c < 0) ? -t_01c : t_01c;
+    rt_snprintf(buf, size, "%s%d.%d",
+                (t_01c < 0) ? "-" : "",
+                (int)(t_abs / 10),
+                (int)(t_abs % 10));
+}
+
+/**
 * @brief  打印一行运行状态
 * @retval 无
-* @note   行长上限约 59 字符，低于 RT_CONSOLEBUF_SIZE-1（63），不会被截断。
+* @note   行长上限约 70 字符，低于 RT_CONSOLEBUF_SIZE-1（95），不会被截断。
 */
 static void app_log_report(void)
 {
     app_measure_t meas;
     int32_t weight;
     unsigned long uptime;
+    char temp_text[8];
 
     app_measure_snapshot(&meas);
+    app_log_format_temp(temp_text, sizeof(temp_text));
 
     /* W 始终按 P10～P13 换算重量，与 P9 无关；这样压力模式下也能看到称重结果 */
     weight = app_measure_pressure_to_weight(meas.pressure, param_get());
@@ -72,7 +101,7 @@ static void app_log_report(void)
 
     if (meas.valid)
     {
-        rt_kprintf("L %lus P=%d.%02d W=%d.%02d r=%d c=1 s=%u a=%u i=%u%u R=%u\r\n",
+        rt_kprintf("L %lus P=%d.%02d W=%d.%02d r=%d c=1 s=%u a=%u i=%u%u R=%u T=%s\r\n",
                    uptime,
                    (int)(meas.pressure / 100),
                    (int)(meas.pressure % 100),
@@ -83,18 +112,20 @@ static void app_log_report(void)
                    (unsigned int)app_alarm_display_code(),
                    bsp_input1_active() ? 1U : 0U,
                    bsp_input2_active() ? 1U : 0U,
-                   bsp_relay_get() ? 1U : 0U);
+                   bsp_relay_get() ? 1U : 0U,
+                   temp_text);
     }
     else
     {
-        rt_kprintf("L %lus P=---- W=---- r=%d c=0 s=%u a=%u i=%u%u R=%u\r\n",
+        rt_kprintf("L %lus P=---- W=---- r=%d c=0 s=%u a=%u i=%u%u R=%u T=%s\r\n",
                    uptime,
                    (int)meas.raw,
                    meas.saturated ? 1U : 0U,
                    (unsigned int)app_alarm_display_code(),
                    bsp_input1_active() ? 1U : 0U,
                    bsp_input2_active() ? 1U : 0U,
-                   bsp_relay_get() ? 1U : 0U);
+                   bsp_relay_get() ? 1U : 0U,
+                   temp_text);
     }
 }
 

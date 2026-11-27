@@ -74,7 +74,7 @@ Additional information:
 ----------------------------------------------------------------------
 */
 
-/* Digital Pressure Switch local patch: compile gate driven by rtconfig.h.
+/* 2088 local patch: compile gate driven by rtconfig.h.
  * Undefined macro => RTT compiled in (upstream standalone default). */
 #include "rtconfig.h"
 #if defined(DPS_USING_RTT) && DPS_USING_RTT
@@ -2012,5 +2012,5 @@ unsigned SEGGER_RTT_GetBytesInBuffer(unsigned BufferIndex) {
   return r;
 }
 
-#endif /* Digital Pressure Switch local patch end: DPS_USING_RTT compile gate */
+#endif /* 2088 local patch end: DPS_USING_RTT compile gate */
 /*************************** End of file ****************************/

@@ -1,8 +1,8 @@
 /************************************************************************************************/
 /**
 * @file               bsp_key.h
-* @author             Digital Pressure Switch Project
-* @brief              四个按键驱动（SW1~SW4，PA3~PA6，按下为低），带软件消抖。
+* @author             2088 Project
+* @brief              三个按键驱动（SW2~SW4，PA4~PA6，按下为低），带软件消抖。
 *
 *                     用法：初始化后由一个每 5~10ms 运行一次的线程/周期任务调用
 *                     bsp_key_scan()，业务侧用 bsp_key_is_down() 读稳定状态、
@@ -33,11 +33,11 @@ extern "C" {
 /*-----------------------------------------type define------------------------------------------*/
 /**
 * @brief  按键编号
+* @note   编号沿用原理图网络名；新硬件已去掉 KEY1（PA3）。
 */
 typedef enum
 {
-    BSP_KEY1 = 0,               /* PA3 */
-    BSP_KEY2,                   /* PA4 */
+    BSP_KEY2 = 0,               /* PA4 */
     BSP_KEY3,                   /* PA5 */
     BSP_KEY4,                   /* PA6 */
     BSP_KEY_NUM

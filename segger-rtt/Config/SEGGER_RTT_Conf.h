@@ -68,16 +68,25 @@ Revision: $Rev: 18601 $
 *
 **********************************************************************
 */
+/*
+ * 本项目（CIU32F032x8，6 KB SRAM）RAM 预算吃紧，RTT 缓冲已按实际用途裁剪：
+ *   - 上下行都只用通道 0（app_log.c / board.c / interrupts.c 全部传 BufferIndex=0），
+ *     描述符表从 3 组降到 1 组，省 4×28 = 112 B；
+ *   - 上行缓冲 1024 -> 256：日志线程每秒一行、约 44 字符，256 B 够 5 行余量，
+ *     省 768 B。NO_BLOCK_SKIP 模式下 host 不读时丢数据，行为不变；
+ *   - 下行缓冲保持 64：host 可能连续下发 "log on"/"log off"，留足余量。
+ * 若将来新开 RTT 通道，记得同步加大 SEGGER_RTT_MAX_NUM_UP_BUFFERS。
+ */
 #ifndef   SEGGER_RTT_MAX_NUM_UP_BUFFERS
-  #define SEGGER_RTT_MAX_NUM_UP_BUFFERS             (3)     // Max. number of up-buffers (T->H) available on this target    (Default: 3)
+  #define SEGGER_RTT_MAX_NUM_UP_BUFFERS             (1)     // Max. number of up-buffers (T->H) available on this target    (Default: 3)
 #endif
 
 #ifndef   SEGGER_RTT_MAX_NUM_DOWN_BUFFERS
-  #define SEGGER_RTT_MAX_NUM_DOWN_BUFFERS           (3)     // Max. number of down-buffers (H->T) available on this target  (Default: 3)
+  #define SEGGER_RTT_MAX_NUM_DOWN_BUFFERS           (1)     // Max. number of down-buffers (H->T) available on this target  (Default: 3)
 #endif
 
 #ifndef   BUFFER_SIZE_UP
-  #define BUFFER_SIZE_UP                            (1024)  // Size of the buffer for terminal output of target, up to host (Default: 1k)
+  #define BUFFER_SIZE_UP                            (256)   // Size of the buffer for terminal output of target, up to host (Default: 1k)
 #endif
 
 #ifndef   BUFFER_SIZE_DOWN

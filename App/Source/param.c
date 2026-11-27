@@ -1,7 +1,7 @@
 /************************************************************************************************/
 /**
 * @file               param.c
-* @author             Digital Pressure Switch Project
+* @author             2088 Project
 * @brief              产品参数（P1～P18）默认值与 Flash 持久化实现。
 *                     A/B 双槽轮换 + 递增序号 + CRC32，保证擦写过程中掉电仍能恢复到上一版参数。
 *
@@ -10,7 +10,7 @@
 * 写入流程（param_save）：
 *   1. 选择非活动槽（活动槽为 A 时写 B，反之写 A；首次写 A）；
 *   2. 解锁 Flash 控制寄存器与目标页所在的 WRP 位；
-*   3. 擦除整页（512 B），按 32 位字写入 108 B 记录；
+*   3. 擦除整页（512 B），按 32 位字写入 172 B 记录；
 *   4. 回读整条记录比对，成功后更新 RAM 中的活动槽与序号；
 *   5. 恢复原 WRP 值并重新上锁。
 * 任一步失败都保留旧槽，下一次上电仍能加载旧参数；写入失败不会破坏旧记录。
@@ -18,9 +18,10 @@
 * 掉电保护边界：若在新槽擦除/编程过程中掉电，新槽校验失败，上电自动回退到旧槽。
 * 若旧槽本身也已损坏，则回落默认值并重写。
 *
-* 版本迁移：加载时识别 v1（17 个 int32，数据 68 B、记录 84 B）与 v2（追加三点标定字段，
-* 数据 92 B、记录 108 B）。v1 按旧长度校验 CRC，字段原样搬入新结构、标定字段清零，
-* 随后 param_init() 自动 param_save() 改写成 v2，因此固件升级不会丢失 P1~P18。
+* 版本迁移：加载时识别 v1（17 个 int32，数据 68 B、记录 84 B）、v2（追加三点标定字段，
+* 数据 92 B、记录 108 B）与 v3（追加 zero_offset，数据 96 B、记录 112 B）。旧布局按旧长度
+* 校验 CRC，字段原样搬入新结构，新增字段清零，随后 param_init() 自动 param_save() 改写成
+* v4，因此固件升级不会丢失 P1~P18、三点标定与零点。
 *
 **************************************************************************************************
 * @attention
@@ -36,13 +37,14 @@
 
 /*-------------------------------------------defines--------------------------------------------*/
 #define PARAM_MAGIC                     (0x44505331UL)   /* "DPS1"：D-P-S + 布局版本1 */
-#define PARAM_VERSION                   (0x0003U)        /* 参数布局版本，字段变化必须递增 */
+#define PARAM_VERSION                   (0x0004U)        /* 参数布局版本，字段变化必须递增 */
 #define PARAM_SLOT_NONE                 (0x00000000UL)  /* 尚未从 Flash 加载到记录 */
 
 /* v1 布局：17 个 int32 参数（P1~P18，不含 P8），数据 68 B、整条记录 84 B。
  * v2 布局：v1 + 三点标定 6 个 int32，数据 92 B、整条记录 108 B。
  * v3 布局：v2 + P98 零点 zero_offset，数据 96 B、整条记录 112 B。
- * 升级到 v3 后仍能读取 v1/v2 记录，避免设备升级丢参数。 */
+ * v4 布局：v3 + 多点/温度补偿曲面模型（6 个 int32 + 3×3 float），数据 156 B、记录 172 B。
+ * 升级到 v4 后仍能读取 v1/v2/v3 记录，避免设备升级丢参数。 */
 #define PARAM_VERSION_LEGACY            (0x0001U)
 #define PARAM_LEGACY_DATA_SIZE          (17U * 4U)
 #define PARAM_LEGACY_RECORD_SIZE        (16U + PARAM_LEGACY_DATA_SIZE)
@@ -51,9 +53,13 @@
 #define PARAM_V2_DATA_SIZE              (PARAM_LEGACY_DATA_SIZE + (6U * 4U))
 #define PARAM_V2_RECORD_SIZE            (16U + PARAM_V2_DATA_SIZE)
 
+#define PARAM_VERSION_V3                (0x0003U)
+#define PARAM_V3_DATA_SIZE              (PARAM_V2_DATA_SIZE + (1U * 4U))
+#define PARAM_V3_RECORD_SIZE            (16U + PARAM_V3_DATA_SIZE)
+
 /*-----------------------------------------type define------------------------------------------*/
 /**
-* @brief  Flash 参数记录：16 B 头 + 96 B 数据，共 112 B（4 字节对齐）
+* @brief  Flash 参数记录：16 B 头 + 156 B 数据，共 172 B（4 字节对齐）
 * @note   CRC32 覆盖整条记录，计算时把 crc 字段本身按 0 处理。
 */
 typedef struct
@@ -75,7 +81,8 @@ typedef char param_record_word_check[(sizeof(param_record_t) % sizeof(uint32_t))
 typedef enum
 {
     PARAM_LAYOUT_NONE = 0,                              /**< 空白/损坏/未知版本 */
-    PARAM_LAYOUT_CURRENT,                               /**< v3（P1~P18 + 标定 + 零点） */
+    PARAM_LAYOUT_CURRENT,                               /**< v4（P1~P18 + 标定 + 零点 + 曲面模型） */
+    PARAM_LAYOUT_V3,                                    /**< v3（P1~P18 + 标定 + 零点，无曲面模型） */
     PARAM_LAYOUT_V2,                                    /**< v2（P1~P18 + 标定，无零点） */
     PARAM_LAYOUT_LEGACY                                 /**< v1（仅 P1~P18） */
 } param_layout_t;
@@ -113,6 +120,15 @@ static const dps_param_t s_defaults =
     { 0, 0, 0 },                                        /* 标定压力，0.01 MPa */
 
     0,                                                  /* P98 零点（DIFF）：默认 0，标定后按需清零 */
+
+    /* 多点/温度补偿曲面模型：阶数全 0 → 模型无效，换算走三点分段线性。 */
+    0,                                                  /* cal_model_m */
+    0,                                                  /* cal_model_n */
+    0,                                                  /* cal_p_center */
+    0,                                                  /* cal_p_half */
+    0,                                                  /* cal_t_center */
+    0,                                                  /* cal_t_half */
+    { { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } }, /* cal_c */
 };
 
 static dps_param_t      s_param;                        /* RAM 工作副本 */
@@ -215,6 +231,12 @@ static param_layout_t param_layout_of(const param_record_t *record)
         return PARAM_LAYOUT_CURRENT;
     }
 
+    if ((record->version == PARAM_VERSION_V3) &&
+        (record->size == (uint16_t)PARAM_V3_DATA_SIZE))
+    {
+        return PARAM_LAYOUT_V3;
+    }
+
     if ((record->version == PARAM_VERSION_V2) &&
         (record->size == (uint16_t)PARAM_V2_DATA_SIZE))
     {
@@ -264,8 +286,8 @@ static bool param_slot_read_legacy(uint32_t address, param_record_t *out)
 * @param  address 槽起始地址
 * @param  out     输出：映射后的当前格式记录
 * @retval true=记录合法，false=空白/损坏
-* @note   v1~v3 的 P1~P18 与三点标定字段顺序完全一致，直接按字节搬运；
-*         仅追加在末尾的 zero_offset 置 0，因此升级后标定数据不丢失。
+* @note   v1~v4 的 P1~P18 与三点标定字段顺序完全一致，直接按字节搬运；
+*         仅追加在末尾的 zero_offset 与曲面模型字段置 0，因此升级后标定数据不丢失。
 */
 static bool param_slot_read_v2(uint32_t address, param_record_t *out)
 {
@@ -289,7 +311,36 @@ static bool param_slot_read_v2(uint32_t address, param_record_t *out)
 }
 
 /**
-* @brief  读取并校验一个参数槽（支持当前版本、v2 与 v1 迁移）
+* @brief  读取并校验一条 v3 记录，映射到当前结构（新增的曲面模型字段清零）
+* @param  address 槽起始地址
+* @param  out     输出：映射后的当前格式记录
+* @retval true=记录合法，false=空白/损坏
+* @note   v1~v4 的 P1~P18、三点标定与 zero_offset 顺序完全一致，直接按字节搬运；
+*         v4 追加的曲面模型字段保持 0，因此升级后三点标定与零点不丢失。
+*/
+static bool param_slot_read_v3(uint32_t address, param_record_t *out)
+{
+    const uint8_t *record = (const uint8_t *)address;
+    const param_record_t *header = (const param_record_t *)address;
+
+    if (param_crc32_old(record, PARAM_V3_RECORD_SIZE) != header->crc)
+    {
+        return false;
+    }
+
+    memset(out, 0, sizeof(param_record_t));
+    out->magic = PARAM_MAGIC;
+    out->version = PARAM_VERSION;
+    out->size = (uint16_t)sizeof(dps_param_t);
+    out->sequence = header->sequence;
+    out->crc = header->crc;
+    memcpy(&out->value, record + 16U, PARAM_V3_DATA_SIZE);
+
+    return true;
+}
+
+/**
+* @brief  读取并校验一个参数槽（支持当前版本、v3/v2/v1 迁移）
 * @param  address 槽起始地址（512 B 页首）
 * @param  out     校验成功时的记录副本
 * @retval true=记录合法，false=空白/损坏/未知版本
@@ -304,6 +355,11 @@ static bool param_slot_read(uint32_t address, param_record_t *out)
     if (layout == PARAM_LAYOUT_LEGACY)
     {
         return param_slot_read_legacy(address, out);
+    }
+
+    if (layout == PARAM_LAYOUT_V3)
+    {
+        return param_slot_read_v3(address, out);
     }
 
     if (layout == PARAM_LAYOUT_V2)
@@ -463,6 +519,10 @@ param_status_t param_load(void)
             s_loaded_version = 2U;
             break;
 
+        case PARAM_LAYOUT_V3:
+            s_loaded_version = 3U;
+            break;
+
         default:
             s_loaded_version = 0U;
             break;
@@ -476,7 +536,7 @@ param_status_t param_load(void)
 * @retval PARAM_OK / PARAM_ERR_FLASH / PARAM_ERR_VERIFY
 * @note   无合法记录时加载默认值并立即写入 Flash；写失败仍保留 RAM 默认值，
 *         调用方可继续运行，下次上电会再次尝试。
-*         若加载到 v1 记录（升级前的布局），先按旧长度校验，再自动改写成当前版本；
+*         若加载到 v1/v2/v3 记录（升级前的布局），先按旧长度校验，再自动改写成当前版本；
 *         迁移写失败不影响本次运行的 RAM 参数，下次上电会重试。
 */
 param_status_t param_init(void)

@@ -16,7 +16,7 @@
 /*------------------------------------------includes--------------------------------------------*/
 #include <rtthread.h>
 #include "interrupts.h"
-#include "hx710b.h"
+#include "cs1237.h"
 #include "dps_rtt.h"
 
 /*------------------------------------------variables-------------------------------------------*/
@@ -51,26 +51,26 @@ void SVC_Handler(void)
 /*                            外设中断服务程序                                 */
 /******************************************************************************/
 /**
-* @brief  EXTI Line 0/1 中断：PF1（HX710B DOUT）下降沿 = 一次转换完成
+* @brief  EXTI Line 0/1 中断：PF1（CS1237 DOUT）下降沿 = 一次转换完成
 * @retval 无
 * @note   ISR 只清挂起位并释放信号量，24 位数据的位操作读取仍在测量线程里完成。
 *         必须包 rt_interrupt_enter/leave：非 SMP 版 rt_schedule() 用
 *         rt_interrupt_nest 判断上下文，漏掉会在中断里直接切换线程栈。
-*         HX710B_USING_DOUT_EXTI=0 时不会使能该中断，分支只做防御性清挂起。
+*         CS1237_USING_DOUT_EXTI=0 时不会使能该中断，分支只做防御性清挂起。
 */
 void EXTI0_1_IRQHandler(void)
 {
     rt_interrupt_enter();
 
-#if HX710B_USING_DOUT_EXTI
-    if (std_exti_get_pending_status(DPS_HX710B_DOUT_EXTI_LINE))
+#if CS1237_USING_DOUT_EXTI
+    if (std_exti_get_pending_status(DPS_CS1237_DOUT_EXTI_LINE))
     {
-        hx710b_dout_falling_isr();
+        cs1237_dout_falling_isr();
     }
 #else
-    if (std_exti_get_pending_status(DPS_HX710B_DOUT_EXTI_LINE))
+    if (std_exti_get_pending_status(DPS_CS1237_DOUT_EXTI_LINE))
     {
-        std_exti_clear_pending(DPS_HX710B_DOUT_EXTI_LINE);
+        std_exti_clear_pending(DPS_CS1237_DOUT_EXTI_LINE);
     }
 #endif
 

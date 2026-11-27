@@ -35,6 +35,12 @@
             "command": "${command:eide.project.clean}",
             "group": "build",
             "problemMatcher": []
+        },
+        {
+            "label": "显示固件: 切换 LCM59020 / ST7567",
+            "type": "shell",
+            "command": "${command:_cl.eide.project.switchMode}",
+            "problemMatcher": []
         }
     ]
 }

@@ -58,7 +58,7 @@ Revision: $Rev: 17697 $
 #ifndef SEGGER_RTT_H
 #define SEGGER_RTT_H
 
-/* Digital Pressure Switch local patch: resolve conf relative to this file (Config/ sits next to
+/* 2088 local patch: resolve conf relative to this file (Config/ sits next to
  * RTT/) so builds work without adding -I include paths to every project. */
 #include "../Config/SEGGER_RTT_Conf.h"
 

@@ -207,7 +207,7 @@ rt_hw_interrupt_thread_switch PROC
 HardFault_Handler    PROC
     EXPORT HardFault_Handler
 
-    ; Digital Pressure Switch local patch (diverges from upstream v4.1.1):
+    ; 2088 local patch (diverges from upstream v4.1.1):
     ; select the faulted stack from EXC_RETURN bit2 - the hardware frame sits on
     ; PSP when the fault hit thread mode, on MSP when it hit inside a handler.
     ; Upstream always read PSP, which printed an unrelated thread's registers

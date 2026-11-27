@@ -1,7 +1,7 @@
 /************************************************************************************************/
 /**
 * @file               bsp_gpio.c
-* @author             Digital Pressure Switch Project
+* @author             2088 Project
 * @brief              离散 I/O 实现：继电器、光耦输入、指示灯。
 *                     引脚与有效电平见 dps_board.h / 硬件连接说明第 5~7 节。
 *
@@ -86,7 +86,7 @@ static void bsp_gpio_config_input(GPIO_t *port, uint32_t pin)
 * @brief  板级离散 I/O 初始化
 * @retval 无
 * @note   上电默认状态：继电器释放（PA2 低）、三个指示灯全灭（高电平）、
-*         两路光耦输入与四个按键为输入。按键与数码管分别由 bsp_key / bsp_seg 初始化。
+*         两路光耦输入与三个按键为输入。按键由 bsp_key 初始化。
 */
 void bsp_gpio_init(void)
 {

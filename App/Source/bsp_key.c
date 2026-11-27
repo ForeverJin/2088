@@ -1,8 +1,8 @@
 /************************************************************************************************/
 /**
 * @file               bsp_key.c
-* @author             Digital Pressure Switch Project
-* @brief              四个按键的采样与消抖实现。
+* @author             2088 Project
+* @brief              三个按键的采样与消抖实现。
 *
 **************************************************************************************************
 * @attention
@@ -31,7 +31,6 @@ typedef struct
 
 static bsp_key_ctx_t key_ctx[BSP_KEY_NUM] =
 {
-    { DPS_KEY1_PORT, DPS_KEY1_PIN, 0U, 0U, 0U },
     { DPS_KEY2_PORT, DPS_KEY2_PIN, 0U, 0U, 0U },
     { DPS_KEY3_PORT, DPS_KEY3_PIN, 0U, 0U, 0U },
     { DPS_KEY4_PORT, DPS_KEY4_PIN, 0U, 0U, 0U },
