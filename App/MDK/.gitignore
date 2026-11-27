@@ -3,6 +3,8 @@
 /.settings
 /.eide/log
 /.eide.usr.ctx.json
+/.claude/
+/.cmsis/
 
 # project out
 /build
