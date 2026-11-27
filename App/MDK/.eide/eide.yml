@@ -33,6 +33,7 @@ virtualFolder:
         - path: ../Source/app_measure.c
         - path: ../Source/app_alarm.c
         - path: ../Source/app_log.c
+        - path: ../Source/app_cal.c
       folders: []
     - name: u8g2
       files:
@@ -247,7 +248,7 @@ targets:
         proType: 1
         speed: 8000
     uploader: JLink
-  "2088_ST7567":
+  2088_ST7567:
     cppPreprocessAttrs:
       defineList:
         - DPS_DISPLAY_LCM59020=0

@@ -23,6 +23,7 @@
 #include "display.h"
 #include "sensor.h"
 #include "sensor_temp.h"
+#include "app_cal.h"
 #include "param.h"
 #include "app_measure.h"
 #include "app_alarm.h"
@@ -156,8 +157,11 @@ int main(void)
     }
 
 #if DPS_USING_SENSOR_FIT && DPS_USING_CAL_SELFTEST
-    /* 标定算法自检：合成数据拟合/反解，结果打印到 RTT；仅调试构建启用。 */
+    /* 标定自检（仅调试构建启用），结果打印到 RTT：
+     * - sensor_cal_selftest()：算法层，合成数据拟合/反解；
+     * - app_cal_selftest()：接口层，按上位机前端的用法走一遍 app_cal_*()。 */
     sensor_cal_selftest();
+    app_cal_selftest();
 #endif
 
     /* 检测/报警层：无报警时按 P18（常闭/常开）建立继电器初始状态，指示灯复位。

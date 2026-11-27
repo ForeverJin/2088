@@ -5,8 +5,11 @@
 * @brief              压力传感器抽象层实现：后端分发、原始值缓存、三点标定换算。
 *
 *                     DPS_USING_SENSOR_FIT=1 时先尝试 sensor_cal.c 的曲面模型：
-*                       - 模型有效且（n==1 或温度有效）→ 由 raw、t 反解压力；
-*                       - 模型无效/温度失效/反解失败 → 回退下面的三点分段线性。
+*                       - 模型有效 → 由 raw、t 反解压力（n=1 时不使用温度）；
+*                       - n>1 且温度失效 → 用标定温度范围的中心 t_center 代入，读数保持有效，
+*                         saturated 置位标出降级（不回退三点：只做过温度补偿标定的设备
+*                         没有三点数据）；
+*                       - 模型无效/反解失败 → 回退下面的三点分段线性。
 *                     温度为 0.1 ℃，由 sensor_temp.c 的 PT100 驱动调用 sensor_set_temperature()
 *                     更新；超过 SENSOR_TEMP_STALE_MS 未更新视为无效。
 *
@@ -260,15 +263,17 @@ void sensor_set_temperature(int32_t t_01c, bool valid)
 }
 
 /**
-* @brief  取当前温度
+* @brief  取当前温度及其更新节拍
 * @param  t_01c 输出：温度，0.1 ℃
+* @param  tick  输出：该值更新时的系统节拍（可为 RT_NULL）
 * @retval true=有效；false=无温度源、故障或超时
+* @note   关中断整体读取三个字段，避免读到半新半旧的值；节拍供标定接口层判别新样本。
 */
-bool sensor_get_temperature(int32_t *t_01c)
+bool sensor_get_temperature_with_tick(int32_t *t_01c, rt_tick_t *tick)
 {
     rt_base_t level;
     int32_t value;
-    rt_tick_t tick;
+    rt_tick_t sample_tick;
     bool valid;
 
     if (t_01c == RT_NULL)
@@ -278,7 +283,7 @@ bool sensor_get_temperature(int32_t *t_01c)
 
     level = rt_hw_interrupt_disable();
     value = s_temperature;
-    tick = s_temp_tick;
+    sample_tick = s_temp_tick;
     valid = s_temp_valid;
     rt_hw_interrupt_enable(level);
 
@@ -287,15 +292,29 @@ bool sensor_get_temperature(int32_t *t_01c)
         return false;
     }
 
-    if ((rt_tick_t)(rt_tick_get() - tick) >
+    if ((rt_tick_t)(rt_tick_get() - sample_tick) >
         rt_tick_from_millisecond((rt_int32_t)SENSOR_TEMP_STALE_MS))
     {
         return false;
     }
 
     *t_01c = value;
+    if (tick != RT_NULL)
+    {
+        *tick = sample_tick;
+    }
 
     return true;
+}
+
+/**
+* @brief  取当前温度
+* @param  t_01c 输出：温度，0.1 ℃
+* @retval true=有效；false=无温度源、故障或超时
+*/
+bool sensor_get_temperature(int32_t *t_01c)
+{
+    return sensor_get_temperature_with_tick(t_01c, RT_NULL);
 }
 
 #if DPS_USING_SENSOR_FIT
@@ -394,11 +413,10 @@ bool sensor_calibration_valid(const dps_param_t *param)
 #if DPS_USING_SENSOR_FIT
     {
         sensor_cal_model_t model;
-        int32_t t_01c;
 
+        /* 模型有效即可用：n>1 的模型在温度失效时按标定温度范围的中心换算，不依赖温度 */
         sensor_cal_model_load(param, &model);
-        if (sensor_cal_model_is_valid(&model) &&
-            ((model.n == 1U) || sensor_get_temperature(&t_01c)))
+        if (sensor_cal_model_is_valid(&model))
         {
             return true;
         }
@@ -480,27 +498,35 @@ int32_t sensor_raw_to_pressure(int32_t raw, const dps_param_t *param,
         sensor_cal_model_t model;
         int32_t t_01c = 0;
         int32_t model_pressure = 0;
-        bool temp_valid;
+        bool temp_lost = false;
         bool extrapolated = false;
 
         sensor_cal_model_load(param, &model);
-        temp_valid = sensor_get_temperature(&t_01c);
 
-        /* 曲面模型优先；n>1 时必须有有效温度。失败则回退三点分段线性。 */
-        if (sensor_cal_model_is_valid(&model) &&
-            ((model.n == 1U) || temp_valid) &&
-            (sensor_cal_eval(&model, raw, t_01c, &model_pressure, &extrapolated) == SENSOR_CAL_OK))
+        /* 曲面模型优先。n>1 且温度失效时不回退三点：只做过温度补偿标定的设备没有三点
+         * 数据，回退会让读数变成无效；改用标定温度范围的中心代入（t̂=0），读数失去温补
+         * 但保持有效，并用 saturated 标出降级。模型无效或反解失败才回退三点分段线性。 */
+        if (sensor_cal_model_is_valid(&model))
         {
-            if (calibrated != RT_NULL)
+            temp_lost = (model.n > 1U) && !sensor_get_temperature(&t_01c);
+            if (temp_lost)
             {
-                *calibrated = true;
-            }
-            if (saturated != RT_NULL)
-            {
-                *saturated = extrapolated;
+                t_01c = model.t_center;
             }
 
-            return model_pressure;
+            if (sensor_cal_eval(&model, raw, t_01c, &model_pressure, &extrapolated) == SENSOR_CAL_OK)
+            {
+                if (calibrated != RT_NULL)
+                {
+                    *calibrated = true;
+                }
+                if (saturated != RT_NULL)
+                {
+                    *saturated = extrapolated || temp_lost;
+                }
+
+                return model_pressure;
+            }
         }
     }
 #endif

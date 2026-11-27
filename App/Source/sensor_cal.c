@@ -17,7 +17,9 @@
 *   两阶段都用部分主元高斯消元；p̂、t̂ ∈ [-1,1] 保证矩阵条件数。
 *
 *   在线：k_a(t) = Σ c[a][b]·t̂^b，牛顿迭代解 Σ k_a·p̂^a = u；
-*         |p̂|>1 时改用端点切线线性外推（不沿二次曲线发散）。
+*         |p̂|>1 时改用端点切线线性外推（不沿二次曲线发散）；
+*         |t̂|>1（温度超出标定范围）时 t̂ 限幅到端点，不沿温度多项式外推。
+*   选阶：sensor_cal_fit_auto() 与 sensor_cal_fit_single() 都是高阶优先，取第一个达标模型。
 *
 * 数值：内部 float（软浮点，无 FPU），不使用 sqrtf/fabsf/isfinite 等 libm 函数；
 *       高斯消元矩阵最大 3×4，无动态内存。
@@ -50,6 +52,7 @@
 #define SENSOR_CAL_NEWTON_EPS           (1.0e-5f)   /* 归一化根的收敛判据 */
 #define SENSOR_CAL_MIN_SLOPE_RATIO      (0.01f)     /* 区间内最小斜率/最大斜率 */
 #define SENSOR_CAL_NORMALIZED_LIMIT     (1000.0f)   /* 外推后的 p̂ 限幅，防整数溢出 */
+#define SENSOR_CAL_ERR_UNKNOWN          (0x7FFFFFFF) /* 没有可比的回代误差（未到回代校验就已失败） */
 
 /*-------------------------------------------functions------------------------------------------*/
 /**
@@ -504,9 +507,8 @@ void sensor_cal_grid_reset(sensor_cal_grid_t *grid, uint8_t p_count, uint8_t t_c
 
     memset(grid, 0, sizeof(sensor_cal_grid_t));
 
-    if ((p_points == NULL) || (p_count > SENSOR_CAL_P_POINTS_MAX) ||
-        (t_count > SENSOR_CAL_T_POINTS_MAX) ||
-        ((t_points == NULL) && (t_count > 1U)))
+    /* 点数超出上限时保持全零（无效网格），由后续拟合的参数检查拒绝 */
+    if ((p_count > SENSOR_CAL_P_POINTS_MAX) || (t_count > SENSOR_CAL_T_POINTS_MAX))
     {
         return;
     }
@@ -514,13 +516,20 @@ void sensor_cal_grid_reset(sensor_cal_grid_t *grid, uint8_t p_count, uint8_t t_c
     grid->p_count = p_count;
     grid->t_count = t_count;
 
-    for (i = 0U; i < p_count; i++)
+    /* p_points / t_points 可为 NULL：先建空网格，压力/温度点随后逐点写入（标定接口层使用） */
+    if (p_points != NULL)
     {
-        grid->p[i] = p_points[i];
+        for (i = 0U; i < p_count; i++)
+        {
+            grid->p[i] = p_points[i];
+        }
     }
-    for (i = 0U; i < t_count; i++)
+    if (t_points != NULL)
     {
-        grid->t[i] = (t_points != NULL) ? t_points[i] : 0;
+        for (i = 0U; i < t_count; i++)
+        {
+            grid->t[i] = t_points[i];
+        }
     }
 }
 
@@ -542,6 +551,49 @@ void sensor_cal_grid_capture(sensor_cal_grid_t *grid, uint8_t pi, uint8_t ti, in
 
     grid->raw[pi][ti] = raw;
     grid->captured[pi] |= (uint8_t)(1U << ti);
+}
+
+/**
+* @brief  温度点按降温次序采集时翻转行序，使 t[] 严格递增
+* @param  grid 网格
+* @retval 无
+* @note   已是升序时不做任何事；否则 t[] 与每一行 raw[i][] 左右翻转。
+*         captured[] 是按温度行的位图，行序翻转后各位含义同步对调，无需改动。
+*/
+void sensor_cal_grid_sort_temperature(sensor_cal_grid_t *grid)
+{
+    uint8_t left;
+    uint8_t right;
+    uint8_t i;
+
+    if ((grid == NULL) || (grid->t_count < 2U) || (grid->t_count > SENSOR_CAL_T_POINTS_MAX) ||
+        (grid->p_count > SENSOR_CAL_P_POINTS_MAX))
+    {
+        return;
+    }
+
+    if (grid->t[0] < grid->t[grid->t_count - 1U])
+    {
+        return;                                     /* 已是升序 */
+    }
+
+    for (left = 0U, right = (uint8_t)(grid->t_count - 1U); left < right; )
+    {
+        int32_t temp = grid->t[left];
+
+        grid->t[left] = grid->t[right];
+        grid->t[right] = temp;
+
+        for (i = 0U; i < grid->p_count; i++)
+        {
+            temp = grid->raw[i][left];
+            grid->raw[i][left] = grid->raw[i][right];
+            grid->raw[i][right] = temp;
+        }
+
+        left++;
+        right--;
+    }
 }
 
 /**
@@ -627,6 +679,21 @@ sensor_cal_status_t sensor_cal_eval(const sensor_cal_model_t *model, int32_t raw
     }
 
     tn = ((float)(t_01c - model->t_center)) / (float)model->t_half;
+
+    /* 温度超出标定范围：不沿温度多项式外推，t̂ 限幅到端点（按最近端点温度的曲线换算） */
+    if (model->n > 1U)
+    {
+        if (tn < -1.0f)
+        {
+            tn = -1.0f;
+            extrap = true;
+        }
+        else if (tn > 1.0f)
+        {
+            tn = 1.0f;
+            extrap = true;
+        }
+    }
 
     for (a = 0U; a < model->m; a++)
     {
@@ -718,11 +785,6 @@ sensor_cal_status_t sensor_cal_eval(const sensor_cal_model_t *model, int32_t raw
         }
 
         x = edge + (((float)raw - u_edge) / slope);
-    }
-
-    if ((model->n > 1U) && ((tn < -1.0f) || (tn > 1.0f)))
-    {
-        extrap = true;
     }
 
     if (x < -SENSOR_CAL_NORMALIZED_LIMIT)
@@ -863,6 +925,11 @@ sensor_cal_status_t sensor_cal_fit(const sensor_cal_grid_t *grid, uint8_t m, uin
 
     if (!cal_check_monotonic(model))
     {
+        /* 未做回代校验：显式给出“没有可比误差”，调用方才不会把本候选当成误差 0 的最优解 */
+        if (max_err_001mpa != NULL)
+        {
+            *max_err_001mpa = SENSOR_CAL_ERR_UNKNOWN;
+        }
         return SENSOR_CAL_ERR_ACCURACY;
     }
 
@@ -870,22 +937,25 @@ sensor_cal_status_t sensor_cal_fit(const sensor_cal_grid_t *grid, uint8_t m, uin
 }
 
 /**
-* @brief  自动升阶拟合
+* @brief  自动选阶拟合：高阶优先
 * @param  grid           标定网格
 * @param  model          输出模型
 * @param  max_err_001mpa 输出最大回代误差
 * @retval SENSOR_CAL_OK / 错误码
-* @note   顺序与文章步骤 ①⑤ 一致：先升压力阶数，再升温度阶数。
+* @note   按 (3,3)→(3,2)→(2,3)→(2,2) 从高阶到低阶尝试（受点数约束），取第一个达标模型，
+*         与 sensor_cal_fit_single() 的选阶规则一致。文章的升阶顺序是先取第一个达标的
+*         低阶，但低阶模型能通过 0.5% 量程校验的同时，残差在显示上仍看得出来。
+*         误差最小的候选直接写进调用方的 model，不在栈上再放一份 60 B 的模型。
 */
 sensor_cal_status_t sensor_cal_fit_auto(const sensor_cal_grid_t *grid,
                                         sensor_cal_model_t *model, int32_t *max_err_001mpa)
 {
-    sensor_cal_model_t best_model;
-    int32_t best_err = 0x7FFFFFFF;
+    int32_t best_err = SENSOR_CAL_ERR_UNKNOWN;
     sensor_cal_status_t best_status = SENSOR_CAL_ERR_DATA;
     bool have_best = false;
     uint8_t max_m;
     uint8_t max_n;
+    uint8_t n_min;
     uint8_t m;
     uint8_t n;
 
@@ -907,9 +977,13 @@ sensor_cal_status_t sensor_cal_fit_auto(const sensor_cal_grid_t *grid,
         return SENSOR_CAL_ERR_DATA;
     }
 
-    for (n = (max_n >= 2U) ? 2U : 1U; n <= max_n; n++)
+    /* 有 2 个以上温度点时不考虑 n=1：单温度曲线只用得上第 1 个温度行的数据 */
+    n_min = (max_n >= 2U) ? 2U : 1U;
+
+    /* 从高阶到低阶：n、m 减到下界以下循环即结束，uint8_t 不会下溢 */
+    for (n = max_n; n >= n_min; n--)
     {
-        for (m = 2U; m <= max_m; m++)
+        for (m = max_m; m >= 2U; m--)
         {
             sensor_cal_model_t candidate;
             int32_t err = 0;
@@ -931,7 +1005,7 @@ sensor_cal_status_t sensor_cal_fit_auto(const sensor_cal_grid_t *grid,
             {
                 if (!have_best || (err < best_err))
                 {
-                    best_model = candidate;
+                    *model = candidate;              /* 目前误差最小的候选，直接放进输出缓冲 */
                     best_err = err;
                     best_status = status;
                     have_best = true;
@@ -944,13 +1018,10 @@ sensor_cal_status_t sensor_cal_fit_auto(const sensor_cal_grid_t *grid,
         }
     }
 
-    if (have_best)
+    if (have_best && (max_err_001mpa != NULL))
     {
-        *model = best_model;
-        if (max_err_001mpa != NULL)
-        {
-            *max_err_001mpa = best_err;
-        }
+        /* 全部候选都没通过单调性检查时没有可比的回代误差 */
+        *max_err_001mpa = (best_err == SENSOR_CAL_ERR_UNKNOWN) ? -1 : best_err;
     }
 
     return best_status;
@@ -1209,32 +1280,74 @@ static const float s_selftest_c[SENSOR_CAL_M_MAX][SENSOR_CAL_N_MAX] =
 };
 
 /**
+* @brief  自检用的合成原始码：已知系数矩阵在 (p̂, t̂) 处的值，四舍五入为整数
+* @param  pn 归一化压力
+* @param  tn 归一化温度
+* @retval int32_t 原始码
+*/
+static int32_t cal_selftest_sample(float pn, float tn)
+{
+    float pw[SENSOR_CAL_M_MAX];
+    float tw[SENSOR_CAL_N_MAX];
+    float u = 0.0f;
+    uint8_t a;
+    uint8_t b;
+
+    pw[0] = 1.0f;
+    tw[0] = 1.0f;
+    for (a = 1U; a < SENSOR_CAL_M_MAX; a++)
+    {
+        pw[a] = pw[a - 1U] * pn;
+    }
+    for (b = 1U; b < SENSOR_CAL_N_MAX; b++)
+    {
+        tw[b] = tw[b - 1U] * tn;
+    }
+
+    for (a = 0U; a < SENSOR_CAL_M_MAX; a++)
+    {
+        for (b = 0U; b < SENSOR_CAL_N_MAX; b++)
+        {
+            u += s_selftest_c[a][b] * pw[a] * tw[b];
+        }
+    }
+
+    return (int32_t)((u >= 0.0f) ? (u + 0.5f) : (u - 0.5f));
+}
+
+/**
 * @brief  合成数据自检：已知 C 生成 5×4 网格 → 拟合 → 反解，结果打印到 RTT
 * @retval 无
+* @note   另有两个用例：单温度 5 点（sensor_cal_fit_single），以及降序采集的 5×3 温度网格
+*         （sensor_cal_grid_sort_temperature + 高阶优先的 sensor_cal_fit_auto）。
 */
 void sensor_cal_selftest(void)
 {
     static const int32_t p_points[5] = { 0, 2500, 5000, 7500, 10000 };
     static const int32_t t_points[4] = { -400, 0, 400, 800 };
+    static const int32_t desc_t[3] = { 800, 200, -400 };
     static sensor_cal_grid_t grid;
+    static sensor_cal_model_t temp_model;               /* 降序温度网格的拟合结果 */
     sensor_cal_model_t model;
     sensor_cal_model_t auto_model;
     sensor_cal_model_t single_model;
     sensor_cal_status_t status;
     sensor_cal_status_t auto_status;
+    sensor_cal_status_t temp_status;
     int32_t err = -1;
     int32_t auto_err = -1;
     int32_t single_err = -1;
+    int32_t temp_err = -1;
+    int32_t desc_raw;
     int32_t single_raw[5];
     rt_tick_t bench_start;
     uint32_t bench_fit_ms;
     uint32_t bench_auto_ms;
     bool pass = true;
     bool single_pass = true;
+    bool temp_pass = true;
     uint8_t i;
     uint8_t j;
-    uint8_t a;
-    uint8_t b;
 
     memset(&auto_model, 0, sizeof(auto_model));
     sensor_cal_grid_reset(&grid, 5U, 4U, p_points, t_points);
@@ -1243,33 +1356,9 @@ void sensor_cal_selftest(void)
     {
         for (j = 0U; j < 4U; j++)
         {
-            float pn = ((float)p_points[i] - 5000.0f) / 5000.0f;
-            float tn = ((float)t_points[j] - 200.0f) / 600.0f;
-            float pw[SENSOR_CAL_M_MAX];
-            float tw[SENSOR_CAL_N_MAX];
-            float u = 0.0f;
-
-            pw[0] = 1.0f;
-            tw[0] = 1.0f;
-            for (a = 1U; a < SENSOR_CAL_M_MAX; a++)
-            {
-                pw[a] = pw[a - 1U] * pn;
-            }
-            for (b = 1U; b < SENSOR_CAL_N_MAX; b++)
-            {
-                tw[b] = tw[b - 1U] * tn;
-            }
-
-            for (a = 0U; a < SENSOR_CAL_M_MAX; a++)
-            {
-                for (b = 0U; b < SENSOR_CAL_N_MAX; b++)
-                {
-                    u += s_selftest_c[a][b] * pw[a] * tw[b];
-                }
-            }
-
             sensor_cal_grid_capture(&grid, i, j,
-                                    (int32_t)((u >= 0.0f) ? (u + 0.5f) : (u - 0.5f)));
+                                    cal_selftest_sample(((float)p_points[i] - 5000.0f) / 5000.0f,
+                                                        ((float)t_points[j] - 200.0f) / 600.0f));
         }
     }
 
@@ -1301,10 +1390,7 @@ void sensor_cal_selftest(void)
     /* 单温度 5 点：同一 C 在 t=200（t̂=0）处的截面 */
     for (i = 0U; i < 5U; i++)
     {
-        float pn = ((float)p_points[i] - 5000.0f) / 5000.0f;
-        float u = s_selftest_c[0][0] + (s_selftest_c[1][0] * pn) +
-                  (s_selftest_c[2][0] * pn * pn);
-        single_raw[i] = (int32_t)((u >= 0.0f) ? (u + 0.5f) : (u - 0.5f));
+        single_raw[i] = cal_selftest_sample(((float)p_points[i] - 5000.0f) / 5000.0f, 0.0f);
     }
 
     status = sensor_cal_fit_single(p_points, single_raw, 5U, &single_model, &single_err);
@@ -1350,6 +1436,55 @@ void sensor_cal_selftest(void)
         pass = false;
     }
 
+    /* 降序温度网格：同一组 C 在 t̂ = 1 / 0 / -1（80 / 20 / -40 ℃）处的截面，按 80→20→-40
+     * 存入；翻转行序后自动选阶拟合（3 个温度点、n=3 应精确通过），再逐点反解 */
+    sensor_cal_grid_reset(&grid, 5U, 3U, p_points, desc_t);
+    for (i = 0U; i < 5U; i++)
+    {
+        for (j = 0U; j < 3U; j++)
+        {
+            sensor_cal_grid_capture(&grid, i, j,
+                                    cal_selftest_sample(((float)p_points[i] - 5000.0f) / 5000.0f,
+                                                        (float)(1 - (int32_t)j)));
+        }
+    }
+
+    desc_raw = grid.raw[4][0];                      /* 100 MPa、80 ℃ 的原始码，翻转后应落到 t[2] */
+    sensor_cal_grid_sort_temperature(&grid);
+
+    temp_pass = (grid.t[0] == -400) && (grid.t[1] == 200) && (grid.t[2] == 800) &&
+                (grid.raw[4][2] == desc_raw) &&
+                (grid.raw[4][0] == cal_selftest_sample(1.0f, -1.0f));
+
+    temp_status = sensor_cal_fit_auto(&grid, &temp_model, &temp_err);
+    if ((temp_status != SENSOR_CAL_OK) || (temp_err > 1) ||
+        (temp_model.m != 3U) || (temp_model.n != 3U))
+    {
+        temp_pass = false;
+    }
+
+    for (i = 0U; (i < 5U) && temp_pass; i++)
+    {
+        for (j = 0U; (j < 3U) && temp_pass; j++)
+        {
+            int32_t pressure = 0;
+            bool extrapolated = true;
+
+            if ((sensor_cal_eval(&temp_model, grid.raw[i][j], grid.t[j],
+                                 &pressure, &extrapolated) != SENSOR_CAL_OK) ||
+                extrapolated ||
+                (pressure < (p_points[i] - 1)) || (pressure > (p_points[i] + 1)))
+            {
+                temp_pass = false;
+            }
+        }
+    }
+
+    if (!temp_pass)
+    {
+        pass = false;
+    }
+
     rt_kprintf("cal selftest: %s fit33_err=%d auto=%u/%u err=%d\r\n",
                pass ? "PASS" : "FAIL",
                (int)err,
@@ -1358,6 +1493,9 @@ void sensor_cal_selftest(void)
                (int)auto_err);
     rt_kprintf("cal single: %s err=%d\r\n",
                single_pass ? "PASS" : "FAIL", (int)single_err);
+    rt_kprintf("cal temp grid: %s m=%u n=%u err=%d\r\n",
+               temp_pass ? "PASS" : "FAIL",
+               (unsigned int)temp_model.m, (unsigned int)temp_model.n, (int)temp_err);
     rt_kprintf("cal bench: fit33 x5=%u ms, auto=%u ms\r\n",
                (unsigned int)bench_fit_ms, (unsigned int)bench_auto_ms);
 }

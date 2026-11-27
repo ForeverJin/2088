@@ -489,6 +489,11 @@
               <FileType>1</FileType>
               <FilePath>..\Source\app_log.c</FilePath>
             </File>
+            <File>
+              <FileName>app_cal.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\app_cal.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

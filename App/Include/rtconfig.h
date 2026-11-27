@@ -32,11 +32,12 @@
 // <h>项目功能开关
 // <c1>多点/温度补偿标定（曲面拟合）
 // <i>0：三点分段线性（默认，行为与旧版一致）
-// <i>1：启用 sensor_cal 曲面模型；模型无效/温度失效时自动回退三点
+// <i>1：启用 sensor_cal 曲面模型与 P96/P97 标定；模型无效时回退三点，
+// <i>   n>1 的模型在温度失效时按标定温度范围的中心换算（不回退三点）
 #define DPS_USING_SENSOR_FIT          1
 // </c>
 // <c1>标定算法自检（需要 DPS_USING_SENSOR_FIT=1）
-// <i>1：main() 启动时用合成数据跑拟合/反解自检，结果打印到 RTT
+// <i>1：main() 启动时用合成数据跑拟合/反解自检（sensor_cal_selftest + app_cal_selftest），结果打印到 RTT
 // <i>注意：需要同时把 DPS_USING_LOG 设为 0（6 KB SRAM 不够两者并存）
 #define DPS_USING_CAL_SELFTEST        0
 // </c>
@@ -61,10 +62,11 @@
 // <o>main 线程栈大小 <1-4086>
 //  <i>默认: 512
 //  <i>main 会调用 bsp_key_init/app_menu_init/param_init；链接器 callgraph 实测
-//  <i>最深调用链约 248 B，取 384 B 留余量（256 B 只剩几字节，风险过高）。
-//  <i>开启标定自检时调用链含软浮点，提高到 512 B。
+//  <i>最深调用链 260 B，加中断栈帧与上下文保存的 64 B，取 384 B 留余量。
+//  <i>开启标定自检时调用链含软浮点：main → sensor_cal_selftest → sensor_cal_fit_auto
+//  <i>→ cal_fit_stage1 实测 788 B，加 64 B 后取 896 B（原来的 512 B 不够，会覆盖栈下方的内存）。
 #if DPS_USING_CAL_SELFTEST
-#define RT_MAIN_THREAD_STACK_SIZE     512
+#define RT_MAIN_THREAD_STACK_SIZE     896
 #else
 #define RT_MAIN_THREAD_STACK_SIZE     384
 #endif

@@ -111,8 +111,8 @@ typedef enum
 * @param  grid     网格
 * @param  p_count  压力点数 2~8
 * @param  t_count  温度点数 1~7
-* @param  p_points 压力点数组，0.01 MPa，严格递增
-* @param  t_points 温度点数组，0.1 ℃，严格递增；t_count=1 时可为 NULL
+* @param  p_points 压力点数组，0.01 MPa，严格递增；可为 NULL（先建空网格，随后逐点写入）
+* @param  t_points 温度点数组，0.1 ℃，严格递增；可为 NULL（单温度，或随后逐点写入）
 * @retval 无
 */
 void sensor_cal_grid_reset(sensor_cal_grid_t *grid, uint8_t p_count, uint8_t t_count,
@@ -130,6 +130,15 @@ void sensor_cal_grid_reset(sensor_cal_grid_t *grid, uint8_t p_count, uint8_t t_c
 void sensor_cal_grid_capture(sensor_cal_grid_t *grid, uint8_t pi, uint8_t ti, int32_t raw);
 
 /**
+* @brief  温度点按降温次序采集时翻转行序，使 t[] 严格递增
+* @param  grid 网格
+* @retval 无
+* @note   sensor_cal_fit() 要求 t[] 严格递增。t[0] 不大于 t[t_count-1]（已是升序）时
+*         不做任何事；否则把 t[] 和每一行 raw[i][] 左右翻转。幂等，可重复调用。
+*/
+void sensor_cal_grid_sort_temperature(sensor_cal_grid_t *grid);
+
+/**
 * @brief  按指定阶数做两阶段最小二乘并校验
 * @param  grid           标定网格（必须全部采到）
 * @param  m              压力阶数 2~3，且 m ≤ p_count
@@ -144,13 +153,16 @@ sensor_cal_status_t sensor_cal_fit(const sensor_cal_grid_t *grid, uint8_t m, uin
                                    sensor_cal_model_t *model, int32_t *max_err_001mpa);
 
 /**
-* @brief  自动升阶拟合：按 (2,2)→(3,2)→(2,3)→(3,3) 依次尝试，取第一个达标模型
+* @brief  自动选阶拟合：按 (3,3)→(3,2)→(2,3)→(2,2) 从高阶到低阶依次尝试，取第一个达标模型
 * @param  grid           标定网格
 * @param  model          输出：拟合模型
 * @param  max_err_001mpa 输出：最大回代误差，0.001 MPa（可为 NULL）
 * @retval SENSOR_CAL_OK 已找到达标模型
 * @retval SENSOR_CAL_ERR_ACCURACY 所有阶次都不达标；model 返回误差最小的一组，调用方不得保存
 * @retval 其它错误码
+* @note   阶次受点数约束（m ≤ M、n ≤ N），顺序与 sensor_cal_fit_single() 一致：不取“第一个
+*         达标的低阶”，理由见该函数说明。全部候选都未通过单调性检查时没有回代误差可比，
+*         max_err_001mpa 输出 -1。
 */
 sensor_cal_status_t sensor_cal_fit_auto(const sensor_cal_grid_t *grid,
                                         sensor_cal_model_t *model, int32_t *max_err_001mpa);
@@ -200,6 +212,8 @@ sensor_cal_status_t sensor_cal_fit_three_point(const int32_t *p, const int32_t *
 * @param  extrapolated 输出：是否超出标定范围（线性外推）；可为 NULL
 * @retval SENSOR_CAL_OK / ERR_PARAM / ERR_RANGE
 * @note   |p̂|>1 时不再外推二次曲线，改用端点切线线性外推，与三点标定的外推口径一致。
+*         n>1 且温度超出标定范围（|t̂|>1）时，t̂ 限幅到端点：按最近端点温度的曲线换算，
+*         不沿温度多项式外推（二次项在范围外容易发散）；此时同样置 extrapolated。
 */
 sensor_cal_status_t sensor_cal_eval(const sensor_cal_model_t *model, int32_t raw, int32_t t_01c,
                                     int32_t *pressure, bool *extrapolated);

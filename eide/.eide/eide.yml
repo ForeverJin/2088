@@ -33,6 +33,7 @@ virtualFolder:
         - path: ../App/Source/app_measure.c
         - path: ../App/Source/app_alarm.c
         - path: ../App/Source/app_log.c
+        - path: ../App/Source/app_cal.c
       folders: []
     - name: u8g2
       files:

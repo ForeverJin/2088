@@ -6,6 +6,7 @@
 用途：
   1. --synthetic：用已知系数生成合成网格，验证两阶段最小二乘和反解；
   2. --csv FILE ：读取本项目自己的标定数据（p,t,u 三列）并拟合并输出系数。
+                 板端 P96 标定结束时会逐点打印 "cal: p,t,u"，把 RTT 输出直接存成文件也可以。
 
 不使用文章的数据表；单位约定与固件一致：
   p 压力 0.01 MPa，t 温度 0.1 ℃，u CS1237 滤波后的原始码。
@@ -239,21 +240,22 @@ def fit(ps, ts, us, m, n, verbose=False):
 
 
 def fit_auto(ps, ts, us):
-    """按 (2,2)→(3,2)→(2,3)→(3,3) 升阶，返回第一个达标模型。"""
+    """按 (3,3)→(3,2)→(2,3)→(2,2) 从高阶到低阶尝试，返回第一个达标模型（与固件一致）。"""
     max_m = min(M_MAX, len(ps))
     max_n = min(N_MAX, len(ts))
-    best = None
+    n_min = 2 if max_n >= 2 else 1      # 有 2 个以上温度点时不考虑 n=1
+    first = None
 
-    for n in range(2 if max_n >= 2 else 1, max_n + 1):
-        for m in range(2, max_m + 1):
+    for n in range(max_n, n_min - 1, -1):
+        for m in range(max_m, 1, -1):
             try:
                 model = fit(ps, ts, us, m, n)
                 return (m, n) + model
             except FitError as exc:
-                if best is None:
-                    best = str(exc)
+                if first is None:
+                    first = str(exc)
 
-    raise FitError("all orders failed; last error: %s" % best)
+    raise FitError("all orders failed; first error: %s" % first)
 
 
 def print_model(c, m, n, pc, ph, tc, th):
@@ -303,18 +305,28 @@ def synthetic():
 
 
 def load_csv(path):
-    """读取 p,t,u 三列；允许表头和 # 注释；单位 0.01 MPa / 0.1 ℃ / 原始码。"""
+    """读取 p,t,u 三列；允许表头和 # 注释；单位 0.01 MPa / 0.1 ℃ / 原始码。
+
+    也接受直接把板端 RTT 输出存成的文件：P96 标定结束时会逐点打印 "cal: p,t,u"，
+    这里的 "cal:" 前缀会被去掉，其它无法解析成三个数字的行（状态行、menu: 日志）跳过。
+    """
     rows = []
     with open(path, "r", newline="", encoding="utf-8-sig") as handle:
         for raw_row in csv.reader(handle):
-            if not raw_row or raw_row[0].strip().startswith("#"):
+            if not raw_row:
                 continue
+            row = list(raw_row)
+            head = row[0].strip()
+            if head.startswith("#"):
+                continue
+            if head.lower().startswith("cal:"):
+                row[0] = head[len("cal:"):].strip()
             try:
-                p = float(raw_row[0])
-                t = float(raw_row[1])
-                u = float(raw_row[2])
+                p = float(row[0])
+                t = float(row[1])
+                u = float(row[2])
             except (ValueError, IndexError):
-                continue                  # 表头或坏行
+                continue                  # 表头、日志行或坏行
             rows.append((round_half_away(p), round_half_away(t), round_half_away(u)))
 
     if not rows:

@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **2088** 的固件工程，目标器件 **CIU32F032x8**（CEC 华大，Cortex-M0+，无 FPU，64 KB Flash / 6 KB SRAM），内核 **RT-Thread Nano v4.1.1**，控制台为 **SEGGER RTT**。
 
-当前已实现：RT-Thread Nano 移植（时钟/IWDG/SysTick/RTT/HardFault）、板级 I/O、分层显示（LCM59020 段码后端已实现，ST7567 图形后端已用 u8g2 实现，菜单尚未接入）、CS1237 采集与传感器抽象（三点换算 + 可选曲面拟合）、PT100 温度采集（MCU ADC + 电阻分压 + IEC 60751 阻值表）、P1～P18 Flash 持久化、参数菜单（操作结果经 RTT 日志反馈）、测量/检测报警、日志线程。各层职责与关键约定见下文对应章节。
+当前已实现：RT-Thread Nano 移植（时钟/IWDG/SysTick/RTT/HardFault）、板级 I/O、分层显示（LCM59020 段码后端已实现，ST7567 图形后端已用 u8g2 实现，菜单尚未接入）、CS1237 采集与传感器抽象（三点换算 + 可选曲面拟合）、PT100 温度采集（MCU ADC + 电阻分压 + IEC 60751 阻值表）、标定接口层 `app_cal`（会话、校验、稳定采集、拟合、提交；按键菜单与以后的 485 共用）与 P96 温度补偿标定、P1～P18 Flash 持久化、参数菜单（操作结果经 RTT 日志反馈）、测量/检测报警、日志线程。各层职责与关键约定见下文对应章节。
 
 **尚未实现**：Modbus/RS485 等产品业务。
 
@@ -74,12 +74,32 @@ cd "App/MDK"
 > EIDE 会把内存里的工程写回 `eide.yml`：**从外部编辑 YAML 后必须立刻 Reload Window**，否则新增的 Target/u8g2 组会被覆盖。`App/MDK/.eide/eide.yml` 曾出现过被 EIDE 覆盖、u8g2 组丢失的情况；如果发现该文件变短或没有 `u8g2`，以 `eide/.eide/eide.yml` 为准，或在 EIDE UI 里重新添加。
 
 **测试**：工程没有测试框架，也没有自动化测试。验证方式是编译干净 + 在目标板上通过 RTT 观察行为（`DPS_USING_RTT=1` 编译后用 J-Link RTT Viewer / rtt 工具连通道 0）。标定算法另有两级自检：
-- PC：`python tools/cal_surface_ref.py --synthetic`（默认模式，纯 Python，不依赖 numpy）；`python tools/cal_surface_ref.py --csv <file>` 读取 p,t,u 三列实测标定数据并输出拟合系数（与固件同口径）；
-- 板端：`DPS_USING_SENSOR_FIT=1`、`DPS_USING_CAL_SELFTEST=1`、`DPS_USING_LOG=0`（6 KB SRAM 限制；`sensor_cal.c` 对 `SELFTEST=1 && LOG=1` 有 `#error` 保护），启动后 RTT 应输出 `cal selftest: PASS ...`、`cal single: PASS ...` 和 `cal bench ...`；
+- PC：`python tools/cal_surface_ref.py --synthetic`（默认模式，纯 Python，不依赖 numpy）；`python tools/cal_surface_ref.py --csv <file>` 读取 p,t,u 三列实测标定数据并输出拟合系数（与固件同口径）；板端 P96 标定结束时会逐点打印 `cal: p,t,u`，把整段 RTT 输出直接存成文件也能读；
+- 板端：`DPS_USING_SENSOR_FIT=1`、`DPS_USING_CAL_SELFTEST=1`、`DPS_USING_LOG=0`（6 KB SRAM 限制；`sensor_cal.c` 对 `SELFTEST=1 && LOG=1` 有 `#error` 保护），启动后 RTT 应输出 `cal selftest: PASS ...`、`cal single: PASS ...`、`cal temp grid: PASS ...`、`cal api: PASS ...` 和 `cal bench ...`。自检构建的 main 栈是 896 B（调用链实测 788 B，512 B 不够）；
 - 段码表：`python -I tools/lcd_map_check.py`（把 `display_lcm59020.c` 的映射与 `../DOC/LCM59020_段码排布说明.md` 逐格比对，当前 111 个单元全部一致）；
 - 显示上板：把 `rtconfig.h` 的 `DPS_DISPLAY_SELFTEST` 设为 1，通用自检图应显示 `12345678`、MPa 单位、全部语义图标和半量程刻度；需要逐段核对时再调用 `lcm59020_test_pattern()`（点亮全部 X/S 符号）。第二版（`DPS_DISPLAY_ST7567=1`）自检应显示边框、`12345678`、MPa 和半量程刻度条；状态图标目前只保存状态、不画图形。
 
-**体积基线**（2026-11-25 复测，已移除数码管驱动并加入分层显示栈；两套构建系统编译同一份源码，以 Keil 结果为准）：
+**体积基线**（2026-11-27 复测，已加入 P96 温度补偿标定与 `app_cal` 接口层；Keil 命令行构建，ST7567 与自检两行是临时改 `rtconfig.h` 的宏测得）：
+
+| 配置 | Code | RO | RW | ZI | RAM 余量 |
+|---|---|---|---|---|---|
+| LCM59020 默认（`rtconfig.h` 当前值：RTT=1、LOG=1、FIT=1） | 36784 | 2316 | 316 | 5252 | 576 |
+| ST7567 配置（`DPS_DISPLAY_ST7567=1`，其余同默认） | 41830 | 4586 | 340 | 5500 | 304 |
+| 自检构建（FIT=1、SELFTEST=1、LOG=0，LCM59020） | 38052 | 2388 | 312 | 5520 | 312 |
+
+RAM = RW + ZI，总共 6144 B。ST7567 配置只剩约 300 B：以后接 485 或菜单显示需要更多 RAM 时，可以把 `SENSOR_CAL_T_POINTS_MAX` 从 7 降到 4（网格省 96 B，需同步 PC 脚本上限），或发布版关掉日志线程和 RTT（省约 1.7 KB）。
+
+**线程栈**：预算规则是 Keil `--callgraph` 的最大调用链深度 **+ 64 B**（中断栈帧 32 B 压在线程自己的 PSP 栈上，PendSV 再保存 r4-r11 的 32 B）+ 余量。2026-11-27 实测：
+
+| 线程 | 配置的栈 | callgraph 最深 | 最深链 |
+|---|---|---|---|
+| 菜单 `menu`（FIT=1） | 768 | 604 | `menu_tcal_finish → app_cal_fit → sensor_cal_fit_auto → sensor_cal_fit → cal_fit_stage1 → cal_solve → 软浮点` |
+| main（默认） | 384 | 260 | `main → app_menu_init → rt_kprintf` |
+| main（自检构建） | 896 | 788 | `main → sensor_cal_selftest → sensor_cal_fit_auto → …` |
+| 测量 `measure` | 512 | 364 | `sensor_read → sensor_raw_to_pressure → sensor_cal_eval → 软浮点` |
+| 日志 `log` | 512 | 356 | `app_log_report → rt_snprintf` |
+
+加入 P96/`app_cal` 之前的旧基线（2026-11-25；前两行 FIT=0 配置未受本次改动影响，可继续参考）：
 
 | 配置 | Code | RO | RW | ZI |
 |---|---|---|---|---|
@@ -88,7 +108,7 @@ cd "App/MDK"
 | LCM59020 配置（`DPS_DISPLAY_LCM59020=1` + FIT=1，其余同默认） | 28988 | 1684 | 316 | 5332 |
 | ST7567 配置（`DPS_DISPLAY_ST7567=1` + FIT=1，u8g2 `_1` 页缓冲） | 34018 | 3954 | 340 | 5580 |
 
-LCM59020 配置 SRAM 总占用 316+5332=5648 B，6144 B 中余约 496 B；ST7567 配置 340+5580=5920 B，余约 224 B。菜单线程栈 512 B，Keil `--callgraph` 实测拟合链最深 484 B。显示栈（`display.c` + `display_lcm59020.c` + `ht1620.c`）在当前链接结果中约占 1.5 KB Flash；ST7567 配置额外约 5 KB Code / 2.3 KB RO / 272 B ZI（u8g2 核心 + 5×7 字体 + 128 B tile buffer）。u8g2 源文件在两套构建里都登记，未选中的后端靠 `--split_sections` + 链接器丢弃，LCM 版相对旧基线只增加约 68 B；若 LCM 版体积明显变大，先查是否丢了 split/remove。表中前两行是加入显示层前的数值，重测时以当前源码为准。明显偏离即为回归信号。
+旧基线里 LCM59020 配置 SRAM 总占用 316+5332=5648 B（余约 496 B），ST7567 配置 340+5580=5920 B（余约 224 B），菜单线程栈 512 B、拟合链最深 484 B —— 512 B 按“+64 B”的规则其实已经不够，现已改为 768 B。显示栈（`display.c` + `display_lcm59020.c` + `ht1620.c`）在当前链接结果中约占 1.5 KB Flash；ST7567 配置额外约 5 KB Code / 2.3 KB RO / 272 B ZI（u8g2 核心 + 5×7 字体 + 128 B tile buffer）。u8g2 源文件在两套构建里都登记，未选中的后端靠 `--split_sections` + 链接器丢弃，LCM 版相对旧基线只增加约 68 B；若 LCM 版体积明显变大，先查是否丢了 split/remove。表中前两行是加入显示层前的数值，重测时以当前源码为准。明显偏离即为回归信号。
 
 ## 新增源文件的登记——最常见的链接错误
 
@@ -119,7 +139,7 @@ startup.s  →  SystemInit (Drivers/CMSIS/Device/system.c)  →  rtthread_startu
 3. `SysTick_Config(SystemCoreClock / RT_TICK_PER_SECOND)` —— 1 ms 节拍（`RT_TICK_PER_SECOND == 1000`）
 4. 控制台 / 堆初始化（仅当打开 `RT_USING_HEAP` 时才初始化堆）
 
-`main()` 的顺序同样是依赖顺序：喂狗钩子 → 复位原因 → `bsp_gpio_init()` → `bsp_key_init()` → `sensor_init(&sensor_cs1237_ops)` → `param_init()` →（可选，`DPS_USING_CAL_SELFTEST=1` 时）`sensor_cal_selftest()` → `app_alarm_init()`（按 P18 建立继电器初始状态）→ `app_menu_init()` → `app_log_init()` → 测量线程。
+`main()` 的顺序同样是依赖顺序：喂狗钩子 → 复位原因 → `bsp_gpio_init()` → `bsp_key_init()` → `sensor_init(&sensor_cs1237_ops)` → `param_init()` →（可选，`DPS_USING_CAL_SELFTEST=1` 时）`sensor_cal_selftest()`、`app_cal_selftest()` → `app_alarm_init()`（按 P18 建立继电器初始状态）→ `app_menu_init()` → `app_log_init()` → 测量线程。
 
 时钟细节：AHB 与 APB 均不分频，因此 PCLK = 48 MHz。**LPUART1 是例外**——它的内核时钟是 RCH 经预分频（常用 /2 ≈ 24 MHz），而 UART1/UART2 直接使用 PCLK。两者的波特率配置不能互相照抄。
 
@@ -132,12 +152,12 @@ startup.s  →  SystemInit (Drivers/CMSIS/Device/system.c)  →  rtthread_startu
 | 线程 | 优先级 | 栈 | 周期 | 职责 |
 |---|---|---|---|---|
 | main | 10 | 384 B | — | 初始化 + 保活 |
-| 菜单 `menu` | 15 | 384 B（FIT=0）/ 512 B（FIT=1，当前） | 10 ms | 扫描按键、编辑/保存参数（菜单未接 LCD，日志反馈） |
+| 菜单 `menu` | 15 | 384 B（FIT=0）/ 768 B（FIT=1，当前） | 10 ms | 扫描按键、编辑/保存参数、P96/P97/P99 标定的按键前端（菜单未接 LCD，日志反馈） |
 | 测量 `measure` | 20 | 512 B | 100 ms | 读 CS1237、滤波/换算、报警判定 |
 | 日志 `log` | 25 | 512 B | 1 s | 周期状态行到 RTT；仅 `DPS_USING_LOG && DPS_USING_RTT` 时存在 |
 | idle | 最低 | 192 B | — | 喂狗钩子 |
 
-预算：每个 TCB 实测 120 B，每个线程栈 256–512 B 起步（一次 `rt_kprintf` 约占用 90–150 B 栈深）。`RT_MAIN_THREAD_STACK_SIZE` 已因初始化调用链从 256 提到 384，不要随意调回。
+预算：每个 TCB 实测 120 B，每个线程栈 256–512 B 起步（一次 `rt_kprintf` 约占用 90–150 B 栈深）。`RT_MAIN_THREAD_STACK_SIZE` 已因初始化调用链从 256 提到 384（自检构建 896），不要随意调回。栈大小的核对方法见“构建与烧录”的线程栈表：callgraph 最深调用链 + 64 B 必须小于配置的栈。
 
 **一次采样的数据流（每 100 ms）**
 
@@ -149,6 +169,7 @@ CS1237 DOUT↓（EXTI 释放信号量）→ cs1237.c 读 24 位 → sensor_cs123
   → app_log.c 每秒快照到 RTT（日志线程，不访问总线）
 
 配置流（菜单线程，10 ms 扫描）：bsp_key.c → app_menu.c 状态机 → param_save() → Flash A/B 槽
+标定流（按键前端）：app_menu.c P96 → app_cal.c 接口层 → sensor_cal.c 拟合 → param_save()（以后的 485 前端直接调 app_cal_*）
 显示流（当前仅初始化/自检）：display_* 服务层 → display_lcm59020.c（HT1620）或 display_st7567.c（ST7567 + u8g2）
 ```
 
@@ -183,9 +204,9 @@ P1～P18 存放在 Flash 最后两页，应用 IROM 已收缩到 `0xFC00`：
 - P8 是“保存全部参数”命令，**不是持久化字段**，`dps_param_t` 里没有它。
 - 结构体中的 `cal_raw[3]` / `cal_pressure[3]` 是三点标定数据（压力单位 0.01 MPa），由 P99 菜单写入；有效性由 `sensor_calibration_valid()` 按“压力递增 + 原始值单调 + 跨度足够”推导，不存标志位，默认全 0 即无效。
 - `zero_offset` 是 P98 写入的零点（DIFF，单位 0.01 MPa），`sensor_read()` 在三点换算后整体减去；P99 标定完成时自动清零。P98 是动作命令，**不改变结构体编号**，只写这个字段。
-- v4 追加的 `cal_model_m/n`、`cal_p_center/half`、`cal_t_center/half`、`cal_c[3][3]` 是多点/温度补偿曲面模型：`cal_model_m=0` 时模型无效，换算走三点分段线性；有效时由 P97 菜单、上电三点迁移或 `sensor_cal_fit_single()`/`sensor_cal_fit_three_point()`/`sensor_cal_fit_auto()` 写入，`sensor.c` 读取时关中断快照 15 个字段。P99 只写三点数据，P97 只写模型；两种数据独立存放，互不清除。
+- v4 追加的 `cal_model_m/n`、`cal_p_center/half`、`cal_t_center/half`、`cal_c[3][3]` 是多点/温度补偿曲面模型：`cal_model_m=0` 时模型无效，换算走三点分段线性；有效时由 P97 菜单、P96 温度补偿标定（`app_cal_commit()`）、上电三点迁移或 `sensor_cal_fit_single()`/`sensor_cal_fit_three_point()`/`sensor_cal_fit_auto()` 写入，`sensor.c` 读取时关中断快照 15 个字段。P99 只写三点数据，P97/P96 只写模型（两者共用同一组字段，后做的覆盖先做的）；三点数据与模型独立存放，互不清除。
 - 字段顺序/类型变化会改变掉电存储格式，必须同时递增 `param.c` 的 `PARAM_VERSION`；记录大小必须保持 4 字节整数倍（有编译期断言）。
-- `param_save()` 同步阻塞约 3–5 ms，不可在中断中调用，当前为单写者（菜单线程）。
+- `param_save()` 同步阻塞约 3–5 ms，不可在中断中调用，当前为单写者（菜单线程；P96 的落盘经 `app_cal_commit()`，也在菜单线程里）。以后出现第二个写参数的线程（如 485 线程）时要加互斥量。
 - 默认值在 `param.c` 的 `s_defaults`（说明书明确的 P3/P4=2、P18=0，其余未给出项为 0 并标注待确认）；**修改参数范围/步长只改 `app_menu.c` 的 `s_menu_items[]`，改默认值只改 `s_defaults`**。
 - 改 IROM 大小必须在 `uvprojx` 的 `IROM`/`OCR_RVCT4` 与 `eide.yml` 的 `mem.size` 两处同步；如果恢复成 `0x10000`，链接出的代码可能覆盖参数页。
 
@@ -205,10 +226,11 @@ P1～P18 存放在 Flash 最后两页，应用 IROM 已收缩到 `0xFC00`：
 ## 按键 / 菜单
 
 - `bsp_key.c`：`bsp_key_scan()` 由调用方周期驱动（菜单线程 10 ms），连续 3 次采样一致才认账（约 30 ms）。提供稳定电平 `bsp_key_is_down()` 和读后清除的按下事件 `bsp_key_pressed_event()`。
-- `app_menu.c`：密码页 + 参数设置页 + 标定页状态机（**3 键：SET/UP/DOWN**）；**菜单尚未接 LCD**，菜单状态与操作结果通过 RTT 日志（前缀 `menu:`）反馈。正常态短按 SET → 密码页 `P01…P99`（连续编号，UP/DOWN 逐个选择；有定义的编号为 P1～P18、P8、P98，以及 P99（FIT=0 三点标定）或 P97（FIT=1 拟合标定）；其余编号可选中但 SET 不执行动作）；密码页短按 SET 进入参数页或执行动作项，长按 SET 或 30 s 超时返回正常态。参数页 UP/DOWN **直接调整整个值**（短按 ±1，按住 500 ms 后每 100 ms 连发，2 s/4 s/6 s 后步进升为 10/100/1000，到 min/max 夹紧），短按 SET 写回参数并**立即 `param_save()`**，**成功后直接回密码页**，失败记录 `E-n` 并停留约 800 ms 后回密码页；长按 SET 或 30 s 超时返回正常态。正常态有锁存报警且 P7=0 时，短按 SET 先执行手动恢复、不进菜单；P7=1 时始终进菜单。
+- `app_menu.c`：密码页 + 参数设置页 + 标定页状态机（**3 键：SET/UP/DOWN**）；**菜单尚未接 LCD**，菜单状态与操作结果通过 RTT 日志（前缀 `menu:`）反馈。正常态短按 SET → 密码页 `P01…P99`（连续编号，UP/DOWN 逐个选择；有定义的编号为 P1～P18、P8、P98，以及 P99（FIT=0 三点标定）或 P96、P97（FIT=1：温度补偿标定、拟合标定）；其余编号可选中但 SET 不执行动作）；密码页短按 SET 进入参数页或执行动作项，长按 SET 或 30 s 超时返回正常态。参数页 UP/DOWN **直接调整整个值**（短按 ±1，按住 500 ms 后每 100 ms 连发，2 s/4 s/6 s 后步进升为 10/100/1000，到 min/max 夹紧），短按 SET 写回参数并**立即 `param_save()`**，**成功后直接回密码页**，失败记录 `E-n` 并停留约 800 ms 后回密码页；长按 SET 或 30 s 超时返回正常态。正常态有锁存报警且 P7=0 时，短按 SET 先执行手动恢复、不进菜单；P7=1 时始终进菜单。
 - **P98 零点清零**：密码页选 P98 后短按 SET，采集当前压力存为 `zero_offset` 并**自动 `param_save()`**；未标定 `E-4`、采样超时 `E-3`、保存失败 `E-1`/`E-2`，结果记录后回密码页。零点不改变三点标定数据，只做整体平移。
 - **P99 三点标定（仅 `DPS_USING_SENSOR_FIT=0`）**（对照量产参考工程的操作习惯）：密码页选 `P99` 后短按 SET 进入；每点直接编辑该点压力（0.01 MPa，两位小数）。**UP/DOWN 调压力**（短按 ±0.01 MPa，按住 500 ms 后连发，2 s/4 s/6 s 后步进升为 0.10/1.00/10.00 MPa，到边界夹紧），**短按 SET 取 `sensor_get_last_raw()` 并进入下一点**。第 3 点 SET 后统一校验压力递增 + 原始值单调（允许反相）+ 相邻跨度 ≥ 1000，通过才整体写回参数、清零 `zero_offset` 并**自动 `param_save()`**，**成功后直接回密码页**；失败 `E-4` 不写 RAM/Flash；采样失败打印 `menu: cal point X sample failed` 并停留在当前点，恢复后可重试。标定用局部缓冲，长按 SET 取消并回正常运行态，原标定不变；**标定页不参与 30 s 超时**。
-- **P97 拟合标定（仅 `DPS_USING_SENSOR_FIT=1`，单温度 N=1）**：密码页选 `P97` 后短按 SET 进入；UP/DOWN 选压力点数 M（3~8），短按 SET 开始第 1 点；每点 UP/DOWN 调压力（加速规则同上）。**短按 SET 后等待 SET 之后的新样本，最近 5 个新样本极差 ≤ 5000 计数（约 0.5 s）才记录并进入下一点；3 s 未稳定打印 `menu: fit point N sample timeout` 并停留当前点**；最后一点后调用 `sensor_cal_fit_single()`（n=1；≥3 点时先拟合 m=3，不通过再退回 m=2），通过才写曲面模型、清零 `zero_offset` 并 `param_save()`，成功直接回密码页；拟合失败 `E-4`，旧模型不变；长按 SET 取消；**标定页不参与 30 s 超时**。P97 与 P99 编译期互斥，数据独立存放。
+- **P97 拟合标定（仅 `DPS_USING_SENSOR_FIT=1`，单温度 N=1）**：密码页选 `P97` 后短按 SET 进入；UP/DOWN 选压力点数 M（3~8），短按 SET 开始第 1 点；每点 UP/DOWN 调压力（加速规则同上）。**短按 SET 后经 `app_cal_acquire_wait()` 等待 SET 之后的新样本，最近 5 个新样本极差 ≤ 5000 计数（约 0.5 s）才记录并进入下一点；3 s 未稳定打印 `menu: fit point N sample timeout` 并停留当前点**；最后一点后调用 `sensor_cal_fit_single()`（n=1；≥3 点时先拟合 m=3，不通过再退回 m=2），通过才写曲面模型、清零 `zero_offset` 并 `param_save()`，成功直接回密码页；拟合失败 `E-4`，旧模型不变；长按 SET 取消；**标定页不参与 30 s 超时**。P97 与 P99 编译期互斥，数据独立存放。P97 不经过 `app_cal` 会话；已有温度补偿模型（n>1）时照常执行，**直接覆盖为单温度模型**，不提示、不拦截。
+- **P96 温度补偿标定（仅 `DPS_USING_SENSOR_FIT=1`，M 个压力点 × N 个温度点）**：`app_menu.c` 只是按键前端，网格、校验、稳定判定、拟合、落盘全在 `app_cal` 接口层。密码页选 `P96` 后短按 SET 进入（PT100 无效时不进入，`E-3`）；UP/DOWN 选压力点数 M（3~8，默认 5），SET；UP/DOWN 选温度点数 N（2~7，默认 3），SET 开启会话。**每个温度点**：恒温后短按 SET，非阻塞等待 PT100 温度稳定（10 个新样本极差 ≤ 1.0 ℃，最长 30 min），自动记录温度后进入本行第 1 个压力点。**每个压力点**：第 1 个温度点用 UP/DOWN 输入压力（加速规则同上），后面各行压力固定、UP/DOWN 不起作用；短按 SET 后非阻塞等待原始码稳定并录入（口径同 P97）。全部录满后 `app_cal_fit()` 拟合（`sensor_cal_fit_auto()`，高阶优先），打印阶数、最大回代误差和全部网格点（每点一行 `cal: p,t,u`），再 `app_cal_commit()` 写模型、清零 `zero_offset` 并 `param_save()`，成功回密码页。**逐点校验失败（温度次序或间距、压力递增、原始码方向或跨度）和等待超时只打 `menu: tcal ...` 日志并停留原处，按 SET 可重试，不进入 E-n 提示态**（提示态会退回密码页，丢掉已采好的温度行）；拟合失败释放会话并返回 `E-4`；长按 SET 取消（`app_cal_abort()`）并回正常运行态；**标定页不参与 30 s 超时**。温度可以升温或降温采集。
 - **上电自动迁移（FIT=1）**：菜单线程启动时若曲面模型无效且三点数据有效，调用 `sensor_cal_fit_three_point()` 用 `cal_raw[]/cal_pressure[]` 生成模型并 `param_save()`：只接受**经过三点的单调二次曲线**；若二次在标定区间内非单调（三点数据曲率/一致性差），**不迁移**，继续用三点分段线性（不退化为直线：直线不经过被舍弃的点，该点读数会偏移）。迁移**保留 P98 零点**，不修改三点数据；P97 手动标定可覆盖。日志：`menu: 3pt->fit m=... err=... saved` 或 `menu: 3pt quadratic not monotonic, keep 3pt`。
 - **参数页短按 SET 立即 `param_save()` 写 Flash**；P8 保留为“保存全部”的快捷命令。参数页不再按位编辑：UP/DOWN 每次调整整个值，短按 ±1，按住 500 ms 后每 100 ms 连发，2 s/4 s/6 s 后步进升为 10/100/1000，到 min/max 夹紧；2 位小数参数按 0.01 存储，初始步进 1 即 0.01。短按 SET 在正常态进密码页（报警优先）、在密码页进入参数/执行动作、在参数页保存并回密码页、在标定页确认当前点；长按 SET 在密码页/参数页/标定页返回或取消。
 - 菜单当前未接 LCD：菜单状态（选中编号、当前值、标定进度）与操作结果只能通过 RTT 日志（前缀 `menu:`）观察。正常态短按 SET 在报警锁存且 P7=0 时触发 `app_alarm_confirm()` 手动恢复；报警状态由 `app_alarm.c` 的指示灯与继电器体现。
@@ -254,12 +276,12 @@ P1～P18 存放在 Flash 最后两页，应用 IROM 已收缩到 `0xFC00`：
 ## 传感器抽象层（`sensor.c` / `sensor_cs1237.c`）
 
 - `sensor_ops_t` 把具体 ADC 与业务隔开；`sensor_init(&sensor_cs1237_ops)` 绑定后端并初始化芯片，`sensor_read()` 返回原始值/压力（0.01 MPa）/`calibrated`/`saturated`。
-- **单读者约定**：只有测量线程访问 CS1237 总线。P99/P97 标定只读 `sensor_get_last_raw()` 维护的最近原始值快照（1 s 内有效），不要从菜单线程或其它线程直接调用 `cs1237_*`，否则会与测量线程争用 SCLK/DOUT。
+- **单读者约定**：只有测量线程访问 CS1237 总线。P99/P97/P96 标定只读 `sensor_get_last_raw()` 维护的最近原始值快照（1 s 内有效），不要从菜单线程或其它线程直接调用 `cs1237_*`，否则会与测量线程争用 SCLK/DOUT。
 - 三点换算为分段线性，使用 `int64_t` 中间量（原始差 × 压力差会超 32 位），除法带符号四舍五入；**范围外不再夹紧**，按最近一段斜率外推（与量产参考工程 `CalPressur()` 一致），`saturated` 仅表示原始值超出三点标定跨度，供日志观察。原始值允许随压力上升或下降，标定校验按实际方向判断单调性。
 - 换算结果再减去 `param->zero_offset`（P98 零点）后返回；`sensor_raw_to_pressure()` 本身不减零点，P98 采集用的就是未平移的值。
 - 标定数据存在 `dps_param_t` 末尾，sensor 层不拥有存储；菜单是唯一写者，sensor 读取时关中断快照 6 个字段。
-- `DPS_USING_SENSOR_FIT=1` 时先查曲面模型：模型有效且（`n == 1` 或温度有效）就用 `sensor_cal_eval()` 反解压力；模型无效、温度失效或反解失败时回退三点分段线性。`sensor_calibration_valid()` 相应改为“模型有效或三点数据有效”。
-- 温度接口：`sensor_set_temperature(t_01c, valid)` / `sensor_get_temperature()`，单位 0.1 ℃；超过 `SENSOR_TEMP_STALE_MS`（5 s）未更新视为无效。温度源为 `sensor_temp.c` 的 PT100 采集（见下节），测量线程每秒更新一次；PT100 未接或读数无效时接口返回 false，曲面模型自动回退三点换算。
+- `DPS_USING_SENSOR_FIT=1` 时先查曲面模型：模型有效就用 `sensor_cal_eval()` 反解压力（n=1 不使用温度）。**n>1 且温度失效时不回退三点**——只做过 P96 的设备没有三点数据，回退会让读数变成 `----`、不再判定新报警；改用 `t_center` 代入（t̂=0），读数失去温补但保持有效，`saturated` 置位标出降级。模型无效或反解失败才回退三点分段线性。`sensor_calibration_valid()` 即“模型有效或三点数据有效”，不再要求温度有效。
+- 温度接口：`sensor_set_temperature(t_01c, valid)` / `sensor_get_temperature()`，单位 0.1 ℃；超过 `SENSOR_TEMP_STALE_MS`（5 s）未更新视为无效。温度源为 `sensor_temp.c` 的 PT100 采集（见下节），测量线程每秒更新一次；PT100 未接或读数无效时接口返回 false。`sensor_get_temperature_with_tick()` 额外返回更新节拍，供 `app_cal` 判别新样本。
 
 ## 温度采集 PT100（`sensor_temp.c` / `sensor_temp.h`）
 
@@ -271,19 +293,37 @@ P1～P18 存放在 Flash 最后两页，应用 IROM 已收缩到 `0xFC00`：
 - **日志**：`app_log.c` 的周期行末尾增加 `T=<温度>`（0.1 °C，如 `T=25.3`、`T=-5.0`），无效时 `T=--`；`RT_CONSOLEBUF_SIZE` 相应从 64 提到 96，日志线程栈从 384 提到 512 B（Keil callgraph 最深 356 B）。
 - **资料**：`../../MiGan/DOC/CIU32F032x6x8数据手册_V1.5.md`（仓库外的兄弟工程，引脚表 3-1、ADC 特性 4.5.14）——本工程 `DOC/` 下未随附该数据手册。
 
+## 标定接口层（`app_cal.c` / `app_cal.h`）
+
+把“什么数据算合格、怎么拟合、怎么落盘”集中在这一层，前端只负责取数和交互。**新增标定入口（按键、485、其它通信）时接这一层，不要把校验和拟合逻辑写进前端。**
+
+- **分工**：按键菜单 `app_menu.c`（P96）是第一个前端；以后的 485 上位机标定是第二个前端，调用同一组 `app_cal_*()`。本模块不建线程、不处理按键、不打印日志，前端根据返回码自己决定怎么提示。调用示例见 `app_cal.h` 文件头。
+- **会话**：`app_cal_begin(owner, m, n)` 开启，同一时间只有一个前端能标定（`APP_CAL_ERR_BUSY`）；会话由 `owner`（`APP_CAL_OWNER_MENU` / `APP_CAL_OWNER_HOST`，新前端加自己的枚举值）独占，其它前端调用录入/收尾函数返回 `APP_CAL_ERR_STATE`。结束只有两条路径：`app_cal_commit()` 或 `app_cal_abort()`。**没有提交就离开的前端必须 `abort`**，否则会话一直占着，下一次 `begin` 只会返回 `ERR_BUSY`。
+- **录入**（前端给数据）：`app_cal_set_pressure()`、`app_cal_set_temperature()`、`app_cal_capture(owner, pi, ti, raw)`。校验不通过时不录入、返回 `APP_CAL_ERR_DATA`，原因用 `app_cal_last_fail()` 读（`app_cal_fail_t`）。规则：
+  - 温度点按下标递增录入，不能跳过或改写；与上一点间距 ≥ 5.0 ℃；第 3 点起差值方向与第 1、2 点相同（升温、降温采集都可）。
+  - 已录入的相邻压力点严格递增，且都已设定压力值。
+  - 所有温度行内相邻的已录入原始码方向一致（升、降都可，由第一对录入的点决定），跨度 ≥ `SENSOR_CAL_MIN_SPAN`。
+- **设备自采**（非阻塞步进，前端在自己的周期循环里推进）：`app_cal_temp_capture_start/poll(owner, ti)` 等 PT100 稳定后录入温度；`app_cal_point_capture_start/poll(owner, pi, ti)` 等原始码稳定后录入压力点（采样前先查压力是否递增）；`app_cal_acquire_start/poll()` 只取一个稳定值、不入网格，`app_cal_acquire_wait()` 是它的阻塞封装（P97 的取样用它）。稳定口径：原始码 5 个新样本极差 ≤ 5000 计数、超时 3 s；温度 10 个新样本极差 ≤ 1.0 ℃、超时 30 min。“新样本”只认采集开始之后更新的样本。采集步进是单实例，再启动返回 `APP_CAL_ERR_BUSY`。
+- **收尾**：`app_cal_fit()` 只拟合不改参数（先整理温度行顺序，再 `sensor_cal_fit_auto()`），前端可以先看结果；`app_cal_commit(owner, &model)` 写模型、清零 P98 零点、`param_save()` 并结束会话（落盘失败也结束：RAM 中已是新模型，与 P97 一致）。
+- **并发约定**：除 `app_cal_acquire_wait()` 外都不阻塞，可在任意线程调用；`app_cal_fit()`（25~100 ms）和 `app_cal_commit()`（Flash 写 3~5 ms）必须在线程上下文。`param_save()` 目前是菜单线程单写者，出现第二个写参数的线程后要给 `app_cal_commit()` 加互斥量（标定落盘只走这一个入口）。P97 不经过会话，两个前端同时标定只靠采集步进的 `ERR_BUSY` 兜底——接 485 时建议把 P97 也迁到会话上（N=1）。
+- **资源**：静态会话体约 390 B（`sensor_cal_grid_t` 296 B + 稳定窗口 40 B）。`DPS_USING_SENSOR_FIT=0` 时整个模块编译为空。
+- **自检**：`DPS_USING_CAL_SELFTEST=1` 时 `app_cal_selftest()` 按上位机前端的用法走一遍接口（显式给温度和原始码：会话锁与所有者、温度间距/次序、未录满不能拟合、原始码方向/跨度、压力递增、降序温度行整理、拟合反解、放弃），不提交、不写 Flash，输出 `cal api: PASS/FAIL`。
+
 ## 多点/温度补偿标定（`sensor_cal.c`）
 
 - **位置**：整套算法在 `App/Source/sensor_cal.c` + `App/Include/sensor_cal.h`，不依赖 RT-Thread、不访问总线、不读写 Flash；`sensor.c` 只做编译期选择、参数快照和 P98 零点。
-- **开关**：`rtconfig.h` 的 `DPS_USING_SENSOR_FIT`，0=三点分段线性（P99 三点菜单，`sensor_cal.c` 编译为空）；1=曲面模型 + P97 单温度多点拟合菜单（P99 隐藏），**当前 rtconfig.h 配置为 1**。`DPS_USING_CAL_SELFTEST=1` 时启动跑合成数据自检，要求同时 `DPS_USING_LOG=0`（6 KB SRAM 放不下日志线程、自检网格和 512 B main 栈）。
+- **开关**：`rtconfig.h` 的 `DPS_USING_SENSOR_FIT`，0=三点分段线性（P99 三点菜单，`sensor_cal.c` 编译为空）；1=曲面模型 + P97 单温度多点拟合菜单 + P96 温度补偿标定（P99 隐藏），**当前 rtconfig.h 配置为 1**。`DPS_USING_CAL_SELFTEST=1` 时启动跑合成数据自检（`sensor_cal_selftest()` 和 `app_cal_selftest()`），要求同时 `DPS_USING_LOG=0`（6 KB SRAM 放不下日志线程、自检网格和自检用的 896 B main 栈）。
 - **模型**：`u = ΣΣ c[a][b]·p̂^a·t̂^b`，p、t 归一化到 [-1,1]；m=2~3、n=1~3。第一阶段逐温度拟合 u(p)，第二阶段逐系数拟合 k_a(t)；运行期只做 `k_a(t)` + 牛顿反解，不再拟合。
 - **校验**：点数/网格/单调坐标/正规方程主元/`du/dp` 同号/回代误差 ≤ 0.5% 量程（`SENSOR_CAL_MAX_ERROR_PERMILLE`），任一失败不覆盖旧模型。
 - **耗时实测**（48 MHz 软浮点，5×4 网格）：单次 3×3 拟合含校验约 3～5 ms；`sensor_cal_fit_auto()` 四组阶次约 37～38 ms；`sensor_cal_fit_single()`（P97 用）同量级。8×7 网格按样本数推算约 10 ms / 100 ms。运行期反解约 30～80 µs。自检构建打印 `cal bench: fit33 x5=... ms, auto=... ms` 和 `cal single: ...`。
-- **标定入口**：FIT=1 时 P97 菜单做单温度多点标定（`sensor_cal_fit_single()` → `sensor_cal_model_store()` → `param_save()`）；M×N 温补和 Modbus 入口后续再接。FIT=1 时 P99 隐藏，两种标定数据独立存放、互不清除。
-- **P97 阶次选择**：`sensor_cal_fit_single()` 从高到低试，≥3 点时先拟合 m=3，通过校验即采用，不通过再退回 m=2（只有 2 点时只能取直线）。不取“第一个达标的低阶”：LS 直线把抛物线残差平分（两端 +NL/2、中点 −NL/2），非线性 ≤ 约 1% 量程时直线也能通过 0.5% 校验，中段会留下最大 0.5% 量程的残差。M×N 的 `sensor_cal_fit_auto()`（尚未接入业务）仍按文章顺序 (2,2)→(3,2)→(2,3)→(3,3) 取第一个达标模型。
+- **标定入口**：FIT=1 时有两个。P97 菜单做单温度多点标定（`sensor_cal_fit_single()` → `sensor_cal_model_store()` → `param_save()`，不经过 `app_cal`）；M×N 温度补偿标定走 `app_cal` 接口层（见上一节），目前的按键前端是 P96 菜单，以后的 485 前端调用同一组接口。FIT=1 时 P99 隐藏；P96 与 P97 共用模型字段，后做的覆盖先做的。
+- **P97 阶次选择**：`sensor_cal_fit_single()` 从高到低试，≥3 点时先拟合 m=3，通过校验即采用，不通过再退回 m=2（只有 2 点时只能取直线）。不取“第一个达标的低阶”：LS 直线把抛物线残差平分（两端 +NL/2、中点 −NL/2），非线性 ≤ 约 1% 量程时直线也能通过 0.5% 校验，中段会留下最大 0.5% 量程的残差。`sensor_cal_fit_auto()`（M×N，由 `app_cal_fit()` 调用）同样高阶优先：按 (3,3)→(3,2)→(2,3)→(2,2) 尝试（受点数约束；有 2 个以上温度点时不考虑 n=1），取第一个达标模型；全部候选都没过单调性检查时最大误差输出 -1。`tools/cal_surface_ref.py` 的 `fit_auto()` 顺序与固件一致。
+- **网格**：`sensor_cal_grid_reset()` 的压力/温度数组可为 NULL（先建空网格，随后逐点写入，`app_cal` 用这种方式）；`sensor_cal_grid_sort_temperature()` 在温度点按降温次序采集时翻转行序（幂等），`sensor_cal_fit()` 本身要求 `t[]` 严格递增。
+- **温度越界**：`sensor_cal_eval()` 在 n>1 且 |t̂|>1 时把 t̂ 限幅到端点——按最近端点温度的曲线换算，不沿温度多项式外推（二次项在范围外容易发散），并置 `extrapolated`。
 - **上电迁移**：FIT=1 且模型无效时，菜单线程启动时调用 `sensor_cal_fit_three_point()`，用已存 `cal_raw[]/cal_pressure[]` 自动生成模型并保存；只接受经过三点的单调二次曲线，二次非单调时不迁移、继续用三点分段线性（不做直线回退：直线不经过被舍弃的标定点，该点读数必然偏正）；保留 P98 零点，P97 可覆盖。相邻原始跨度相差悬殊（如 41,600 vs 241,470）且 B 点高于量程 38.3% 时二次非单调，保持三点换算。单调二次只在三个标定点上与迁移前读数一致，两点之间与分段线性的差别随跨度悬殊程度增大。
-- **菜单栈**：P97 拟合在菜单线程执行，Keil `--callgraph` 实测最深 484 B，FIT=1 时 `MENU_THREAD_STACK_SIZE=512`（FIT=0 仍为 384）。
+- **菜单栈**：P97/P96 的拟合都在菜单线程执行。FIT=1 时 `MENU_THREAD_STACK_SIZE=768`（FIT=0 仍为 384）；callgraph 实测最深 604 B（P96 收尾链 `menu_tcal_finish → app_cal_fit → sensor_cal_fit_auto → …`），加 64 B 后余 100 B。
 - **温度源**：`sensor_temp.c` 的 PT100 采集（PA3/ADC_IN3）。硬件默认 PT100 接 GND、1 kΩ 上拉到 VREF(VDDA)，分压参数与通道在 `dps_board.h` 的“温度采集 PT100”一节；PT100 是 RTD 而非 NTC，若实物为 NTC 必须换表。接入后曲面模型 `n>1` 才有有效温度输入。
-- **验证**：`python tools/cal_surface_ref.py --synthetic`（PC 参考）；板端自检输出 `cal selftest: PASS ...`、`cal single: PASS ...`。
+- **验证**：`python tools/cal_surface_ref.py --synthetic`（PC 参考）；`--csv` 可读实测数据，也可直接读板端 P96 结束时打印的 `cal: p,t,u` 行；板端自检输出 `cal selftest: PASS ...`、`cal single: PASS ...`、`cal temp grid: PASS ...`、`cal api: PASS ...`。
 
 ## 压力采集 CS1237（`cs1237.c`）
 
@@ -333,14 +373,14 @@ L <秒>s P=<压力> W=<重量> r=<原始值> c=<标定有效> s=<饱和> a=<报�
 
 ## 源码布局与职责
 
-- `App/Source/` —— `main.c`（入口、复位原因、初始化顺序、测量线程）、`board.c`（RT-Thread 板级移植：SysTick、`rt_hw_board_init`、`rt_hw_us_delay`、控制台输出）、`common.c`（系统时钟、IWDG，以及后续通用外设初始化）、`interrupts.c`（NMI/SVC、EXTI0_1 中断、强定义的 HardFault）、`bsp_gpio.c`（继电器/光耦/指示灯）、`bsp_key.c`（按键消抖）、`ht1620.c`（HT1620 控制器三线位操作）、`display.c`（显示服务/ops 分发）、`display_lcm59020.c`（LCM59020 段码后端）、`display_st7567.c`（ST7567 图形后端：SPI2 端口 + u8g2）、`cs1237.c`（压力 ADC 两线位操作与时序）、`sensor.c`（传感器抽象层、三点标定换算与外推、曲面模型分发、零点减法）、`sensor_cs1237.c`（CS1237 后端：开机预热、10 点滑窗滤波）、`sensor_temp.c`（PT100 温度：ADC 轮询、去极值均值、阻值表插值、IIR）、`sensor_cal.c`（多点/温度补偿：两阶段最小二乘、在线牛顿反解、单调性/精度校验、合成数据自检）、`param.c`（参数默认值与 Flash 持久化）、`app_menu.c`（参数菜单线程、P98 零点、P99 三点标定或 P97 拟合标定；菜单未接 LCD，日志反馈）、`app_measure.c`（P17 滤波与 P9 压力/重量换算）、`app_alarm.c`（检测/报警状态机、继电器与指示灯）、`app_log.c`（日志线程与编译期/运行期开关）
-- `App/Include/` —— `rtconfig.h`（内核配置与项目功能开关）、`dps_board.h`（引脚唯一来源）、`display.h`（显示服务/ops 表）、`display_lcm59020.h`、`display_st7567.h`、`ht1620.h`、`dps_rtt.h`、`common.h`、`main.h`、`interrupts.h`、`sensor.h`、`sensor_temp.h`、`sensor_cal.h`、各 BSP/业务头文件
+- `App/Source/` —— `main.c`（入口、复位原因、初始化顺序、测量线程）、`board.c`（RT-Thread 板级移植：SysTick、`rt_hw_board_init`、`rt_hw_us_delay`、控制台输出）、`common.c`（系统时钟、IWDG，以及后续通用外设初始化）、`interrupts.c`（NMI/SVC、EXTI0_1 中断、强定义的 HardFault）、`bsp_gpio.c`（继电器/光耦/指示灯）、`bsp_key.c`（按键消抖）、`ht1620.c`（HT1620 控制器三线位操作）、`display.c`（显示服务/ops 分发）、`display_lcm59020.c`（LCM59020 段码后端）、`display_st7567.c`（ST7567 图形后端：SPI2 端口 + u8g2）、`cs1237.c`（压力 ADC 两线位操作与时序）、`sensor.c`（传感器抽象层、三点标定换算与外推、曲面模型分发、零点减法）、`sensor_cs1237.c`（CS1237 后端：开机预热、10 点滑窗滤波）、`sensor_temp.c`（PT100 温度：ADC 轮询、去极值均值、阻值表插值、IIR）、`sensor_cal.c`（多点/温度补偿：两阶段最小二乘、在线牛顿反解、单调性/精度校验、合成数据自检）、`app_cal.c`（标定接口层：会话锁、录入校验、稳定采集步进、拟合与提交；按键菜单和以后的 485 共用）、`param.c`（参数默认值与 Flash 持久化）、`app_menu.c`（参数菜单线程、P98 零点、P99 三点标定或 P97 拟合标定与 P96 温度补偿标定的按键前端；菜单未接 LCD，日志反馈）、`app_measure.c`（P17 滤波与 P9 压力/重量换算）、`app_alarm.c`（检测/报警状态机、继电器与指示灯）、`app_log.c`（日志线程与编译期/运行期开关）
+- `App/Include/` —— `rtconfig.h`（内核配置与项目功能开关）、`dps_board.h`（引脚唯一来源）、`display.h`（显示服务/ops 表）、`display_lcm59020.h`、`display_st7567.h`、`ht1620.h`、`dps_rtt.h`、`common.h`、`main.h`、`interrupts.h`、`sensor.h`、`sensor_temp.h`、`sensor_cal.h`、`app_cal.h`、各 BSP/业务头文件
 - `App/u8g2/` —— u8g2 最小子集（BSD-2-Clause，保留上游头）：`u8g2.h`/`u8x8.h`、核心绘图/字体/几何/UTF-8/捕获、`u8x8_d_st7567.c`，以及从 `u8g2_fonts.c` 单独摘出的 `u8g2_font_5x7_tf.c`；**不要**把 `u8g2_fonts.c`、`u8g2_d_setup.c`、`u8g2_d_memory.c` 加进工程
 - `Drivers/` —— 厂商 STD 库（18 个 `std_*.c` 全部编入，链接器丢弃未引用函数）与 CMSIS；是 `../CIU32F032_STDLib_V1.0.1/Drivers/` 的副本，升级时从上游同步并保持两套工程登记一致
 - `rtthread-nano/` —— RT-Thread Nano 源码子集；**只有两套工程文件里列出的文件会被编译**（不是整棵树）
 - `segger-rtt/` —— SEGGER RTT v6.73b
 - `eide/` —— 仓库跟踪的 EIDE 工程、随仓库携带的器件包（`.pack/`、`.cmsis/`）、VS Code 工作区与任务；`App/MDK/` 下另有一份本地未跟踪的 EIDE 工程（产物 `App/MDK/build/`，见“构建与烧录”）
-- `tools/` —— PC 端参考/校验脚本：`cal_surface_ref.py`（曲面标定合成数据自检 / CSV 拟合）、`lcd_map_check.py`（`display_lcm59020.c` 段码表与排布说明逐格比对）；不参与固件构建
+- `tools/` —— PC 端参考/校验脚本：`cal_surface_ref.py`（曲面标定合成数据自检 / CSV 拟合，可读板端 `cal: p,t,u` 行）、`lcd_map_check.py`（`display_lcm59020.c` 段码表与排布说明逐格比对）；不参与固件构建
 - `App/MDK/startup.s` —— 两套构建系统共用；`Stack_Size = 0x200`（512 B，MSP，仅供中断/异常使用），`Heap_Size = 0`
 
 ## 扩展固件时的约定

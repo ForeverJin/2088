@@ -13,7 +13,9 @@
 *                       - sensor_set_temperature() 温度输入，供曲面模型使用（由 sensor_temp.c 的 PT100 采集更新）；
 *
 *                     DPS_USING_SENSOR_FIT=1 时优先使用 sensor_cal.c 的多点/温度补偿曲面模型，
-*                     模型无效或温度失效时回退三点分段线性；=0 时行为与旧版完全一致。
+*                     模型无效时回退三点分段线性；n>1 的模型在温度失效时按标定温度范围的
+*                     中心代入（读数失去温补但保持有效），温度超出标定范围时按端点温度换算。
+*                     =0 时行为与旧版完全一致。
 *
 *                     单读者约定：只有测量线程访问 CS1237 总线。菜单线程做标定时不发起新的
 *                     总线操作，只读取 sensor_read() 维护的最近原始值快照，因此不需要互斥量。
@@ -74,7 +76,7 @@ typedef struct
     int32_t raw;                                            /**< 原始值（24 位补码符号扩展；CS1237 后端已滤波） */
     int32_t pressure;                                       /**< 压力，0.01 MPa（已减 P98 零点）；未标定时为 0 */
     bool    calibrated;                                     /**< 标定有效且已换算 */
-    bool    saturated;                                      /**< 原始值超出三点标定跨度，压力按斜率外推 */
+    bool    saturated;                                      /**< 超出标定范围（压力/温度）已外推或限幅；或温补模型因温度失效降级 */
 } sensor_value_t;
 
 /**
@@ -149,6 +151,16 @@ void sensor_set_temperature(int32_t t_01c, bool valid);
 * @retval true=有效；false=无效或超时
 */
 bool sensor_get_temperature(int32_t *t_01c);
+
+/**
+* @brief  取当前传感器温度及其更新节拍（标定稳定采集用）
+* @param  t_01c 输出：温度，0.1 ℃
+* @param  tick  输出：该值更新时的系统节拍
+* @retval true=有效；false=无效或超时
+* @note   与 sensor_get_temperature() 相同，但额外返回时间戳，供标定接口层判别
+*         “是否出现了新样本”以及连续稳定采样。
+*/
+bool sensor_get_temperature_with_tick(int32_t *t_01c, rt_tick_t *tick);
 
 #if DPS_USING_SENSOR_FIT
 /**
