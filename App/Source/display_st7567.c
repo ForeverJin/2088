@@ -352,6 +352,681 @@ static const char *st7567_unit_text(display_unit_t unit)
     }
 }
 
+/*------------------------------------整屏界面（mockups 版面）-----------------------------------*/
+/* 版面与 tools/ui_design/render_mockups.py 一致：
+ *   状态栏 y=0~11，主标签 y=12，大数字 top=16/21（3 倍点阵），信息行 y=43，
+ *   页脚分隔线 y=52，页脚文字 y=55，外框 128×64。 */
+#define ST7567_SCREEN_W                 (128U)
+#define ST7567_SCREEN_H                 (64U)
+
+/* 大号点阵：5×7 字模，按 2/3 倍整数放大。只收录菜单大数字用到的字符：
+ * 0-9、'.'、'-'、空格，以及 LOAD/PRESS/SAVED 用到的字母。 */
+static const char s_big_chars[] = "0123456789.- ADELOPRSV";
+static const uint8_t s_big_font[][7] =
+{
+    { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E },  /* '0' */
+    { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E },  /* '1' */
+    { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F },  /* '2' */
+    { 0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E },  /* '3' */
+    { 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 },  /* '4' */
+    { 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E },  /* '5' */
+    { 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E },  /* '6' */
+    { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 },  /* '7' */
+    { 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E },  /* '8' */
+    { 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C },  /* '9' */
+    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C },  /* '.' */
+    { 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 },  /* '-' */
+    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },  /* ' ' */
+    { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 },  /* 'A' */
+    { 0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E },  /* 'D' */
+    { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F },  /* 'E' */
+    { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F },  /* 'L' */
+    { 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E },  /* 'O' */
+    { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 },  /* 'P' */
+    { 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 },  /* 'R' */
+    { 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E },  /* 'S' */
+    { 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 },  /* 'V' */
+};
+
+typedef char st7567_big_font_size_check[
+    ((sizeof(s_big_chars) - 1U) == (sizeof(s_big_font) / sizeof(s_big_font[0]))) ? 1 : -1];
+
+/* 提示框图标（8×7，bit7=最左像素） */
+static const uint8_t s_icon_check[7] = { 0x00, 0x01, 0x03, 0x06, 0xCC, 0x78, 0x30 };
+static const uint8_t s_icon_cross[7] = { 0xC3, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0xC3 };
+
+/**
+* @brief  查大号字模
+* @param  ch 字符
+* @retval 7 行点阵；未收录字符返回空格
+*/
+static const uint8_t *st7567_big_rows(char ch)
+{
+    uint8_t i;
+
+    for (i = 0U; i < (uint8_t)(sizeof(s_big_chars) - 1U); i++)
+    {
+        if (s_big_chars[i] == ch)
+        {
+            return s_big_font[i];
+        }
+    }
+
+    return s_big_font[12];                  /* 空格 */
+}
+
+/**
+* @brief  大号文字宽度（像素）
+* @param  text  文本
+* @param  scale 放大倍数（2 或 3）
+* @retval 宽度；text 为空返回 0
+*/
+static u8g2_uint_t st7567_big_width(const char *text, uint8_t scale)
+{
+    u8g2_uint_t width = 0U;
+
+    if (text == RT_NULL)
+    {
+        return 0U;
+    }
+
+    while (*text != '\0')
+    {
+        width += (*text == '.') ? (u8g2_uint_t)(2U * scale + 2U) : (u8g2_uint_t)(5U * scale + 2U);
+        text++;
+    }
+
+    return (width > 0U) ? (u8g2_uint_t)(width - 2U) : 0U;
+}
+
+/**
+* @brief  画大号文字（调用前设置好 draw color）
+* @param  u8g2  对象
+* @param  x     左上角
+* @param  top   顶部
+* @param  text  文本
+* @param  scale 放大倍数
+* @retval 无
+*/
+static void st7567_big_text(u8g2_t *u8g2, u8g2_uint_t x, u8g2_uint_t top,
+                            const char *text, uint8_t scale)
+{
+    const uint8_t *rows;
+    uint8_t r;
+    uint8_t c;
+
+    if (text == RT_NULL)
+    {
+        return;
+    }
+
+    while (*text != '\0')
+    {
+        if (*text == '.')
+        {
+            u8g2_DrawBox(u8g2, x, (u8g2_uint_t)(top + 5U * scale),
+                         (u8g2_uint_t)(2U * scale), (u8g2_uint_t)(2U * scale));
+            x += (u8g2_uint_t)(2U * scale + 2U);
+        }
+        else
+        {
+            rows = st7567_big_rows(*text);
+            for (r = 0U; r < 7U; r++)
+            {
+                for (c = 0U; c < 5U; c++)
+                {
+                    if ((rows[r] & (uint8_t)(0x10U >> c)) != 0U)
+                    {
+                        u8g2_DrawBox(u8g2, x + (u8g2_uint_t)(c * scale),
+                                     top + (u8g2_uint_t)(r * scale), scale, scale);
+                    }
+                }
+            }
+            x += (u8g2_uint_t)(5U * scale + 2U);
+        }
+        text++;
+    }
+}
+
+/**
+* @brief  小号文字宽度
+*/
+static u8g2_uint_t st7567_small_width(u8g2_t *u8g2, const char *text)
+{
+    if (text == RT_NULL)
+    {
+        return 0U;
+    }
+
+    u8g2_SetFont(u8g2, u8g2_font_5x7_tf);
+    return u8g2_GetStrWidth(u8g2, text);
+}
+
+/**
+* @brief  小号文字（top 为字符顶部，内部换算成 u8g2 基线）
+*/
+static void st7567_small_text(u8g2_t *u8g2, u8g2_uint_t x, u8g2_uint_t top, const char *text)
+{
+    if (text == RT_NULL)
+    {
+        return;
+    }
+
+    u8g2_SetFont(u8g2, u8g2_font_5x7_tf);
+    u8g2_DrawStr(u8g2, x, (u8g2_uint_t)(top + 7U), text);
+}
+
+/**
+* @brief  小号文字水平居中
+*/
+static void st7567_small_center(u8g2_t *u8g2, u8g2_uint_t top, const char *text)
+{
+    u8g2_uint_t width;
+
+    if (text == RT_NULL)
+    {
+        return;
+    }
+
+    width = st7567_small_width(u8g2, text);
+    st7567_small_text(u8g2, (width < ST7567_SCREEN_W) ? ((ST7567_SCREEN_W - width) / 2U) : 0U,
+                      top, text);
+}
+
+/**
+* @brief  小号文字右对齐（right 为右边界像素）
+*/
+static void st7567_small_right(u8g2_t *u8g2, u8g2_uint_t right, u8g2_uint_t top, const char *text)
+{
+    u8g2_uint_t width;
+
+    if (text == RT_NULL)
+    {
+        return;
+    }
+
+    width = st7567_small_width(u8g2, text);
+    st7567_small_text(u8g2, (right > width) ? (right - width) : 0, top, text);
+}
+
+/**
+* @brief  画状态栏（左/右文本，可选反显）
+*/
+static void st7567_draw_status(u8g2_t *u8g2, const display_screen_t *screen)
+{
+    if (screen->status_inverse)
+    {
+        u8g2_SetDrawColor(u8g2, 1U);
+        u8g2_DrawBox(u8g2, 0U, 0U, ST7567_SCREEN_W, 11U);
+        u8g2_SetDrawColor(u8g2, 0U);
+    }
+    else
+    {
+        u8g2_SetDrawColor(u8g2, 1U);
+        u8g2_DrawHLine(u8g2, 0U, 11U, ST7567_SCREEN_W);
+    }
+
+    st7567_small_text(u8g2, 3U, 2U, screen->status_left);
+    st7567_small_right(u8g2, 125U, 2U, screen->status_right);
+
+    u8g2_SetDrawColor(u8g2, 1U);
+}
+
+/**
+* @brief  画页脚（分隔线 + 左右按键提示）
+*/
+static void st7567_draw_footer(u8g2_t *u8g2, const display_screen_t *screen)
+{
+    if ((screen->footer_left == RT_NULL) && (screen->footer_right == RT_NULL))
+    {
+        return;
+    }
+
+    u8g2_SetDrawColor(u8g2, 1U);
+    u8g2_DrawHLine(u8g2, 0U, 52U, ST7567_SCREEN_W);
+    st7567_small_text(u8g2, 3U, 55U, screen->footer_left);
+    st7567_small_right(u8g2, 125U, 55U, screen->footer_right);
+}
+
+/**
+* @brief  画大数字 + 小号单位（整体水平居中，单位与大数字底部对齐）
+*/
+static void st7567_draw_hero(u8g2_t *u8g2, const display_screen_t *screen, u8g2_uint_t top)
+{
+    const char *unit = st7567_unit_text(screen->unit);
+    u8g2_uint_t big_w = st7567_big_width(screen->value, 3U);
+    u8g2_uint_t unit_w = (unit[0] != '\0') ? st7567_small_width(u8g2, unit) : 0U;
+    u8g2_uint_t total = big_w + ((unit_w > 0U) ? (unit_w + 4U) : 0U);
+    u8g2_uint_t x = (total < ST7567_SCREEN_W) ? ((ST7567_SCREEN_W - total) / 2U) : 0U;
+
+    u8g2_SetDrawColor(u8g2, 1U);
+    st7567_big_text(u8g2, x, top, screen->value, 3U);
+
+    if (unit_w > 0U)
+    {
+        st7567_small_text(u8g2, x + big_w + 4U, (u8g2_uint_t)(top + 14U), unit);
+    }
+}
+
+/**
+* @brief  画“数值 + 单位”一行小号文字（选号页用）
+*/
+static void st7567_draw_value_line(u8g2_t *u8g2, u8g2_uint_t top,
+                                   const char *value, display_unit_t unit)
+{
+    const char *unit_text = st7567_unit_text(unit);
+    u8g2_uint_t value_w = st7567_small_width(u8g2, value);
+    u8g2_uint_t unit_w = (unit_text[0] != '\0') ? st7567_small_width(u8g2, unit_text) : 0U;
+    u8g2_uint_t total = value_w + ((unit_w > 0U) ? (unit_w + 4U) : 0U);
+    u8g2_uint_t x = (total < ST7567_SCREEN_W) ? ((ST7567_SCREEN_W - total) / 2U) : 0U;
+
+    st7567_small_text(u8g2, x, top, value);
+
+    if (unit_w > 0U)
+    {
+        st7567_small_text(u8g2, x + value_w + 4U, top, unit_text);
+    }
+}
+
+/**
+* @brief  画进度条/标尺（外框 + 内部填充）
+*/
+static void st7567_draw_bar(u8g2_t *u8g2, u8g2_uint_t x, u8g2_uint_t y,
+                            u8g2_uint_t width, u8g2_uint_t height, uint16_t permille)
+{
+    u8g2_uint_t fill;
+
+    if (permille > 1000U)
+    {
+        permille = 1000U;
+    }
+
+    u8g2_SetDrawColor(u8g2, 1U);
+    u8g2_DrawFrame(u8g2, x, y, width, height);
+
+    fill = (u8g2_uint_t)(((uint32_t)(width - 2U) * permille + 500U) / 1000U);
+    if (fill > 0U)
+    {
+        u8g2_DrawBox(u8g2, x + 1U, y + 1U, fill, height - 2U);
+    }
+}
+
+/**
+* @brief  参数编辑页：min/max 标签 + 中间标尺
+*/
+static void st7567_draw_range(u8g2_t *u8g2, const display_screen_t *screen)
+{
+    u8g2_uint_t min_w = st7567_small_width(u8g2, screen->meta_left);
+    u8g2_uint_t max_w = st7567_small_width(u8g2, screen->meta_right);
+    u8g2_uint_t x0 = 3U + min_w + 3U;
+    u8g2_uint_t x1 = (125U > (max_w + 3U)) ? (125U - max_w - 3U) : x0;
+
+    st7567_small_text(u8g2, 3U, 44U, screen->meta_left);
+    st7567_small_right(u8g2, 125U, 44U, screen->meta_right);
+
+    if (x1 > (x0 + 2U))
+    {
+        st7567_draw_bar(u8g2, x0, 46U, x1 - x0, 5U, screen->progress);
+    }
+}
+
+/**
+* @brief  画进度点（已完成实心，当前空心+中心点，未做空心）
+*/
+static void st7567_draw_dots(u8g2_t *u8g2, uint8_t total, uint8_t done,
+                             uint8_t current, u8g2_uint_t y)
+{
+    const u8g2_uint_t size = 6U;
+    const u8g2_uint_t gap = 4U;
+    u8g2_uint_t total_w;
+    u8g2_uint_t x;
+    uint8_t i;
+
+    if (total == 0U)
+    {
+        return;
+    }
+
+    total_w = (u8g2_uint_t)total * size + (u8g2_uint_t)(total - 1U) * gap;
+    x = (total_w < ST7567_SCREEN_W) ? ((ST7567_SCREEN_W - total_w) / 2U) : 0U;
+
+    u8g2_SetDrawColor(u8g2, 1U);
+    for (i = 0U; i < total; i++)
+    {
+        if (i < done)
+        {
+            u8g2_DrawBox(u8g2, x, y, size, size);
+        }
+        else
+        {
+            u8g2_DrawFrame(u8g2, x, y, size, size);
+            if (i == current)
+            {
+                u8g2_DrawBox(u8g2, x + 2U, y + 2U, 2U, 2U);
+            }
+        }
+        x += size + gap;
+    }
+}
+
+/**
+* @brief  无符号数转十进制（提示框/网格进度用）
+*/
+static void st7567_format_uint(char *buf, uint16_t value)
+{
+    char tmp[6];
+    uint8_t count = 0U;
+
+    do
+    {
+        tmp[count++] = (char)('0' + (value % 10U));
+        value /= 10U;
+    } while (value != 0U);
+
+    while (count > 0U)
+    {
+        *buf++ = tmp[--count];
+    }
+    *buf = '\0';
+}
+
+/**
+* @brief  画“已采/总数”文本，如 6/15
+*/
+static void st7567_format_pair(char *buf, uint16_t first, uint16_t second)
+{
+    while (*buf != '\0')                    /* 调用方传空串，这里找到末尾 */
+    {
+        buf++;
+    }
+
+    st7567_format_uint(buf, first);
+    while (*buf != '\0')
+    {
+        buf++;
+    }
+    *buf++ = '/';
+    *buf = '\0';
+    st7567_format_uint(buf, second);
+}
+
+/**
+* @brief  温度补偿标定页：网格进度条 + 已采格数
+*/
+static void st7567_draw_cells(u8g2_t *u8g2, const display_screen_t *screen)
+{
+    char text[12] = "";
+    uint16_t fill;
+
+    u8g2_SetDrawColor(u8g2, 1U);
+    u8g2_DrawFrame(u8g2, 4U, 45U, 94U, 5U);
+
+    if (screen->cells_total > 0U)
+    {
+        fill = (uint16_t)(((uint32_t)92U * screen->cells_filled) / screen->cells_total);
+        if (fill > 0U)
+        {
+            u8g2_DrawBox(u8g2, 5U, 46U, fill, 3U);
+        }
+    }
+
+    st7567_format_pair(text, screen->cells_filled, screen->cells_total);
+    st7567_small_text(u8g2, 102U, 44U, text);
+}
+
+/**
+* @brief  选号页右侧的上下滚动箭头
+*/
+static void st7567_draw_scroll(u8g2_t *u8g2, u8g2_uint_t y, bool up)
+{
+    static const uint8_t rows[3] = { 0x04U, 0x0EU, 0x1FU };
+    uint8_t r;
+    uint8_t c;
+    uint8_t bits;
+
+    u8g2_SetDrawColor(u8g2, 1U);
+    for (r = 0U; r < 3U; r++)
+    {
+        bits = up ? rows[r] : rows[2U - r];
+        for (c = 0U; c < 5U; c++)
+        {
+            if ((bits & (uint8_t)(0x04U >> c)) != 0U)
+            {
+                u8g2_DrawPixel(u8g2, 119U + c, y + r);
+            }
+        }
+    }
+}
+
+/**
+* @brief  枚举编辑页：两个选项胶囊，当前项反显
+*/
+static void st7567_draw_options(u8g2_t *u8g2, const display_screen_t *screen)
+{
+    u8g2_uint_t w0;
+    u8g2_uint_t w1;
+    u8g2_uint_t total;
+    u8g2_uint_t x;
+
+    if ((screen->option0 == RT_NULL) || (screen->option1 == RT_NULL))
+    {
+        return;
+    }
+
+    w0 = st7567_small_width(u8g2, screen->option0) + 8U;
+    w1 = st7567_small_width(u8g2, screen->option1) + 8U;
+    total = w0 + w1 + 4U;
+    x = (total < ST7567_SCREEN_W) ? ((ST7567_SCREEN_W - total) / 2U) : 0U;
+
+    u8g2_SetDrawColor(u8g2, 1U);
+
+    if (screen->option_active == 0U)
+    {
+        u8g2_DrawBox(u8g2, x, 43U, w0, 9U);
+        u8g2_SetDrawColor(u8g2, 0U);
+        st7567_small_text(u8g2, x + 4U, 44U, screen->option0);
+        u8g2_SetDrawColor(u8g2, 1U);
+        u8g2_DrawFrame(u8g2, x + w0 + 4U, 43U, w1, 9U);
+        st7567_small_text(u8g2, x + w0 + 8U, 44U, screen->option1);
+    }
+    else
+    {
+        u8g2_DrawFrame(u8g2, x, 43U, w0, 9U);
+        st7567_small_text(u8g2, x + 4U, 44U, screen->option0);
+        u8g2_DrawBox(u8g2, x + w0 + 4U, 43U, w1, 9U);
+        u8g2_SetDrawColor(u8g2, 0U);
+        st7567_small_text(u8g2, x + w0 + 8U, 44U, screen->option1);
+        u8g2_SetDrawColor(u8g2, 1U);
+    }
+}
+
+/**
+* @brief  画 8×7 图标（调用前设置颜色）
+*/
+static void st7567_draw_icon(u8g2_t *u8g2, u8g2_uint_t x, u8g2_uint_t y,
+                             const uint8_t rows[7])
+{
+    uint8_t r;
+    uint8_t c;
+
+    for (r = 0U; r < 7U; r++)
+    {
+        for (c = 0U; c < 8U; c++)
+        {
+            if ((rows[r] & (uint8_t)(0x80U >> c)) != 0U)
+            {
+                u8g2_DrawPixel(u8g2, x + c, y + r);
+            }
+        }
+    }
+}
+
+/**
+* @brief  在版面中心叠加操作结果提示框
+*/
+static void st7567_draw_toast(u8g2_t *u8g2, const display_screen_t *screen)
+{
+    const char *title = (screen->toast_title != RT_NULL) ? screen->toast_title : "";
+    const char *detail = (screen->toast_detail != RT_NULL) ? screen->toast_detail : "";
+    u8g2_uint_t title_w;
+    u8g2_uint_t detail_w;
+    u8g2_uint_t box_w;
+    u8g2_uint_t x;
+
+    if (screen->toast_ok)
+    {
+        title_w = st7567_big_width(title, 2U);
+        box_w = title_w + 28U;
+    }
+    else
+    {
+        title_w = st7567_small_width(u8g2, title);
+        detail_w = st7567_small_width(u8g2, detail);
+        box_w = ((title_w > detail_w) ? title_w : detail_w) + 28U;
+    }
+
+    if (box_w > (ST7567_SCREEN_W - 4U))
+    {
+        box_w = ST7567_SCREEN_W - 4U;
+    }
+    x = (ST7567_SCREEN_W - box_w) / 2U;
+
+    u8g2_SetDrawColor(u8g2, 1U);
+    u8g2_DrawBox(u8g2, x, 20U, box_w, 24U);
+
+    u8g2_SetDrawColor(u8g2, 0U);
+    st7567_draw_icon(u8g2, x + 6U, 28U,
+                     screen->toast_ok ? s_icon_check : s_icon_cross);
+
+    if (screen->toast_ok)
+    {
+        st7567_big_text(u8g2, x + 20U, 25U, title, 2U);
+    }
+    else
+    {
+        st7567_small_text(u8g2, x + 20U, 23U, title);
+        st7567_small_text(u8g2, x + 20U, 33U, detail);
+    }
+
+    u8g2_SetDrawColor(u8g2, 1U);
+}
+
+/**
+* @brief  按 screen->kind 绘制一屏（u8g2 的 picture loop 会按页调用）
+*/
+static void st7567_draw_screen(u8g2_t *u8g2, const display_screen_t *screen)
+{
+    u8g2_uint_t big_w;
+
+    u8g2_SetDrawColor(u8g2, 1U);
+    u8g2_DrawFrame(u8g2, 0U, 0U, ST7567_SCREEN_W, ST7567_SCREEN_H);
+    st7567_draw_status(u8g2, screen);
+
+    switch (screen->kind)
+    {
+    case DISPLAY_SCREEN_NORMAL:
+        st7567_draw_hero(u8g2, screen, 16U);
+        st7567_small_text(u8g2, 3U, 43U, screen->meta_left);
+        st7567_small_right(u8g2, 125U, 43U, screen->meta_right);
+        if (screen->progress != DISPLAY_PROGRESS_NONE)
+        {
+            st7567_draw_bar(u8g2, 2U, 53U, ST7567_SCREEN_W - 4U, 9U, screen->progress);
+        }
+        break;
+
+    case DISPLAY_SCREEN_SELECT:
+        if (screen->label != RT_NULL)
+        {
+            big_w = st7567_big_width(screen->label, 3U);
+            st7567_big_text(u8g2,
+                            (big_w < ST7567_SCREEN_W) ? ((ST7567_SCREEN_W - big_w) / 2U) : 0U,
+                            12U, screen->label, 3U);
+        }
+        st7567_small_center(u8g2, 35U, screen->sub_label);
+        st7567_draw_value_line(u8g2, 43U, screen->value, screen->unit);
+        st7567_draw_scroll(u8g2, 16U, true);
+        st7567_draw_scroll(u8g2, 28U, false);
+        st7567_draw_footer(u8g2, screen);
+        break;
+
+    case DISPLAY_SCREEN_EDIT:
+        st7567_small_center(u8g2, 12U, screen->label);
+        st7567_draw_hero(u8g2, screen, 21U);
+        st7567_draw_range(u8g2, screen);
+        st7567_draw_footer(u8g2, screen);
+        break;
+
+    case DISPLAY_SCREEN_ENUM:
+        st7567_small_center(u8g2, 12U, screen->label);
+        if (screen->value != RT_NULL)
+        {
+            big_w = st7567_big_width(screen->value, 3U);
+            st7567_big_text(u8g2,
+                            (big_w < ST7567_SCREEN_W) ? ((ST7567_SCREEN_W - big_w) / 2U) : 0U,
+                            20U, screen->value, 3U);
+        }
+        st7567_draw_options(u8g2, screen);
+        st7567_draw_footer(u8g2, screen);
+        break;
+
+    case DISPLAY_SCREEN_COUNT:
+        st7567_small_center(u8g2, 12U, screen->label);
+        st7567_draw_hero(u8g2, screen, 21U);
+        st7567_small_center(u8g2, 44U, screen->meta_left);
+        st7567_draw_footer(u8g2, screen);
+        break;
+
+    case DISPLAY_SCREEN_POINT:
+        st7567_small_center(u8g2, 12U, screen->label);
+        st7567_draw_hero(u8g2, screen, 21U);
+        if (screen->cells_total > 0U)
+        {
+            st7567_draw_cells(u8g2, screen);
+        }
+        else
+        {
+            st7567_draw_dots(u8g2, screen->dots_total, screen->dots_done,
+                             screen->dots_current, 45U);
+        }
+        st7567_draw_footer(u8g2, screen);
+        break;
+
+    case DISPLAY_SCREEN_TEMP:
+        st7567_small_center(u8g2, 12U, screen->label);
+        st7567_draw_hero(u8g2, screen, 21U);
+        st7567_draw_dots(u8g2, screen->dots_total, screen->dots_done,
+                         screen->dots_current, 45U);
+        st7567_draw_footer(u8g2, screen);
+        break;
+
+    default:
+        break;
+    }
+
+    if (screen->toast)
+    {
+        st7567_draw_toast(u8g2, screen);
+    }
+}
+
+/**
+* @brief  绘制并刷新一屏界面
+*/
+static void st7567_show_screen(const display_screen_t *screen)
+{
+    if ((!s_ready) || (screen == RT_NULL))
+    {
+        return;
+    }
+
+    u8g2_FirstPage(&s_u8g2);
+    do
+    {
+        st7567_draw_screen(&s_u8g2, screen);
+    } while (u8g2_NextPage(&s_u8g2));
+}
+
+
 /**
 * @brief  画一页（u8g2 的 picture loop 会对 8 页各调用一次，u8g2 自动裁剪）
 * @param  u8g2 u8g2 对象
@@ -562,6 +1237,7 @@ const display_ops_t display_st7567_ops =
     .set_icon = st7567_set_icon,
     .set_scale = st7567_set_scale,
     .set_backlight = st7567_set_backlight,
+    .show_screen = st7567_show_screen,
 };
 
 #endif /* DPS_DISPLAY_ST7567 */

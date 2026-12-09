@@ -2,7 +2,7 @@
 /**
 * @file               bsp_key.h
 * @author             2088 Project
-* @brief              三个按键驱动（SW2~SW4，PA4~PA6，按下为低），带软件消抖。
+* @brief              三个按键驱动（KEY1~KEY3：PB8 / PF1 / PF2，按下为低），带软件消抖。
 *
 *                     用法：初始化后由一个每 5~10ms 运行一次的线程/周期任务调用
 *                     bsp_key_scan()，业务侧用 bsp_key_is_down() 读稳定状态、
@@ -32,14 +32,13 @@ extern "C" {
 
 /*-----------------------------------------type define------------------------------------------*/
 /**
-* @brief  按键编号
-* @note   编号沿用原理图网络名；新硬件已去掉 KEY1（PA3）。
+* @brief  按键编号（与原理图网络名 KEY1~KEY3 一致）
 */
 typedef enum
 {
-    BSP_KEY2 = 0,               /* PA4 */
-    BSP_KEY3,                   /* PA5 */
-    BSP_KEY4,                   /* PA6 */
+    BSP_KEY1 = 0,               /* PB8  */
+    BSP_KEY2,                   /* PF1  */
+    BSP_KEY3,                   /* PF2  */
     BSP_KEY_NUM
 } bsp_key_t;
 

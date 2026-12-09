@@ -2,17 +2,21 @@
 /**
 * @file               app_log.c
 * @author             2088 Project
-* @brief              日志线程实现：每秒打印一行运行状态，支持编译期/运行期开关。
+* @brief              日志服务实现：每秒打印一行运行状态，支持编译期/运行期开关。
 *
 **************************************************************************************************
 * @attention
 * 线程模型（无堆、静态线程）：
-*   优先级 25，栈 512 B，周期 APP_LOG_PERIOD_MS。关闭日志时线程不退出，只跳过打印，
-*   这样仍能通过 RTT 下行命令重新打开（退出线程后就再也收不到命令）。
+*   日志不再单独建线程，由菜单线程每轮（10 ms）调用 app_log_service()：
+*   每次轮询 RTT 下行命令，按 rt_tick_get() 每 APP_LOG_PERIOD_MS 打一行状态。
+*   这样省下一个 448 B 栈 + 120 B TCB；日志链最深 324 B，小于菜单线程现有 604 B 调用链，
+*   菜单栈不需要增大。关闭日志时仍保留命令轮询，可通过 RTT 下行命令重新打开。
 *
-* 运行期开关走 RTT 通道 0 的下行缓冲：每秒轮询 SEGGER_RTT_HasKey()/Read()，
-* 按行（\r 或 \n 结束）累积最多 15 个字符后比较命令，未知命令回一行提示。
-* 没有上位机写入时 HasKey() 恒为 0，轮询开销可以忽略。
+* 运行期开关走 RTT 通道 0 的下行缓冲：按行（\r 或 \n 结束）累积最多 15 个字符后
+* 比较命令，未知命令回一行提示。没有上位机写入时 HasKey() 恒为 0，轮询开销可以忽略。
+*
+* DPS_USING_LOG/DPS_USING_RTT 任一为 0 时，本文件的静态缓冲、命令解析和状态行
+* 全部被条件编译剔除，app_log_service() 为空函数。
 *
 **************************************************************************************************
 * @attention
@@ -26,8 +30,6 @@
 #include <string.h>
 #include "app_log.h"
 #include "app_measure.h"
-#include "app_alarm.h"
-#include "bsp_gpio.h"
 #include "sensor.h"
 
 #if DPS_USING_LOG && DPS_USING_RTT
@@ -40,17 +42,16 @@
 
 /*-------------------------------------------variables------------------------------------------*/
 #if DPS_USING_LOG && DPS_USING_RTT
-static struct rt_thread s_log_thread;
-static rt_uint8_t       s_log_stack[APP_LOG_THREAD_STACK_SIZE];
 static volatile bool    s_log_enabled = true;
 static char             s_cmd_buffer[APP_LOG_CMD_MAX];
 static uint8_t          s_cmd_length = 0U;
+static rt_tick_t        s_last_report_tick;      /* 上一次状态行节拍 */
 #endif
 
 /*-------------------------------------------functions------------------------------------------*/
 #if DPS_USING_LOG && DPS_USING_RTT
 /**
-* @brief  把当前 PT100 温度格式化为一行内的短文本
+* @brief  把当前 GX1832 温度格式化为一行内的短文本
 * @param  buf  输出缓冲
 * @param  size 缓冲大小
 * @retval 无
@@ -84,6 +85,7 @@ static void app_log_report(void)
 {
     app_measure_t meas;
     int32_t weight;
+    int32_t pressure_centi;
     unsigned long uptime;
     char temp_text[8];
 
@@ -93,6 +95,9 @@ static void app_log_report(void)
     /* W 始终按 P10～P13 换算重量，与 P9 无关；这样压力模式下也能看到称重结果 */
     weight = app_measure_pressure_to_weight(meas.pressure, param_get());
 
+    /* 内部压力是 kPa，日志沿用文档口径 0.01 MPa */
+    pressure_centi = (meas.pressure + 5) / 10;
+
     uptime = (unsigned long)(rt_tick_get() / RT_TICK_PER_SECOND);
     if (uptime > APP_LOG_UPTIME_MAX)
     {
@@ -101,30 +106,22 @@ static void app_log_report(void)
 
     if (meas.valid)
     {
-        rt_kprintf("L %lus P=%d.%02d W=%d.%02d r=%d c=1 s=%u a=%u i=%u%u R=%u T=%s\r\n",
+        rt_kprintf("L %lus P=%d.%02d W=%d.%02d r=%d c=1 s=%u T=%s\r\n",
                    uptime,
-                   (int)(meas.pressure / 100),
-                   (int)(meas.pressure % 100),
+                   (int)(pressure_centi / 100),
+                   (int)(pressure_centi % 100),
                    (int)(weight / 100),
                    (int)(weight % 100),
                    (int)meas.raw,
                    meas.saturated ? 1U : 0U,
-                   (unsigned int)app_alarm_display_code(),
-                   bsp_input1_active() ? 1U : 0U,
-                   bsp_input2_active() ? 1U : 0U,
-                   bsp_relay_get() ? 1U : 0U,
                    temp_text);
     }
     else
     {
-        rt_kprintf("L %lus P=---- W=---- r=%d c=0 s=%u a=%u i=%u%u R=%u T=%s\r\n",
+        rt_kprintf("L %lus P=---- W=---- r=%d c=0 s=%u T=%s\r\n",
                    uptime,
                    (int)meas.raw,
                    meas.saturated ? 1U : 0U,
-                   (unsigned int)app_alarm_display_code(),
-                   bsp_input1_active() ? 1U : 0U,
-                   bsp_input2_active() ? 1U : 0U,
-                   bsp_relay_get() ? 1U : 0U,
                    temp_text);
     }
 }
@@ -193,56 +190,50 @@ static void app_log_poll_command(void)
         }
     }
 }
+#endif /* DPS_USING_LOG && DPS_USING_RTT */
 
 /**
-* @brief  日志线程入口
-* @param  parameter 未使用
+* @brief  日志服务：轮询下行命令，并按周期打印状态行
 * @retval 无
+* @note   由菜单线程每轮（10 ms）调用，不建线程、不阻塞。
+*         首次调用后每隔 APP_LOG_PERIOD_MS 打一行；关闭日志时只轮询命令。
+*         DPS_USING_LOG/DPS_USING_RTT 任一为 0 时整体编译为空。
 */
-static void app_log_thread_entry(void *parameter)
+void app_log_service(void)
 {
-    (void)parameter;
+#if DPS_USING_LOG && DPS_USING_RTT
+    rt_tick_t now = rt_tick_get();
 
-    for (;;)
+    app_log_poll_command();
+
+    if ((rt_tick_t)(now - s_last_report_tick) >= APP_LOG_PERIOD_MS)
     {
-        app_log_poll_command();
+        s_last_report_tick = now;
 
         if (s_log_enabled)
         {
             app_log_report();
         }
-
-        rt_thread_mdelay(APP_LOG_PERIOD_MS);
     }
+#endif
 }
-#endif /* DPS_USING_LOG && DPS_USING_RTT */
 
 /**
-* @brief  初始化并启动日志线程
-* @retval RT_EOK 成功或不适用；其他值为 rt_thread_init 失败码
+* @brief  初始化日志服务
+* @retval RT_EOK 成功（编译期关闭或 RTT 关闭时也返回 RT_EOK）
+* @note   不再创建线程，只复位运行期状态；真正的周期打印在 app_log_service()。
 */
 rt_err_t app_log_init(void)
 {
 #if DPS_USING_LOG && DPS_USING_RTT
-    rt_err_t result;
-
     s_log_enabled = true;
     s_cmd_length = 0U;
+    s_last_report_tick = rt_tick_get();
 
-    result = rt_thread_init(&s_log_thread, "log",
-                            app_log_thread_entry, RT_NULL,
-                            s_log_stack, sizeof(s_log_stack),
-                            APP_LOG_THREAD_PRIORITY, APP_LOG_THREAD_TIMESLICE);
-    if (result == RT_EOK)
-    {
-        rt_thread_startup(&s_log_thread);
-        rt_kprintf("log: thread started, period %d ms\r\n", APP_LOG_PERIOD_MS);
-    }
-
-    return result;
-#else
-    return RT_EOK;
+    rt_kprintf("log: service started, period %d ms\r\n", APP_LOG_PERIOD_MS);
 #endif
+
+    return RT_EOK;
 }
 
 /**

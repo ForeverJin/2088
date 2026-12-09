@@ -17,23 +17,25 @@ virtualFolder:
         - path: ../App/Source/common.c
         - path: ../App/Source/board.c
         - path: ../App/Source/interrupts.c
-        - path: ../App/Source/bsp_gpio.c
         - path: ../App/Source/bsp_key.c
         - path: ../App/Source/ht1620.c
+        - path: ../App/Source/gx1832.c
+        - path: ../App/Source/bsp_rs485.c
         - path: ../App/Source/display_lcm59020.c
         - path: ../App/Source/display_st7567.c
         - path: ../App/Source/display.c
-        - path: ../App/Source/cs1237.c
         - path: ../App/Source/sensor.c
-        - path: ../App/Source/sensor_cs1237.c
+        - path: ../App/Source/jhm1400.c
+        - path: ../App/Source/sensor_jhm1400.c
         - path: ../App/Source/sensor_cal.c
         - path: ../App/Source/sensor_temp.c
         - path: ../App/Source/param.c
         - path: ../App/Source/app_menu.c
+        - path: ../App/Source/app_menu_view.c
         - path: ../App/Source/app_measure.c
-        - path: ../App/Source/app_alarm.c
         - path: ../App/Source/app_log.c
         - path: ../App/Source/app_cal.c
+        - path: ../App/Source/app_modbus.c
       folders: []
     - name: u8g2
       files:
@@ -117,15 +119,13 @@ targets:
     cppPreprocessAttrs:
       defineList:
         - CIU32F032
-        - DPS_DISPLAY_LCM59020=1
-        - DPS_DISPLAY_ST7567=0
+        - DPS_DISPLAY_PANEL=0
       incList:
         - .
         - ../Drivers/Lib/Include
         - ../Drivers/CMSIS/Core
         - ../Drivers/CMSIS/Device
         - ../App/Include
-        - ../App/u8g2
         - ../rtthread-nano/rt-thread/include
         - .cmsis/include
         - ../App/MDK/RTE/_2088
@@ -150,7 +150,7 @@ targets:
             C_FLAGS: --diag_suppress=1 --diag_suppress=1295
             c99-mode: true
             one-elf-section-per-function: true
-            optimization: level-0
+            optimization: level-3
             warnings: all-warnings
           global:
             output-debug-info: enable
@@ -252,8 +252,7 @@ targets:
     cppPreprocessAttrs:
       defineList:
         - CIU32F032
-        - DPS_DISPLAY_LCM59020=0
-        - DPS_DISPLAY_ST7567=1
+        - DPS_DISPLAY_PANEL=1
       incList:
         - .
         - ../Drivers/Lib/Include
@@ -285,7 +284,7 @@ targets:
             C_FLAGS: --diag_suppress=1 --diag_suppress=1295
             c99-mode: true
             one-elf-section-per-function: true
-            optimization: level-0
+            optimization: level-3
             warnings: all-warnings
           global:
             output-debug-info: enable

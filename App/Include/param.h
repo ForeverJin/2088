@@ -2,7 +2,7 @@
 /**
 * @file               param.h
 * @author             2088 Project
-* @brief              产品参数（P1～P18 + 三点标定数据）的默认值、掉电保持与 Flash 读写接口。
+* @brief              产品参数（P1、P2、P9～P15、P17 + 标定模型）的默认值、掉电保持与 Flash 读写接口。
 *                     参数区位于 Flash 最后两页，A/B 双槽轮换保存，带序号与 CRC32 校验。
 *                     参数定义依据 ../DOC/产品需求说明.md 第 4 节。
 *
@@ -45,44 +45,49 @@ extern "C" {
 #define PARAM_SLOT_A_ADDR               (PARAM_FLASH_BASE)
 #define PARAM_SLOT_B_ADDR               (PARAM_FLASH_BASE + PARAM_FLASH_PAGE_SIZE)
 
-/* 三点标定点数：压力换算与标定菜单共用，避免 sensor 层包含 UI 头文件 */
-#define PARAM_CAL_POINTS                (3U)
+/* P1 压力单位代码：菜单直接显示代码值。
+ * 压力内部存储与计算统一为 kPa（1 kPa = 0.001 MPa），P1 只影响面板显示时的换算与单位图标（见 app_measure.c）。
+ * mmH2O 的面板主值最多显示到 99999（5 位，约 0.98 MPa），超出后钳位；
+ * kgf/cm²、bar、mmHg 等其余玻璃单位暂不开放（P1 只保留这 4 种）。 */
+#define PARAM_UNIT_MPA                  (0)
+#define PARAM_UNIT_KPA                  (1)
+#define PARAM_UNIT_MMH2O                (2)
+#define PARAM_UNIT_PSI                  (3)
+#define PARAM_UNIT_COUNT                (4U)
+
+/* P2 面板显示小数位（0~2）：压力页和重量页都按它格式化。
+ * 小数位越多，面板主值（5 位）能表示的量程越小（kPa/psi/mmH2O 设 1~2 位时会钳在 99999）。 */
+#define PARAM_DECIMAL_MIN               (0)
+#define PARAM_DECIMAL_MAX               (2)
+#define PARAM_DECIMAL_DEFAULT           (PARAM_DECIMAL_MAX)
 
 /*-----------------------------------------type define------------------------------------------*/
 /**
-* @brief  产品参数（对应说明书 P1～P18）+ 三点标定数据
+* @brief  产品参数（P1、P2、P9～P15、P17）+ 零点与标定模型
 * @note   P8 是“保存参数”命令，不属于持久化数据，映射为 param_save()，故本结构体不含 P8。
+*         P4～P7（检测延迟、超载上下限、报警恢复）、P16（极限压力）与 P18（继电器极性）
+*         已随光耦输入、继电器输出和报警逻辑一并删除，参数编号保持原说明书编号不变，
+*         因此编号不连续。P1 是面板压力单位、P2 是面板显示小数位，
+*         两者都只影响显示，不影响内部 kPa 存储值与 485 寄存器。
 *         字段全部使用 int32_t，便于后续 UI 表达负值（如去皮）且 Flash 布局无填充字节。
 *         修改字段顺序/类型会改变掉电存储格式，必须同时递增 param.c 中的 PARAM_VERSION。
-*         param.c 会识别并迁移旧布局记录：
-*           v1（17 个参数、84 B）→ 标定字段清零，设备回到未标定状态；
-*           v2（v1 + 三点标定、108 B）→ 保留标定，仅 zero_offset 清零；
-*           v3（v2 + P98 零点、112 B）→ 保留标定与零点，曲面模型字段清零；
+*         只支持当前布局：magic/version/size 不符的记录视为无效，回落默认值并重写
+*         （开发阶段不保留旧布局迁移路径）。
 *         当前各参数的范围、步长与非法值校验尚未定义（说明书未给出），由 UI/业务层补齐。
-*         存储单位约定（业务层启用时确定，不改变结构布局，故未递增 PARAM_VERSION）：
-*           P5/P6 为 0.01 个工程单位（0.01 MPa 或 0.01 t），P16 恒为 0.01 MPa，
-*           P12 为千分比倍率（1000=1.0），P13 为 kg；阈值参数为 0 表示对应功能关闭。
-*         末尾 6 个标定字段由 P99 菜单写入，压力单位为 0.01 MPa；有效性由 sensor 层按
-*         “原始值单调 + 压力递增 + 跨度足够”推导，不单独存标志位（默认全 0 即无效）。
-*         zero_offset 由 P98 菜单写入（单位 0.01 MPa），sensor_read() 换算后整体减去；
-*         P99/P97/P96 新的标定完成时都会自动清零。P98 本身是动作项，不占用持久化字段编号。
-*         最后 7 个字段（cal_model_*、cal_p_*、cal_t_*、cal_c[][]）是多点/温度补偿曲面模型：
-*           - cal_model_m=0 或 cal_model_n=0 表示模型无效，压力换算回退三点分段线性；
+*         存储单位约定：P12 为千分比倍率（1000=1.0），P13 为 kg。
+*         zero_offset 是零点补偿（P3 手动输入 / P98 自动采集，单位 kPa），sensor_read() 换算后整体减去；
+*         P97/P96 新的标定完成时自动清零。P98 本身是动作项，不占用持久化字段编号。
+*         末尾 7 个字段（cal_model_*、cal_p_*、cal_t_*、cal_c[][]）是多点/温度补偿曲面模型：
+*           - cal_model_m=0 或 cal_model_n=0 表示模型无效，设备呈“未标定”状态；
 *           - 有效时 m∈[2,3]、n∈[1,3]，系数为 IEEE-754 float，按归一化坐标存储；
 *           - 由 P97 菜单（单温度）或 P96 经 app_cal 接口层（M×N 温度补偿）在设备端拟合；
-*             P99 只写三点数据，两种标定数据独立存放，互不清除；P96 与 P97 共用这组模型
-*             字段，后做的覆盖先做的。
-*         这些都改变掉电布局，PARAM_VERSION 已递增到 4。
+*             P96 与 P97 共用这组模型字段，后做的覆盖先做的。
+*         PARAM_VERSION 当前为 10（v10 删除三点标定数组 cal_raw[]/cal_pressure[]）。
 */
 typedef struct
 {
-    int32_t detect1_sensitivity;        /**< P1  检测 1 灵敏度（P9=0 时比例参数，阈值 = P1×0.0024 MPa；P9=1 时 kg） */
-    int32_t detect2_sensitivity;        /**< P2  检测 2 灵敏度 */
-    int32_t detect1_delay_s;            /**< P3  检测 1 延迟检测时间（秒） */
-    int32_t detect2_delay_s;            /**< P4  检测 2 延迟检测时间（秒） */
-    int32_t overload_upper;             /**< P5  超载压力上限，单位 0.01（P9=0 时 0.01 MPa，P9=1 时 0.01 t）；0=关闭 */
-    int32_t overload_lower;             /**< P6  超载压力下限，单位同上；0=关闭 */
-    int32_t alarm_auto_recover;         /**< P7  报警恢复：0=手动确认；1=自动恢复 */
+    int32_t pressure_unit;              /**< P1  面板压力单位：0=MPa 1=kPa 2=mmH2O 3=psi，只影响显示 */
+    int32_t decimal_point;              /**< P2  面板显示小数位 0~2（压力和重量页共用），只影响显示 */
     int32_t display_mode;               /**< P9  显示选择：0=压力 MPa；1=重量 t */
     int32_t cylinder_diameter_mm;       /**< P10 液压缸活塞直径（mm） */
     int32_t cylinder_count;             /**< P11 液压缸数量（支） */
@@ -90,18 +95,14 @@ typedef struct
     int32_t platform_weight;            /**< P13 去除货梯平台自身重量（kg） */
     int32_t reserved_p14;               /**< P14 系统保留参数 */
     int32_t reserved_p15;               /**< P15 系统保留参数 */
-    int32_t limit_pressure;             /**< P16 极限压力，单位 0.01 MPa（不随 P9 改变）；0=关闭 */
     int32_t filter_time;                /**< P17 过滤波动积分时间（单位 20 ms） */
-    int32_t relay_polarity;             /**< P18 继电器输出极性：0=常闭；1=常开 */
-    int32_t cal_raw[PARAM_CAL_POINTS];  /**< 三点标定 ADC 原始值（有符号 24 位补码扩展） */
-    int32_t cal_pressure[PARAM_CAL_POINTS]; /**< 三点标定压力，单位 0.01 MPa */
-    int32_t zero_offset;                /**< P98 零点（DIFF），0.01 MPa；sensor_read 换算后减去 */
+    int32_t zero_offset;                /**< P3/P98 零点补偿（DIFF），kPa；sensor_read 换算后减去 */
 
-    /* 多点/温度补偿曲面模型（v4 追加）。cal_model_m=0 表示无效，换算回退三点分段线性。 */
+    /* 多点/温度补偿曲面模型。cal_model_m=0 表示无效，设备呈“未标定”状态。 */
     int32_t cal_model_m;                /**< 压力阶数（系数个数）2~3；0=无曲面模型 */
     int32_t cal_model_n;                /**< 温度阶数（系数个数）1~3；0=无曲面模型 */
-    int32_t cal_p_center;               /**< 压力归一化中心，0.01 MPa */
-    int32_t cal_p_half;                 /**< 压力归一化半宽，0.01 MPa，>0 */
+    int32_t cal_p_center;               /**< 压力归一化中心，kPa */
+    int32_t cal_p_half;                 /**< 压力归一化半宽，kPa，>0 */
     int32_t cal_t_center;               /**< 温度归一化中心，0.1 ℃ */
     int32_t cal_t_half;                 /**< 温度归一化半宽，0.1 ℃，>0 */
     float   cal_c[3][3];                /**< 曲面系数 c[a][b]（IEEE-754，归一化坐标） */

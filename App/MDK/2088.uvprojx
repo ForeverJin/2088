@@ -314,7 +314,7 @@
           </ArmAdsMisc>
           <Cads>
             <interw>1</interw>
-            <Optim>1</Optim>
+            <Optim>4</Optim>
             <oTime>0</oTime>
             <SplitLS>0</SplitLS>
             <OneElfS>1</OneElfS>
@@ -337,7 +337,7 @@
             <v6WtE>0</v6WtE>
             <v6Rtti>0</v6Rtti>
             <VariousControls>
-              <MiscControls>--split_sections</MiscControls>
+              <MiscControls>--split_sections --diag_suppress=1</MiscControls>
               <Define></Define>
               <Undefine></Undefine>
               <IncludePath>..\..\Drivers\Lib\Include;..\..\Drivers\CMSIS\Core;..\..\Drivers\CMSIS\Device;..\Include;..\u8g2;..\..\rtthread-nano\rt-thread\include;..\..\segger-rtt\RTT;..\..\segger-rtt\Config</IncludePath>
@@ -410,11 +410,6 @@
               <FilePath>..\Source\interrupts.c</FilePath>
             </File>
             <File>
-              <FileName>bsp_gpio.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>..\Source\bsp_gpio.c</FilePath>
-            </File>
-            <File>
               <FileName>bsp_key.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Source\bsp_key.c</FilePath>
@@ -425,34 +420,44 @@
               <FilePath>..\Source\ht1620.c</FilePath>
             </File>
             <File>
+              <FileName>gx1832.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\gx1832.c</FilePath>
+            </File>
+            <File>
+              <FileName>bsp_rs485.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\bsp_rs485.c</FilePath>
+            </File>
+<File>
               <FileName>display_lcm59020.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Source\display_lcm59020.c</FilePath>
             </File>
-            <File>
+<File>
               <FileName>display_st7567.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Source\display_st7567.c</FilePath>
             </File>
-            <File>
+<File>
               <FileName>display.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Source\display.c</FilePath>
             </File>
-            <File>
-              <FileName>cs1237.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>..\Source\cs1237.c</FilePath>
-            </File>
-            <File>
+<File>
               <FileName>sensor.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Source\sensor.c</FilePath>
             </File>
-            <File>
-              <FileName>sensor_cs1237.c</FileName>
+<File>
+              <FileName>jhm1400.c</FileName>
               <FileType>1</FileType>
-              <FilePath>..\Source\sensor_cs1237.c</FilePath>
+              <FilePath>..\Source\jhm1400.c</FilePath>
+            </File>
+            <File>
+              <FileName>sensor_jhm1400.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\sensor_jhm1400.c</FilePath>
             </File>
             <File>
               <FileName>sensor_cal.c</FileName>
@@ -475,14 +480,14 @@
               <FilePath>..\Source\app_menu.c</FilePath>
             </File>
             <File>
+              <FileName>app_menu_view.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\app_menu_view.c</FilePath>
+            </File>
+            <File>
               <FileName>app_measure.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Source\app_measure.c</FilePath>
-            </File>
-            <File>
-              <FileName>app_alarm.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>..\Source\app_alarm.c</FilePath>
             </File>
             <File>
               <FileName>app_log.c</FileName>
@@ -494,9 +499,14 @@
               <FileType>1</FileType>
               <FilePath>..\Source\app_cal.c</FilePath>
             </File>
+            <File>
+              <FileName>app_modbus.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Source\app_modbus.c</FilePath>
+            </File>
           </Files>
         </Group>
-        <Group>
+<Group>
           <GroupName>u8g2</GroupName>
           <Files>
             <File>
@@ -596,7 +606,7 @@
             </File>
           </Files>
         </Group>
-        <Group>
+<Group>
           <GroupName>STDLib</GroupName>
           <Files>
             <File>

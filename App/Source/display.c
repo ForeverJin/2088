@@ -248,6 +248,21 @@ void display_set_backlight(bool on)
 }
 
 /**
+* @brief  显示一屏完整界面（菜单/测量）
+* @param  screen 界面内容
+* @retval 无
+* @note   后端内部负责刷屏；后端未实现 show_screen 时为空操作。
+*/
+void display_screen_show(const display_screen_t *screen)
+{
+    if ((s_display_ops != RT_NULL) && (s_display_ops->show_screen != RT_NULL) &&
+        (screen != RT_NULL))
+    {
+        s_display_ops->show_screen(screen);
+    }
+}
+
+/**
 * @brief  通用上板自检图
 * @retval 无
 */

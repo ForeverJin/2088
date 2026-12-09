@@ -17,3 +17,9 @@ App/MDK/2088.uvprojx
 App/MDK/rebuild_log.txt
 App/MDK/2088.uvoptx
 App/MDK/2088.uvprojx
+
+# 本地工具缓存
+tools/__pycache__/
+
+# App/MDK/ 下残留的 rtconfig.h 副本，不参与编译（配置以 App/Include/rtconfig.h 为准）
+App/MDK/rtconfig.h

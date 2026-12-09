@@ -8,7 +8,10 @@
 // <h>基本配置
 // <o>线程优先级最大值 <8-256>
 //  <i>默认: 32
-#define RT_THREAD_PRIORITY_MAX  32
+//  <i>本工程只用到 6 级（main=2，menu=3，measure=4，modbus=5，idle=7），
+//  <i>取 8 可把 rt_thread_priority_table 从 256 B 降到 64 B。
+//  <i>注意：main 线程优先级由内核按 RT_THREAD_PRIORITY_MAX/3 自动计算。
+#define RT_THREAD_PRIORITY_MAX  8
 // <o>OS tick 频率（每秒）
 //  <i>默认: 1000   (1ms)
 #define RT_TICK_PER_SECOND  1000
@@ -31,9 +34,8 @@
 
 // <h>项目功能开关
 // <c1>多点/温度补偿标定（曲面拟合）
-// <i>0：三点分段线性（默认，行为与旧版一致）
-// <i>1：启用 sensor_cal 曲面模型与 P96/P97 标定；模型无效时回退三点，
-// <i>   n>1 的模型在温度失效时按标定温度范围的中心换算（不回退三点）
+// <i>固定为 1：压力换算只走 sensor_cal 曲面模型与 P96/P97 标定入口；
+// <i>   三点标定（P99）与三点分段线性换算已删除，0 会触发 sensor.h 的 #error。
 #define DPS_USING_SENSOR_FIT          1
 // </c>
 // <c1>标定算法自检（需要 DPS_USING_SENSOR_FIT=1）
@@ -41,38 +43,70 @@
 // <i>注意：需要同时把 DPS_USING_LOG 设为 0（6 KB SRAM 不够两者并存）
 #define DPS_USING_CAL_SELFTEST        0
 // </c>
-// <c1>显示方案：LCM59020 段码 LCD（HT1620 三线，第一版硬件）
-// <i>EIDE 的两个 Target 用 -D 覆盖本项；没有外部定义时默认 LCM59020
-#ifndef DPS_DISPLAY_LCM59020
-#define DPS_DISPLAY_LCM59020          1
+// <c1>压力 ADC 方案：JHM1400F（硬件 SPI1，唯一后端）
+// <i>引脚固定为 PA4=CSB / PA5=SCK / PA6=MISO / PA7=MOSI（见 dps_board.h）
+#ifndef DPS_SENSOR_JHM1400F
+#define DPS_SENSOR_JHM1400F           1
 #endif
 // </c>
-// <c1>显示方案：ZKYD-COG12864B-035 图形 LCD（ST7567 4-SPI + 硬件 SPI2 + u8g2，第二版）
-// <i>第二版引脚在 dps_board.h 中仍是占位，待原理图确认；与上一项必须且只能选一个
-#ifndef DPS_DISPLAY_ST7567
-#define DPS_DISPLAY_ST7567            0
+// <c1>JHM1400F 输出模式（仅 DPS_SENSOR_JHM1400F=1 时有效）
+// <i>0：0xAD 原始电桥值（默认，进入本工程 P97/P96 标定）
+// <i>1：0xAC 芯片 OTP 校准值（20 位 %FS，需先用久好软件完成 OTP 校准）
+#ifndef DPS_JHM1400_USE_CAL
+#define DPS_JHM1400_USE_CAL           0
 #endif
 // </c>
+// <o>显示面板（编译期只编一块屏；display.h 据此导出 DISPLAY_DEFAULT_OPS）
+// <i>0 = LCM59020 段码 LCD（HT1620 四线，当前硬件；引脚见 dps_board.h 的“段码屏”一节，
+// <i>    D6~D8 已接线，但通用显示字段仍按 D1~D5 五位）
+// <i>1 = ST7567 128×64 点阵屏（ZKYD-COG12864B-035 + u8g2；可编译链接，但 dps_board.h 的
+// <i>    DPS_ST7567_* 引脚是占位值，上板前必须按点阵屏原理图核对）
+// <i>EIDE 用工具栏的目标按钮切换：Target 2088 = 0，2088_ST7567 = 1（-D 覆盖本项）；Keil 直接改这里
+// <0=>LCM59020 段码屏 <1=>ST7567 点阵屏
+#ifndef DPS_DISPLAY_PANEL
+#define DPS_DISPLAY_PANEL            (0)
+#endif
+/* 派生宏由选择器推出，不接受命令行 -D 覆盖（例如 EIDE 工程里残留的旧
+ * -DDPS_DISPLAY_LCM59020=1）：先 #undef 再定义，宏未定义时 #undef 无副作用 */
+#undef DPS_DISPLAY_LCM59020
+#define DPS_DISPLAY_LCM59020         (DPS_DISPLAY_PANEL == 0)
+#undef DPS_DISPLAY_ST7567
+#define DPS_DISPLAY_ST7567           (DPS_DISPLAY_PANEL == 1)
 // <c1>显示自检
-// <i>1：main() 启动时通过通用 display API 显示 12345678 + 全部图标/单位/半量程刻度
+// <i>1：main() 启动时通过通用 display API 按后端位数显示 1..N + 全部图标/单位/半量程刻度
 #define DPS_DISPLAY_SELFTEST          0
+// </c>
+// <c1>RS485 / Modbus RTU 从站（app_modbus.c）
+// <i>1：编译 485 线程、Modbus 引擎与 485 标定前端（需要 DPS_USING_SENSOR_FIT=1）
+// <i>0：整体剔除（bsp_rs485 的 UART2 驱动仍保留，只是没人用）
+// <i>从站地址/波特率复用 P14/P15：P14=地址 1~247，P15=0:9600 1:19200 2:38400 3:115200（8N1）
+#define DPS_USING_RS485               1
+// </c>
+// <c1>Modbus 协议引擎自检
+// <i>1：启动时向 app_modbus_handle() 灌合成帧，检查读写/异常/广播/坏 CRC，结果打印到 RTT
+// <i>注意：需要同时把 DPS_USING_LOG 设为 0（自检构建的 main 栈 640 B，避免与日志服务争 SRAM），
+// <i>      app_modbus.c 对 SELFTEST=1 && LOG=1 有 #error 保护
+#define DPS_MODBUS_SELFTEST           0
 // </c>
 // </h>
 
 // <o>main 线程栈大小 <1-4086>
 //  <i>默认: 512
 //  <i>main 会调用 bsp_key_init/app_menu_init/param_init；链接器 callgraph 实测
-//  <i>最深调用链 260 B，加中断栈帧与上下文保存的 64 B，取 384 B 留余量。
+//  <i>最深调用链 284 B，加中断栈帧与上下文保存的 64 B，取 384 B 留余量。
 //  <i>开启标定自检时调用链含软浮点：main → sensor_cal_selftest → sensor_cal_fit_auto
 //  <i>→ cal_fit_stage1 实测 788 B，加 64 B 后取 896 B（原来的 512 B 不够，会覆盖栈下方的内存）。
+//  <i>开启 Modbus 自检时 main → app_modbus_init → app_modbus_selftest → … 实测 540 B，取 640 B。
 #if DPS_USING_CAL_SELFTEST
 #define RT_MAIN_THREAD_STACK_SIZE     896
+#elif defined(DPS_MODBUS_SELFTEST) && (DPS_MODBUS_SELFTEST != 0)
+#define RT_MAIN_THREAD_STACK_SIZE     640
 #else
 #define RT_MAIN_THREAD_STACK_SIZE     384
 #endif
 
-// <o>idle 线程栈大小（RT-Thread线程，非中断栈；当前idle钩子仅喂IWDG，192够用）
-#define IDLE_THREAD_STACK_SIZE        192
+// <o>idle 线程栈大小（RT-Thread线程，非中断栈；当前idle钩子仅喂IWDG，128 与上游单核默认一致）
+#define IDLE_THREAD_STACK_SIZE        128
 
 // </h>
 
@@ -110,24 +144,25 @@
 // </e>
 
 // <h>IPC(线程间通信)配置
-// <i>已启用；ipc.c 已登记到 uvprojx 与 eide.yml 的 RT-Thread 分组。
-// <i>无 heap，只能用静态对象：rt_sem_init/rt_mutex_init/rt_event_init/rt_mb_init/rt_mq_init，
-// <i>不能用对应的 *_create/*_delete（整段被 RT_USING_HEAP 包住）。
-// <i>不用哪类就注释掉，可省 Flash；ENABLE 后需重新编译。
+// <i>当前活动代码只用互斥量（param.c 的落盘锁）；信号量/邮箱/消息队列没有任何调用。
+// <i>关闭它们可把内核对象表 _object_container 从 6 项降到 3 项（96 B→48 B），
+// <i>同时省掉 ipc.c 里对应的 Flash。以后恢复 cs1237.c 等用到信号量的模块时要重新打开。
+// <i>无 heap，只能用静态对象：rt_mutex_init；不能用 rt_mutex_create/delete。
 // <c1>使用信号量
-#define RT_USING_SEMAPHORE
+//#define RT_USING_SEMAPHORE
 // </c>
 // <c1>使用互斥量
 #define RT_USING_MUTEX
 // </c>
 // <c1>使用事件
-#define RT_USING_EVENT
+// <i>本工程不使用事件（只用互斥量）；关闭后每个 TCB 少 8 B（6 KB SRAM 很紧）
+//#define RT_USING_EVENT
 // </c>
 // <c1>使用邮箱
-#define RT_USING_MAILBOX
+//#define RT_USING_MAILBOX
 // </c>
 // <c1>使用消息队列
-#define RT_USING_MESSAGEQUEUE
+//#define RT_USING_MESSAGEQUEUE
 // </c>
 // </h>
 
@@ -157,9 +192,10 @@
 // <i>0：RTT整体编译剔除，无任何控制台输出，镜像最小
 #define DPS_USING_RTT             1
 // </c>
-// <c1>日志线程（app_log.c）
-// <i>1：编译日志线程，每秒向RTT通道0打印一行状态；还要求 DPS_USING_RTT=1 才会真正创建线程
-// <i>0：日志线程整体剔除（模块退化为空实现，不占栈）
+// <c1>日志服务（app_log.c）
+// <i>1：编译日志服务，菜单线程每轮调用，每 1 s 向 RTT 通道 0 打印一行状态；
+// <i>   还要求 DPS_USING_RTT=1 才真正轮询/打印
+// <i>0：日志服务整体剔除（静态缓冲、命令解析、状态行都不编译，不占 RAM/Flash）
 // <i>运行期可用RTT下行命令 "log on"/"log off" 开关
 #define DPS_USING_LOG             1
 // </c>

@@ -25,6 +25,8 @@
 #include <rthw.h>
 #include "cs1237.h"
 
+#if DPS_SENSOR_CS1237
+
 /*-------------------------------------------variables------------------------------------------*/
 #if CS1237_USING_DOUT_EXTI
 static struct rt_semaphore s_ready_sem;     /* 一次“转换完成”对应一个令牌 */
@@ -267,3 +269,5 @@ int32_t cs1237_read_raw(int32_t *raw, uint32_t timeout_ms)
 
     return CS1237_OK;
 }
+
+#endif /* DPS_SENSOR_CS1237 */

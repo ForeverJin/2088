@@ -2,7 +2,8 @@
 /**
 * @file               app_measure.c
 * @author             2088 Project
-* @brief              测量处理层实现：一阶低通滤波、压力/重量换算、灵敏度换算。
+* @brief              测量处理层实现：一阶低通滤波、压力/重量换算、P1 显示单位与 P2 小数位换算。
+*                     内部压力统一 kPa；P1/P2 只在输出显示值时起作用。
 *
 **************************************************************************************************
 * @attention
@@ -31,17 +32,39 @@
 #define MEASURE_P17_MAX                 (999L)      /* 与菜单上限一致，防止时间常数溢出 */
 #define MEASURE_P17_UNIT_MS             (20L)       /* 说明书：P17 单位为 20 ms */
 
+/*-----------------------------------------type define------------------------------------------*/
+/**
+* @brief  P1 单位换算系数（0 位小数时的整数倍率）
+* @note   value = pressure × mul / div × 10^P2（四舍五入）。pressure 的单位是 kPa，
+*         因此 div/mul 就是“一个 kPa 等于多少个该单位”；P2 是面板小数位（0~2），
+*         小数位越多，面板主值（5 位）能表示的量程越小。
+*/
+typedef struct
+{
+    int32_t mul;
+    int32_t div;
+} measure_unit_factor_t;
+
 /*-------------------------------------------variables------------------------------------------*/
-static int32_t s_filter_q16 = 0;                    /* 滤波状态（Q16，单位 0.01 MPa） */
+static const measure_unit_factor_t s_unit_factors[PARAM_UNIT_COUNT] =
+{
+    { 1,        1000 },     /* 0 MPa：整数 MPa = pressure / 1000 */
+    { 1,        1 },        /* 1 kPa：pressure 本身 */
+    { 1019716,  10000 },    /* 2 mmH2O：×101.9716，超过 99999 后钳位 */
+    { 1450377,  10000000 }, /* 3 psi：×0.1450377，满量程 14502 */
+};
+
+static int32_t s_filter_q16 = 0;                    /* 滤波状态（Q16，单位 kPa） */
 static bool    s_filter_valid = false;              /* 是否已建立滤波状态 */
-static app_measure_t s_last_measure;                /* 最近一次处理结果（供日志线程读取） */
+static app_measure_t s_last_measure;                /* 最近一次处理结果（供日志服务读取） */
+static volatile int32_t s_last_weight = 0;          /* 最近一次重量（0.01 t，与 P9 无关） */
 
 /*-------------------------------------------functions------------------------------------------*/
 /**
 * @brief  发布处理结果快照
 * @param  result 本次结果
 * @retval 无
-* @note   关中断整体拷贝，避免日志线程读到半新半旧的字段；临界区内只有一次结构体赋值。
+* @note   关中断整体拷贝，避免日志服务读到半新半旧的字段；临界区内只有一次结构体赋值。
 */
 static void measure_publish(const app_measure_t *result)
 {
@@ -120,6 +143,7 @@ static void measure_fill_invalid(app_measure_t *out, bool saturated)
     out->decimals = (uint8_t)APP_MEASURE_DECIMALS;
     out->valid = false;
     out->saturated = saturated;
+    s_last_weight = 0;
 }
 
 /**
@@ -138,6 +162,146 @@ void app_measure_mark_invalid(app_measure_t *out)
     app_measure_reset();
     measure_fill_invalid(out, false);
     measure_publish(out);
+}
+
+/**
+* @brief  按 P2 小数位缩放并钳位一个内部量（允许负值）
+* @param  value        待显示值（压力 kPa / 重量 0.01 t）
+* @param  mul          单位换算倍率（0 位小数时）
+* @param  div          单位换算除数
+* @param  decimals     P2 面板小数位（0~2，越界夹紧）
+* @param  out_decimals 输出：实际小数位
+* @retval int32_t      换算后的整数值；绝对值超过面板主值 5 位范围时钳到 ±99999
+* @note   公式 value = round(value_centi × mul / div × 10^decimals)，负数按绝对值四舍五入。
+*         小数位越多量程越小：kPa/psi/mmH2O 设 1~2 位时满量程会钳在 99999。
+*/
+static int32_t measure_scale_value(int32_t value, int32_t mul, int32_t div,
+                                   int32_t decimals, uint8_t *out_decimals)
+{
+    static const int32_t s_pow10[PARAM_DECIMAL_MAX + 1] = { 1, 10, 100 };
+    int32_t d;
+    int64_t scaled;
+    int64_t magnitude;
+
+    d = decimals;
+    if (d < PARAM_DECIMAL_MIN)
+    {
+        d = PARAM_DECIMAL_MIN;
+    }
+    if (d > PARAM_DECIMAL_MAX)
+    {
+        d = PARAM_DECIMAL_MAX;
+    }
+
+    *out_decimals = (uint8_t)d;
+
+    scaled = (int64_t)value * mul * s_pow10[d];
+    magnitude = (scaled >= 0) ? scaled : -scaled;
+    magnitude = (magnitude + (div / 2)) / div;
+    scaled = (value < 0) ? -magnitude : magnitude;
+
+    if (scaled > APP_MEASURE_UNIT_VALUE_MAX)
+    {
+        scaled = APP_MEASURE_UNIT_VALUE_MAX;
+    }
+    if (scaled < -APP_MEASURE_UNIT_VALUE_MAX)
+    {
+        scaled = -APP_MEASURE_UNIT_VALUE_MAX;
+    }
+
+    return (int32_t)scaled;
+}
+
+/**
+* @brief  measure_scale_value() 的逆运算：显示值 → 内部压力（kPa）
+* @param  value    显示整数（允许负值）
+* @param  mul      单位换算倍率（0 位小数时）
+* @param  div      单位换算除数
+* @param  decimals P2 面板小数位（0~2，越界夹紧）
+* @retval int32_t  压力，kPa；结果钳位到 ±SENSOR_PRESSURE_MAX
+*/
+static int32_t measure_unscale_value(int32_t value, int32_t mul, int32_t div, int32_t decimals)
+{
+    static const int32_t s_pow10[PARAM_DECIMAL_MAX + 1] = { 1, 10, 100 };
+    int32_t d;
+    int64_t denominator;
+    int64_t scaled;
+    int64_t magnitude;
+
+    d = decimals;
+    if (d < PARAM_DECIMAL_MIN)
+    {
+        d = PARAM_DECIMAL_MIN;
+    }
+    if (d > PARAM_DECIMAL_MAX)
+    {
+        d = PARAM_DECIMAL_MAX;
+    }
+
+    denominator = (int64_t)mul * s_pow10[d];
+    scaled = (int64_t)value * div;
+    magnitude = (scaled >= 0) ? scaled : -scaled;
+    magnitude = (magnitude + (denominator / 2)) / denominator;
+    scaled = (value < 0) ? -magnitude : magnitude;
+
+    if (scaled > SENSOR_PRESSURE_MAX)
+    {
+        scaled = SENSOR_PRESSURE_MAX;
+    }
+    if (scaled < -SENSOR_PRESSURE_MAX)
+    {
+        scaled = -SENSOR_PRESSURE_MAX;
+    }
+
+    return (int32_t)scaled;
+}
+
+/**
+* @brief  取 P1 单位对应的换算系数
+* @param  unit P1 单位代码（越界回落 MPa）
+* @retval 换算系数
+*/
+static const measure_unit_factor_t *measure_unit_factor(int32_t unit)
+{
+    if ((unit < 0) || (unit >= (int32_t)PARAM_UNIT_COUNT))
+    {
+        unit = PARAM_UNIT_MPA;
+    }
+
+    return &s_unit_factors[unit];
+}
+
+/**
+* @brief  把内部压力（kPa）换算成 P1 单位、P2 小数位的显示值
+* @param  pressure 压力，kPa（允许负值，供 P3 手动补偿使用）
+* @param  unit     P1 单位代码（PARAM_UNIT_*）
+* @param  decimals P2 面板小数位（0~2）
+* @param  out_decimals 输出：实际小数位
+* @retval int32_t  换算后的整数值；绝对值超过 99999 时钳位
+* @note   非法单位代码回落到 MPa，保证旧 Flash 数据或越界写入不会显示乱码。
+*/
+int32_t app_measure_pressure_to_display(int32_t pressure, int32_t unit, int32_t decimals,
+                                        uint8_t *out_decimals)
+{
+    const measure_unit_factor_t *factor = measure_unit_factor(unit);
+    uint8_t dummy;
+
+    return measure_scale_value(pressure, factor->mul, factor->div, decimals,
+                               (out_decimals != RT_NULL) ? out_decimals : &dummy);
+}
+
+/**
+* @brief  把 P1 单位、P2 小数位的显示值换算回内部压力（kPa）
+* @param  value    显示整数（允许负值）
+* @param  unit     P1 单位代码（PARAM_UNIT_*）
+* @param  decimals P2 面板小数位（0~2）
+* @retval int32_t  压力，kPa；结果钳位到 ±SENSOR_PRESSURE_MAX
+*/
+int32_t app_measure_display_to_pressure(int32_t value, int32_t unit, int32_t decimals)
+{
+    const measure_unit_factor_t *factor = measure_unit_factor(unit);
+
+    return measure_unscale_value(value, factor->mul, factor->div, decimals);
 }
 
 /**
@@ -210,14 +374,21 @@ void app_measure_update(const sensor_value_t *sample, const dps_param_t *param, 
 
     if (param->display_mode == 1)
     {
-        out->value = app_measure_pressure_to_weight(out->pressure, param);
+        /* 重量：P2 同样决定面板小数位（内部仍是 0.01 t） */
+        out->value = measure_scale_value(app_measure_pressure_to_weight(out->pressure, param),
+                                         1, 100, param->decimal_point, &out->decimals);
     }
     else
     {
-        out->value = out->pressure;
+        /* P1/P2 只影响这里的显示值；out->pressure 始终是 kPa，日志/485 在各自模块换算 */
+        out->value = app_measure_pressure_to_display(out->pressure, param->pressure_unit,
+                                                     param->decimal_point, &out->decimals);
     }
 
-    out->decimals = (uint8_t)APP_MEASURE_DECIMALS;
+    /* 重量快照与 P9 无关：日志行和 485 寄存器都要“当前重量”，
+     * 在这里算好，避免日志服务/485 线程再跑一遍 int64 除法。 */
+    s_last_weight = app_measure_pressure_to_weight(out->pressure, param);
+
     out->valid = true;
     out->saturated = sample->saturated;
     out->raw = sample->raw;
@@ -226,38 +397,18 @@ void app_measure_update(const sensor_value_t *sample, const dps_param_t *param, 
 }
 
 /**
-* @brief  灵敏度换算为当前工程量阈值
-* @param  sens  P1 或 P2
-* @param  param 参数工作副本
-* @retval int32_t 阈值；≤0 表示通道关闭
-* @note   压力模式：sens × 0.0024 MPa，即 ×24/100，向上取整到 0.01 MPa；
-*         重量模式：sens（kg）→ 0.01 t，向上取整。
-*         取整保证只要 P1/P2 非 0，通道就一定启用（最小 0.01 MPa / 10 kg）。
+* @brief  取最近一次重量（与 P9 无关）
+* @retval int32_t 重量，0.01 t；未标定/未配置时 0
+* @note   由测量线程在 app_measure_update() 里更新，32 位读写原子，任意线程可读。
 */
-int32_t app_measure_sensitivity(int32_t sens, const dps_param_t *param)
+int32_t app_measure_last_weight(void)
 {
-    int32_t threshold;
-
-    if (sens <= 0)
-    {
-        return 0;
-    }
-
-    if (param->display_mode == 1)
-    {
-        threshold = (int32_t)(((int64_t)sens + 9) / 10);
-    }
-    else
-    {
-        threshold = (int32_t)(((int64_t)sens * 24 + 99) / 100);
-    }
-
-    return (threshold > 0) ? threshold : 0;
+    return s_last_weight;
 }
 
 /**
 * @brief  压力换算为重量
-* @param  pressure 压力，0.01 MPa
+* @param  pressure 压力，kPa
 * @param  param    参数工作副本
 * @retval int32_t  重量，0.01 t；未配置或结果为负时 0
 */
@@ -295,9 +446,9 @@ int32_t app_measure_pressure_to_weight(int32_t pressure, const dps_param_t *para
 
     weight_001t = weight_kg / 10;
 
-    if (weight_001t > APP_MEASURE_VALUE_MAX)
+    if (weight_001t > APP_MEASURE_WEIGHT_MAX)
     {
-        weight_001t = APP_MEASURE_VALUE_MAX;
+        weight_001t = APP_MEASURE_WEIGHT_MAX;
     }
 
     return (int32_t)weight_001t;

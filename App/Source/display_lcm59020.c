@@ -2,19 +2,26 @@
 /**
 * @file               display_lcm59020.c
 * @author             2088 Project
-* @brief              第一版显示后端：LCM59020 段码 LCD（HT1620）实现。
+* @brief              屏幕 A 显示后端：LCM59020 段码 LCD（HT1620）实现。
 *
 *                     本层只处理“面板语义”：段码表、数码管字符、单位/图标/刻度到 S/X 段的
-*                     映射；CS/WR/DATA 时序和显示 RAM 写入由 ht1620.c 负责。
+*                     映射，以及整屏界面的段码排版（lcm59020_show_screen：从屏幕无关的
+*                     display_screen_t 里按版面类型取主值或短标记排到 D1~D5）；CS/WR/RD/DATA 时序和显示 RAM 写入由 ht1620.c 负责。
 *
-*                     段码表来自 ../DOC/LCM59020_段码排布说明.md 第 6 节：
-*                     地址 = SEG 线号，bit0~bit3 = 模组 COM1~COM4。
-*                     大号 D1~D5 与 小号 D6~D8 的 A~D 在 COM 上的顺序不同，表内已逐点写明。
+*                     段表按显示板 2088GTTRS485-1（2026-12-07 修订）建立：
+*                       U4 SEG0~SEG27  -> U2 PIN5~PIN32（玻璃 SEG1~SEG28，连续直连）
+*                       U4 SEG28~SEG31 -> 悬空
+*                     即玻璃 SEGn 用芯片 SEG(n-1)，SEG9 不再断档。
+*                     数组索引直接写 HT1620 SEG 号（0~27），bit0~bit3 = COM0~COM3。
+*
+*                     玻璃 32 脚全部接线：D1~D8（5 大 + 3 小）、S1~S34、X1~X21 均可用；
+*                     通用显示字段只用 D1~D5（LCM59020_TEXT_DIGITS），D6~D8 由面板级
+*                     接口 lcm59020_show_char()/lcm59020_set_bit() 直接访问。
 *
 * @attention
-* 资料冲突：模组说明写 CS 高有效、RC 256K 时钟；HT1620 手册为 CS 低有效、32.768kHz 晶振。
-* 底层按 HT1620 手册实现；若实物 CS 经反相器，改 ht1620.c 的 HT1620_CS_ACTIVE_HIGH。
-* COM1~COM4 按顺序对应 HT1620 COM0~COM3，上板整行错位时先核对接线再调段表。
+* 新板 U4 = HT1620（CS# 低有效、四线含 RD#、1/3 Bias + 4 COM），不再是 TM1622B；
+* 时序与命令见 ht1620.c。COM1~COM4 按顺序对应 HT1620 COM0~COM3，上板整行错位时
+* 先核对接线再调段表。
 *
 **************************************************************************************************
 * @attention
@@ -31,16 +38,9 @@
 #include <string.h>
 #include "display_lcm59020.h"
 #include "ht1620.h"
+#include "dps_board.h"
 
 /*-------------------------------------------defines--------------------------------------------*/
-/* 七段位序：bit0=A ... bit6=G */
-#define LCD_CH_A                        (1U << 0)
-#define LCD_CH_B                        (1U << 1)
-#define LCD_CH_C                        (1U << 2)
-#define LCD_CH_D                        (1U << 3)
-#define LCD_CH_E                        (1U << 4)
-#define LCD_CH_F                        (1U << 5)
-#define LCD_CH_G                        (1U << 6)
 
 /*-----------------------------------------type define------------------------------------------*/
 /**
@@ -55,32 +55,34 @@ typedef struct
 #define LCD_BIT(seg, com)               { (uint8_t)(seg), (uint8_t)(com) }
 
 /*-------------------------------------------variables------------------------------------------*/
-/* 影子 RAM：索引=SEG 地址，bit0~bit3=COM1~COM4 */
+/* 影子 RAM：索引 = HT1620 SEG 号（0~31），bit0~bit3 = COM0~COM3 */
 static uint8_t s_lcd_ram[LCM59020_SEG_COUNT];
 
 /**
 * 数码管段表：行=D1~D8，列=A~G。
-* D1~D5：A/B/C/D = COM1~COM4；E=COM3、F=COM1、G=COM2。
-* D6~D8：A/B/C/D = COM4~COM1（反序）；E=COM1、F=COM3、G=COM2。
+* 索引为 HT1620 SEG 号，来自原理图接线 + LCD 说明第 6 节 PIN 表：
+*   D1: PIN22/23 -> 芯片 SEG17/18；D2: PIN20/21 -> SEG15/16；……
+*   D6~D8 在 U2 PIN5~PIN10（芯片 SEG0~SEG5），A~D 段的 COM 顺序与 D1~D5 相反，
+*   以真值表为准（例：D6 的 A 段在玻璃 SEG2/COM4，即芯片 SEG1/com3）。
 */
 static const lcm59020_bit_t s_digit_map[][7] =
 {
-    /* D1 */ { LCD_BIT(14, 0), LCD_BIT(14, 1), LCD_BIT(14, 2), LCD_BIT(14, 3),
-               LCD_BIT(13, 2), LCD_BIT(13, 0), LCD_BIT(13, 1) },
-    /* D2 */ { LCD_BIT(16, 0), LCD_BIT(16, 1), LCD_BIT(16, 2), LCD_BIT(16, 3),
-               LCD_BIT(15, 2), LCD_BIT(15, 0), LCD_BIT(15, 1) },
-    /* D3 */ { LCD_BIT(18, 0), LCD_BIT(18, 1), LCD_BIT(18, 2), LCD_BIT(18, 3),
-               LCD_BIT(17, 2), LCD_BIT(17, 0), LCD_BIT(17, 1) },
-    /* D4 */ { LCD_BIT(20, 0), LCD_BIT(20, 1), LCD_BIT(20, 2), LCD_BIT(20, 3),
-               LCD_BIT(19, 2), LCD_BIT(19, 0), LCD_BIT(19, 1) },
-    /* D5 */ { LCD_BIT(22, 0), LCD_BIT(22, 1), LCD_BIT(22, 2), LCD_BIT(22, 3),
-               LCD_BIT(21, 2), LCD_BIT(21, 0), LCD_BIT(21, 1) },
-    /* D6 */ { LCD_BIT(30, 3), LCD_BIT(30, 2), LCD_BIT(30, 1), LCD_BIT(30, 0),
-               LCD_BIT(31, 0), LCD_BIT(31, 2), LCD_BIT(31, 1) },
-    /* D7 */ { LCD_BIT(28, 3), LCD_BIT(28, 2), LCD_BIT(28, 1), LCD_BIT(28, 0),
-               LCD_BIT(29, 0), LCD_BIT(29, 2), LCD_BIT(29, 1) },
-    /* D8 */ { LCD_BIT(26, 3), LCD_BIT(26, 2), LCD_BIT(26, 1), LCD_BIT(26, 0),
-               LCD_BIT(27, 0), LCD_BIT(27, 2), LCD_BIT(27, 1) },
+    /* D1 */ { LCD_BIT(17, 0), LCD_BIT(17, 1), LCD_BIT(17, 2), LCD_BIT(17, 3),
+               LCD_BIT(18, 2), LCD_BIT(18, 0), LCD_BIT(18, 1) },
+    /* D2 */ { LCD_BIT(15, 0), LCD_BIT(15, 1), LCD_BIT(15, 2), LCD_BIT(15, 3),
+               LCD_BIT(16, 2), LCD_BIT(16, 0), LCD_BIT(16, 1) },
+    /* D3 */ { LCD_BIT(13, 0), LCD_BIT(13, 1), LCD_BIT(13, 2), LCD_BIT(13, 3),
+               LCD_BIT(14, 2), LCD_BIT(14, 0), LCD_BIT(14, 1) },
+    /* D4 */ { LCD_BIT(11, 0), LCD_BIT(11, 1), LCD_BIT(11, 2), LCD_BIT(11, 3),
+               LCD_BIT(12, 2), LCD_BIT(12, 0), LCD_BIT(12, 1) },
+    /* D5 */ { LCD_BIT(9, 0),  LCD_BIT(9, 1),  LCD_BIT(9, 2),  LCD_BIT(9, 3),
+               LCD_BIT(10, 2), LCD_BIT(10, 0), LCD_BIT(10, 1) },
+    /* D6 */ { LCD_BIT(1, 3),  LCD_BIT(1, 2),  LCD_BIT(1, 1),  LCD_BIT(1, 0),
+               LCD_BIT(0, 0),  LCD_BIT(0, 2),  LCD_BIT(0, 1) },
+    /* D7 */ { LCD_BIT(3, 3),  LCD_BIT(3, 2),  LCD_BIT(3, 1),  LCD_BIT(3, 0),
+               LCD_BIT(2, 0),  LCD_BIT(2, 2),  LCD_BIT(2, 1) },
+    /* D8 */ { LCD_BIT(5, 3),  LCD_BIT(5, 2),  LCD_BIT(5, 1),  LCD_BIT(5, 0),
+               LCD_BIT(4, 0),  LCD_BIT(4, 2),  LCD_BIT(4, 1) },
 };
 
 /* 行数必须与 LCM59020_DIGIT_COUNT 一致，漏填时编译失败（而不是静默补 0） */
@@ -89,38 +91,40 @@ typedef char lcm59020_digit_map_size_check[
 
 /**
 * 特殊符号表：顺序必须与 lcm59020_symbol_t 一致（X1~X21，S1~S34）。
-* 每一行对应排布说明第 6 节表格中的一个 (SEG, COM) 单元。
+* 索引为 HT1620 SEG 号（0~27），每个单元来自 LCD 说明第 6 节对应 PIN 的内容：
+*   例：X1 在 PIN30 COM3 -> 芯片 SEG25 的 bit2；S25 在 PIN11 COM1 -> SEG6 的 bit0；
+*       S23 在 PIN5 COM4 -> SEG0 的 bit3。
 */
 static const lcm59020_bit_t s_symbol_map[] =
 {
-    /* X1  */ LCD_BIT(6, 2),   /* X2  */ LCD_BIT(6, 3),
-    /* X3  */ LCD_BIT(7, 3),   /* X4  */ LCD_BIT(7, 2),
-    /* X5  */ LCD_BIT(7, 1),   /* X6  */ LCD_BIT(7, 0),
-    /* X7  */ LCD_BIT(8, 0),   /* X8  */ LCD_BIT(8, 1),
-    /* X9  */ LCD_BIT(8, 2),   /* X10 */ LCD_BIT(8, 3),
-    /* X11 */ LCD_BIT(9, 3),   /* X12 */ LCD_BIT(9, 2),
-    /* X13 */ LCD_BIT(9, 1),   /* X14 */ LCD_BIT(9, 0),
-    /* X15 */ LCD_BIT(10, 0),  /* X16 */ LCD_BIT(10, 1),
-    /* X17 */ LCD_BIT(10, 2),  /* X18 */ LCD_BIT(10, 3),
-    /* X19 */ LCD_BIT(11, 3),  /* X20 */ LCD_BIT(11, 2),
-    /* X21 */ LCD_BIT(6, 0),
-    /* S1  */ LCD_BIT(6, 1),   /* S2  */ LCD_BIT(5, 2),
-    /* S3  */ LCD_BIT(5, 3),   /* S4  */ LCD_BIT(4, 3),
-    /* S5  */ LCD_BIT(4, 2),   /* S6  */ LCD_BIT(4, 1),
-    /* S7  */ LCD_BIT(4, 0),   /* S8  */ LCD_BIT(12, 3),
-    /* S9  */ LCD_BIT(12, 1),  /* S10 */ LCD_BIT(12, 0),
-    /* S11 */ LCD_BIT(12, 2),  /* S12 */ LCD_BIT(5, 0),
-    /* S13 */ LCD_BIT(5, 1),   /* S14 */ LCD_BIT(11, 1),
-    /* S15 */ LCD_BIT(15, 3),  /* S16 */ LCD_BIT(17, 3),
-    /* S17 */ LCD_BIT(19, 3),  /* S18 */ LCD_BIT(21, 3),
-    /* S19 */ LCD_BIT(23, 0),  /* S20 */ LCD_BIT(23, 1),
-    /* S21 */ LCD_BIT(23, 2),  /* S22 */ LCD_BIT(29, 3),
-    /* S23 */ LCD_BIT(31, 3),  /* S24 */ LCD_BIT(27, 3),
-    /* S25 */ LCD_BIT(25, 0),  /* S26 */ LCD_BIT(13, 3),
-    /* S27 */ LCD_BIT(25, 1),  /* S28 */ LCD_BIT(25, 2),
-    /* S29 */ LCD_BIT(25, 3),  /* S30 */ LCD_BIT(24, 3),
-    /* S31 */ LCD_BIT(24, 2),  /* S32 */ LCD_BIT(23, 3),
-    /* S33 */ LCD_BIT(24, 1),  /* S34 */ LCD_BIT(24, 0),
+    /* X1  */ LCD_BIT(25, 2),  /* X2  */ LCD_BIT(25, 3),
+    /* X3  */ LCD_BIT(24, 3),  /* X4  */ LCD_BIT(24, 2),
+    /* X5  */ LCD_BIT(24, 1),  /* X6  */ LCD_BIT(24, 0),
+    /* X7  */ LCD_BIT(23, 0),  /* X8  */ LCD_BIT(23, 1),
+    /* X9  */ LCD_BIT(23, 2),  /* X10 */ LCD_BIT(23, 3),
+    /* X11 */ LCD_BIT(22, 3),  /* X12 */ LCD_BIT(22, 2),
+    /* X13 */ LCD_BIT(22, 1),  /* X14 */ LCD_BIT(22, 0),
+    /* X15 */ LCD_BIT(21, 0),  /* X16 */ LCD_BIT(21, 1),
+    /* X17 */ LCD_BIT(21, 2),  /* X18 */ LCD_BIT(21, 3),
+    /* X19 */ LCD_BIT(20, 3),  /* X20 */ LCD_BIT(20, 2),
+    /* X21 */ LCD_BIT(25, 0),
+    /* S1  */ LCD_BIT(25, 1),  /* S2  */ LCD_BIT(26, 2),
+    /* S3  */ LCD_BIT(26, 3),  /* S4  */ LCD_BIT(27, 3),
+    /* S5  */ LCD_BIT(27, 2),  /* S6  */ LCD_BIT(27, 1),
+    /* S7  */ LCD_BIT(27, 0),  /* S8  */ LCD_BIT(19, 3),
+    /* S9  */ LCD_BIT(19, 1),  /* S10 */ LCD_BIT(19, 0),
+    /* S11 */ LCD_BIT(19, 2),  /* S12 */ LCD_BIT(26, 0),
+    /* S13 */ LCD_BIT(26, 1),  /* S14 */ LCD_BIT(20, 1),
+    /* S15 */ LCD_BIT(16, 3),  /* S16 */ LCD_BIT(14, 3),
+    /* S17 */ LCD_BIT(12, 3),  /* S18 */ LCD_BIT(10, 3),
+    /* S19 */ LCD_BIT(8, 0),   /* S20 */ LCD_BIT(8, 1),
+    /* S21 */ LCD_BIT(8, 2),   /* S22 */ LCD_BIT(2, 3),
+    /* S23 */ LCD_BIT(0, 3),   /* S24 */ LCD_BIT(4, 3),
+    /* S25 */ LCD_BIT(6, 0),   /* S26 */ LCD_BIT(18, 3),
+    /* S27 */ LCD_BIT(6, 1),   /* S28 */ LCD_BIT(6, 2),
+    /* S29 */ LCD_BIT(6, 3),   /* S30 */ LCD_BIT(7, 3),
+    /* S31 */ LCD_BIT(7, 2),   /* S32 */ LCD_BIT(8, 3),
+    /* S33 */ LCD_BIT(7, 1),   /* S34 */ LCD_BIT(7, 0),
 };
 
 /* 条目数必须与 lcm59020_symbol_t 一致，漏填时编译失败（而不是静默补 0） */
@@ -160,51 +164,79 @@ static const lcm59020_symbol_t s_unit_symbols[] =
 
 /*-------------------------------------------functions------------------------------------------*/
 /**
+* @brief  七段位掩码表（ASCII 0x20~0x7F；表内未列的字符按空格处理）
+* @note   bit0~bit6 = A~G。菜单/日志实际只用到 0~9、A/a、B/b、C/c、D/d、E、F、H/h、
+*         L、P、r、t、U/u、'-'，其余位置保持 0。
+*/
+static const uint8_t s_char_masks[96] =
+{
+    ['-' - 0x20] = 0x40U,   /* G */
+    ['0' - 0x20] = 0x3FU,   /* ABCDEF */
+    ['1' - 0x20] = 0x06U,   /* BC */
+    ['2' - 0x20] = 0x5BU,   /* ABDEG */
+    ['3' - 0x20] = 0x4FU,   /* ABCDG */
+    ['4' - 0x20] = 0x66U,   /* BCFG */
+    ['5' - 0x20] = 0x6DU,   /* ACDFG */
+    ['6' - 0x20] = 0x7DU,   /* ACDEFG */
+    ['7' - 0x20] = 0x07U,   /* ABC */
+    ['8' - 0x20] = 0x7FU,   /* ABCDEFG */
+    ['9' - 0x20] = 0x6FU,   /* ABCDFG */
+    ['A' - 0x20] = 0x77U,   /* ABCEFG */
+    ['B' - 0x20] = 0x7CU,   /* CDEFG */
+    ['C' - 0x20] = 0x39U,   /* ADEF */
+    ['D' - 0x20] = 0x5EU,   /* BCDEG */
+    ['E' - 0x20] = 0x79U,   /* ADEFG */
+    ['F' - 0x20] = 0x71U,   /* AEFG */
+    ['H' - 0x20] = 0x76U,   /* BCEFG */
+    ['L' - 0x20] = 0x38U,   /* DEF */
+    ['P' - 0x20] = 0x73U,   /* ABEFG */
+    ['U' - 0x20] = 0x3EU,   /* BCDEF */
+    ['a' - 0x20] = 0x77U,   /* ABCEFG */
+    ['b' - 0x20] = 0x7CU,   /* CDEFG */
+    ['c' - 0x20] = 0x58U,   /* DEG */
+    ['d' - 0x20] = 0x5EU,   /* BCDEG */
+    ['h' - 0x20] = 0x74U,   /* CEFG */
+    ['r' - 0x20] = 0x50U,   /* EG */
+    ['t' - 0x20] = 0x78U,   /* DEFG */
+    ['u' - 0x20] = 0x3EU,   /* BCDEF */
+};
+
+/**
 * @brief  把字符转换成七段位掩码
 * @param  ch 字符
 * @retval bit0~bit6 = A~G，0 表示空格
 */
 static uint8_t lcm59020_char_mask(char ch)
 {
-    switch (ch)
+    uint8_t index = (uint8_t)ch;
+
+    if ((index < 0x20U) || (index > 0x7FU))
     {
-    case '0': return (uint8_t)(LCD_CH_A | LCD_CH_B | LCD_CH_C | LCD_CH_D | LCD_CH_E | LCD_CH_F);
-    case '1': return (uint8_t)(LCD_CH_B | LCD_CH_C);
-    case '2': return (uint8_t)(LCD_CH_A | LCD_CH_B | LCD_CH_D | LCD_CH_E | LCD_CH_G);
-    case '3': return (uint8_t)(LCD_CH_A | LCD_CH_B | LCD_CH_C | LCD_CH_D | LCD_CH_G);
-    case '4': return (uint8_t)(LCD_CH_B | LCD_CH_C | LCD_CH_F | LCD_CH_G);
-    case '5': return (uint8_t)(LCD_CH_A | LCD_CH_C | LCD_CH_D | LCD_CH_F | LCD_CH_G);
-    case '6': return (uint8_t)(LCD_CH_A | LCD_CH_C | LCD_CH_D | LCD_CH_E | LCD_CH_F | LCD_CH_G);
-    case '7': return (uint8_t)(LCD_CH_A | LCD_CH_B | LCD_CH_C);
-    case '8': return (uint8_t)(LCD_CH_A | LCD_CH_B | LCD_CH_C | LCD_CH_D | LCD_CH_E | LCD_CH_F | LCD_CH_G);
-    case '9': return (uint8_t)(LCD_CH_A | LCD_CH_B | LCD_CH_C | LCD_CH_D | LCD_CH_F | LCD_CH_G);
-
-    case 'A':
-    case 'a': return (uint8_t)(LCD_CH_A | LCD_CH_B | LCD_CH_C | LCD_CH_E | LCD_CH_F | LCD_CH_G);
-    case 'B':
-    case 'b': return (uint8_t)(LCD_CH_C | LCD_CH_D | LCD_CH_E | LCD_CH_F | LCD_CH_G);
-    case 'C': return (uint8_t)(LCD_CH_A | LCD_CH_D | LCD_CH_E | LCD_CH_F);
-    case 'c': return (uint8_t)(LCD_CH_D | LCD_CH_E | LCD_CH_G);
-    case 'D':
-    case 'd': return (uint8_t)(LCD_CH_B | LCD_CH_C | LCD_CH_D | LCD_CH_E | LCD_CH_G);
-    case 'E': return (uint8_t)(LCD_CH_A | LCD_CH_D | LCD_CH_E | LCD_CH_F | LCD_CH_G);
-    case 'F': return (uint8_t)(LCD_CH_A | LCD_CH_E | LCD_CH_F | LCD_CH_G);
-    case 'H': return (uint8_t)(LCD_CH_B | LCD_CH_C | LCD_CH_E | LCD_CH_F | LCD_CH_G);
-    case 'h': return (uint8_t)(LCD_CH_C | LCD_CH_E | LCD_CH_F | LCD_CH_G);
-    case 'L': return (uint8_t)(LCD_CH_D | LCD_CH_E | LCD_CH_F);
-    case 'P': return (uint8_t)(LCD_CH_A | LCD_CH_B | LCD_CH_E | LCD_CH_F | LCD_CH_G);
-    case 'r': return (uint8_t)(LCD_CH_E | LCD_CH_G);
-    case 't': return (uint8_t)(LCD_CH_D | LCD_CH_E | LCD_CH_F | LCD_CH_G);
-    case 'U':
-    case 'u': return (uint8_t)(LCD_CH_B | LCD_CH_C | LCD_CH_D | LCD_CH_E | LCD_CH_F);
-    case '-': return (uint8_t)LCD_CH_G;
-
-    default:  return 0U;
+        return 0U;
     }
+
+    return s_char_masks[index - 0x20U];
 }
 
 /**
-* @brief  初始化 LCD 后端：初始化 HT1620、清空 RAM、打开 LCD
+* @brief  配置背光使能引脚（PB7，推挽输出，默认点亮）
+* @retval 无
+*/
+static void lcm59020_backlight_init(void)
+{
+    std_gpio_init_t gpio;
+
+    std_gpio_set_pin(DPS_LCD_BL_PORT, DPS_LCD_BL_PIN);
+    std_gpio_struct_init(&gpio);
+    gpio.pin = DPS_LCD_BL_PIN;
+    gpio.mode = GPIO_MODE_OUTPUT;
+    gpio.pull = GPIO_NOPULL;
+    gpio.output_type = GPIO_OUTPUT_PUSHPULL;
+    std_gpio_init(DPS_LCD_BL_PORT, &gpio);
+}
+
+/**
+* @brief  初始化 LCD 后端：初始化 HT1620、清空 RAM、打开 LCD、点亮背光
 * @retval RT_EOK 成功
 */
 static rt_err_t lcm59020_init(void)
@@ -221,6 +253,10 @@ static rt_err_t lcm59020_init(void)
     lcm59020_clear();
     lcm59020_flush();
     ht1620_display_on();
+
+    /* 新板背光经 PB7 -> 2N7002 驱动，默认点亮 */
+    lcm59020_backlight_init();
+    std_gpio_set_pin(DPS_LCD_BL_PORT, DPS_LCD_BL_PIN);
 
     return RT_EOK;
 }
@@ -245,7 +281,7 @@ void lcm59020_flush(void)
 
 /**
 * @brief  设置/清除一个显示点
-* @param  seg SEG 线号 0~31
+* @param  seg HT1620 SEG 号 0~31（本板接 0~27，SEG28~SEG31 未接）
 * @param  com COM 序号 0~3
 * @param  on  true=点亮
 * @retval 无
@@ -269,7 +305,7 @@ void lcm59020_set_bit(uint8_t seg, uint8_t com, bool on)
 
 /**
 * @brief  读取影子 RAM 中的一个显示点
-* @param  seg SEG 线号 0~31
+* @param  seg HT1620 SEG 号 0~31（本板接 0~27，SEG28~SEG31 未接）
 * @param  com COM 序号 0~3
 * @retval true=点亮；参数越界返回 false
 */
@@ -332,7 +368,7 @@ void lcm59020_set_mark(uint8_t pos, bool on)
 
 /**
 * @brief  在指定数码管上显示一个字符
-* @param  pos 数码管位置（0~7）
+* @param  pos 数码管位置（0~7，对应 D1~D8）
 * @param  ch  字符
 * @retval 无
 * @note   只改影子 RAM，需 lcm59020_flush() 生效。
@@ -460,13 +496,20 @@ static void lcm59020_set_scale(uint16_t permille)
 }
 
 /**
-* @brief  背光控制（当前 LCM59020 模组的背光未接 MCU，空实现）
+* @brief  背光控制（PB7 高电平点亮，经 Q1 2N7002 驱动）
 * @param  on true=点亮
 * @retval 无
 */
 static void lcm59020_set_backlight(bool on)
 {
-    (void)on;
+    if (on)
+    {
+        std_gpio_set_pin(DPS_LCD_BL_PORT, DPS_LCD_BL_PIN);
+    }
+    else
+    {
+        std_gpio_reset_pin(DPS_LCD_BL_PORT, DPS_LCD_BL_PIN);
+    }
 }
 
 /**
@@ -481,7 +524,7 @@ static void lcm59020_set_decimal_point(uint8_t pos, bool on)
 }
 
 /**
-* @brief  段码全量测试图：显示 12345678 并点亮全部 X/S 符号
+* @brief  段码全量测试图：D1~D8 显示 12345678 并点亮全部 X/S 符号
 * @retval 无
 */
 void lcm59020_test_pattern(void)
@@ -503,15 +546,168 @@ void lcm59020_test_pattern(void)
     lcm59020_flush();
 }
 
+/* 段码短显示要区分 P97（拟合标定）与 P96（温度补偿）：选点数页 "Ft5"/"tC5"、逐点页 "F "/"t " */
+#define LCM59020_PAGE_FIT               (97U)
+
+/**
+* @brief  把“前缀 + 文本”排进通用字段的前 digits 位
+* @param  digits 可用数位（LCM59020_TEXT_DIGITS）
+* @param  prefix 前缀（可为 RT_NULL），只用 7 段能显示的字符，如 "F " / "tC"
+* @param  text   主值文本（已格式化，可含 '.' / '-'）
+* @retval 无
+* @note   '.' 不占位，点亮前一位的点位（只有 D1~D4 有独立点位，第 5 位后的小数点丢弃）。
+*         前缀 + 文本放不下时先丢前缀，再从尾部截断文本，优先保证主值完整。
+*         只写影子 RAM，不刷屏。
+*/
+static void lcm59020_show_brief(uint8_t digits, const char *prefix, const char *text)
+{
+    const char *p;
+    uint8_t text_len = 0U;
+    uint8_t prefix_len = 0U;
+    uint8_t pos = 0U;
+
+    if (text == RT_NULL)
+    {
+        return;
+    }
+
+    for (p = text; *p != '\0'; p++)
+    {
+        if (*p != '.')
+        {
+            text_len++;
+        }
+    }
+
+    if (prefix != RT_NULL)
+    {
+        for (p = prefix; *p != '\0'; p++)
+        {
+            prefix_len++;
+        }
+
+        if ((uint16_t)prefix_len + (uint16_t)text_len > (uint16_t)digits)
+        {
+            prefix = RT_NULL;
+        }
+    }
+
+    for (p = prefix; (p != RT_NULL) && (*p != '\0') && (pos < digits); p++)
+    {
+        lcm59020_show_char(pos, *p);
+        pos++;
+    }
+
+    for (p = text; (*p != '\0') && (pos < digits); p++)
+    {
+        if (*p == '.')
+        {
+            if (pos > 0U)
+            {
+                lcm59020_set_mark((uint8_t)(pos - 1U), true);
+            }
+            continue;
+        }
+
+        lcm59020_show_char(pos, *p);
+        pos++;
+    }
+}
+
+/**
+* @brief  显示一屏完整界面（段码短显示）
+* @param  screen 界面内容（屏幕无关的页面模型）
+* @retval 无
+* @note   LCM59020 的通用字段只有 5 位、只认 7 段字符，没有文本/图形能力，所以本后端
+*         不照搬页面的全部内容，而是按 kind（必要时加 number）从页面模型里取出主值或
+*         它的短标记，自己排到 D1~D5：
+*           NORMAL / EDIT   主值（"----" 原样可显示）
+*           ENUM            选项序号 "0" / "1"（"LOAD"/"PRESS" 上不了 7 段）
+*           SELECT          P 号（"P08"）
+*           COUNT           "Ft5"（P97）/ "tC5"（P96）
+*           POINT           "F 12.50"（P97）/ "t 12.50"（P96），放不下时丢前缀
+*           TEMP            "t26.4" / "t--"
+*         提示框：成功（"SAVED" 上不了 7 段）用满刻度表示，失败显示 "E-n"。
+*         progress 映射到顶部弧形刻度；状态栏/标题/信息行/页脚/进度点/网格忽略。
+*/
+static void lcm59020_show_screen(const display_screen_t *screen)
+{
+    const char *prefix = RT_NULL;
+    const char *text = RT_NULL;
+    uint16_t scale;
+
+    if (screen == RT_NULL)
+    {
+        return;
+    }
+
+    switch (screen->kind)
+    {
+    case DISPLAY_SCREEN_SELECT:
+        text = screen->label;
+        break;
+
+    case DISPLAY_SCREEN_ENUM:
+        text = (screen->option_active != 0U) ? "1" : "0";
+        break;
+
+    case DISPLAY_SCREEN_COUNT:
+        prefix = (screen->number == LCM59020_PAGE_FIT) ? "Ft" : "tC";
+        text = screen->value;
+        break;
+
+    case DISPLAY_SCREEN_POINT:
+        prefix = (screen->number == LCM59020_PAGE_FIT) ? "F " : "t ";
+        text = screen->value;
+        break;
+
+    case DISPLAY_SCREEN_TEMP:
+        prefix = "t";
+        text = screen->value;
+        break;
+
+    case DISPLAY_SCREEN_NORMAL:
+    case DISPLAY_SCREEN_EDIT:
+    default:
+        text = screen->value;
+        break;
+    }
+
+    scale = screen->progress;
+    if (screen->toast)
+    {
+        if (screen->toast_ok)
+        {
+            scale = 1000U;                      /* 保存成功：满刻度 */
+        }
+        else
+        {
+            text = screen->toast_title;         /* 失败："E-n" */
+        }
+    }
+
+    lcm59020_clear();
+    lcm59020_show_brief(LCM59020_TEXT_DIGITS, prefix, text);
+    lcm59020_set_unit(screen->unit);
+
+    if (scale != DISPLAY_PROGRESS_NONE)
+    {
+        lcm59020_set_scale(scale);
+    }
+
+    lcm59020_flush();
+}
+
 /*-------------------------------------------variables------------------------------------------*/
 /**
-* 第一版显示后端：LCM59020 段码屏。
-* 上层只通过 display.h 使用；换屏时新增另一个 ops 表即可。
+* 屏幕 A 显示后端：LCM59020 段码屏（HT1620 控制器）。
+* 上层只通过 display.h 使用；换屏时新增另一个 ops 表并在 rtconfig.h 选择。
+* digit_count 是“通用文本字段”的位数（D1~D5），不是硬件数码管总数（8）。
 */
 const display_ops_t display_lcm59020_ops =
 {
     .name = "LCM59020",
-    .digit_count = LCM59020_DIGIT_COUNT,
+    .digit_count = LCM59020_TEXT_DIGITS,
     .init = lcm59020_init,
     .clear = lcm59020_clear,
     .flush = lcm59020_flush,
@@ -521,6 +717,7 @@ const display_ops_t display_lcm59020_ops =
     .set_icon = lcm59020_set_icon,
     .set_scale = lcm59020_set_scale,
     .set_backlight = lcm59020_set_backlight,
+    .show_screen = lcm59020_show_screen,
 };
 
 #endif /* DPS_DISPLAY_LCM59020 */

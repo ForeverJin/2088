@@ -6,11 +6,11 @@
 *
 *                     把“什么数据算合格、怎么拟合、怎么落盘”集中在本模块，前端只负责取数和交互：
 *                       - 按键菜单（app_menu.c 的 P96）是第一个前端；
-*                       - 后续的 485 上位机标定作为第二个前端，调用同一组接口。
+*                       - 485 上位机标定（app_modbus.c 的标定寄存器）是第二个前端，调用同一组接口。
 *
 *                     模型是 M 个压力点 × N 个温度点的网格（N=1 即单温度多点标定）：
 *                       app_cal_begin()             开启会话（同一时间只有一个前端能标定）
-*                       app_cal_set_pressure()      写入压力点（0.01 MPa）
+*                       app_cal_set_pressure()      写入压力点（内部 kPa）
 *                       app_cal_set_temperature()   写入温度点（0.1 ℃）
 *                       app_cal_capture()           写入原始码
 *                       app_cal_fit()               拟合，不改参数
@@ -33,7 +33,7 @@
 *                       全部采满：app_cal_fit(&model, &err) == SENSOR_CAL_OK → app_cal_commit(APP_CAL_OWNER_MENU, &model)
 *                       任何时候放弃：app_cal_abort(APP_CAL_OWNER_MENU)
 *
-*                     调用示例（以后的 485 前端，上位机给数据）：
+*                     调用示例（485 前端 app_modbus.c，上位机显式给数据）：
 *                       app_cal_begin(APP_CAL_OWNER_HOST, m, n);
 *                       app_cal_set_pressure(APP_CAL_OWNER_HOST, i, p[i]);
 *                       app_cal_set_temperature(APP_CAL_OWNER_HOST, j, t[j]);
@@ -51,8 +51,8 @@
 *   3. 校验不通过时不录入，返回 APP_CAL_ERR_DATA，原因用 app_cal_last_fail() 读取；已录入的
 *      数据不受影响，前端可以改数据重试或放弃。
 *   4. 采集步进是单实例：同一时间只能有一个采集在进行，再启动返回 APP_CAL_ERR_BUSY。
-*   5. param_save() 目前是“菜单线程单写者”；出现第二个写参数的线程（如 485 线程）后，
-*      需要给 app_cal_commit() 的落盘加互斥量。标定落盘只走这一个入口。
+*   5. param_save() 的落盘由 param.c 内部的互斥量串行化（菜单线程与 485 线程都会写参数），
+*      调用方不需要再加锁。
 *
 **************************************************************************************************
 * @attention
@@ -94,8 +94,8 @@ typedef enum
 */
 typedef enum
 {
-    APP_CAL_SRC_RAW = 0,                              /**< CS1237 滤波后的原始码 */
-    APP_CAL_SRC_TEMP                                  /**< PT100 温度，0.1 ℃ */
+    APP_CAL_SRC_RAW = 0,                              /**< JHM1400F 驱动读数 */
+    APP_CAL_SRC_TEMP                                  /**< GX1832 温度，0.1 ℃ */
 } app_cal_source_t;
 
 /**
@@ -178,9 +178,10 @@ const sensor_cal_grid_t *app_cal_grid(void);
 * @brief  设定一个压力点
 * @param  owner    发起的前端
 * @param  pi       压力点下标
-* @param  pressure 压力，0.01 MPa，0~SENSOR_PRESSURE_MAX
+* @param  pressure 压力，kPa，0~SENSOR_PRESSURE_MAX
 * @retval APP_CAL_OK / APP_CAL_ERR_PARAM / APP_CAL_ERR_STATE
-* @note   只记录数值，递增关系在录入原始码和拟合时校验。
+* @note   只记录数值，递增关系在录入原始码和拟合时校验。内部统一 kPa；
+*         485 寄存器与标定页的 0.01 MPa 由前端在边界换算。
 */
 app_cal_status_t app_cal_set_pressure(app_cal_owner_t owner, uint8_t pi, int32_t pressure);
 
@@ -221,7 +222,7 @@ app_cal_fail_t app_cal_last_fail(void);
 * @param  timeout_ms 等待上限，ms
 * @retval APP_CAL_OK / APP_CAL_ERR_PARAM / APP_CAL_ERR_BUSY
 * @note   原始码：连续 5 个新样本极差 ≤ 5000 计数视为稳定。
-*         温度：连续 10 个新样本极差 ≤ 1.0 ℃ 视为稳定（PT100 每 1 s 一个样本）。
+*         温度：连续 10 个新样本极差 ≤ 1.0 ℃ 视为稳定（GX1832 每 1 s 一个样本）。
 *         “新样本”指采集开始之后更新的样本。
 */
 app_cal_status_t app_cal_acquire_start(app_cal_source_t src, uint32_t timeout_ms);
@@ -250,7 +251,7 @@ app_cal_status_t app_cal_acquire_poll(int32_t *value);
 app_cal_status_t app_cal_acquire_wait(app_cal_source_t src, uint32_t timeout_ms, int32_t *value);
 
 /**
-* @brief  开始采集一个温度点：等 PT100 温度稳定后自动录入
+* @brief  开始采集一个温度点：等温度稳定后自动录入
 * @param  owner 发起的前端
 * @param  ti    温度点下标
 * @retval APP_CAL_OK / APP_CAL_ERR_PARAM / APP_CAL_ERR_STATE / APP_CAL_ERR_BUSY
@@ -311,6 +312,41 @@ sensor_cal_status_t app_cal_fit(sensor_cal_model_t *model, int32_t *max_err_001m
 *         RAM 中已是新模型，本次运行仍有效（与 P97 的落盘失败行为一致）。
 */
 param_status_t app_cal_commit(app_cal_owner_t owner, const sensor_cal_model_t *model);
+
+/**
+* @brief  请求拟合（非阻塞）：只置请求，不执行传感器拟合
+* @param  owner 发起的前端
+* @retval APP_CAL_OK / APP_CAL_ERR_STATE / APP_CAL_ERR_BUSY（已有请求） /
+*         APP_CAL_ERR_DATA（网格没录满，原因见 app_cal_last_fail()）
+* @note   拟合链（sensor_cal_fit_auto）实测约 500~604 B 栈，放不进通信线程的 448 B 栈，
+*         因此由 app_cal_service() 在菜单线程（768 B 栈）里执行。485 前端：本函数 →
+*         周期轮询 app_cal_fit_result() → 成功后 app_cal_commit()。
+*/
+app_cal_status_t app_cal_fit_request(app_cal_owner_t owner);
+
+/**
+* @brief  执行挂起的拟合请求（由菜单线程每轮循环调用）
+* @retval APP_CAL_OK 没有请求或拟合成功
+* @retval APP_CAL_ERR_DATA 拟合失败
+* @retval APP_CAL_ERR_STATE 会话已结束
+* @note   只在菜单线程调用；没有请求时立即返回，开销可忽略。
+*         结果保留到下一次请求，供 app_cal_fit_result() 读取。
+*/
+app_cal_status_t app_cal_service(void);
+
+/**
+* @brief  取拟合请求的结果
+* @param  owner    请求拟合的前端
+* @param  model    输出：模型指针（成功时有效，指向模块内静态缓存）
+* @param  max_err  输出：最大回代误差，0.001 MPa（可为 NULL）
+* @retval APP_CAL_OK 拟合完成且成功
+* @retval APP_CAL_BUSY 还在等 app_cal_service() 执行
+* @retval APP_CAL_ERR_DATA 拟合失败
+* @retval APP_CAL_ERR_STATE 不是该前端的会话
+*/
+app_cal_status_t app_cal_fit_result(app_cal_owner_t owner,
+                                    const sensor_cal_model_t **model,
+                                    int32_t *max_err_001mpa);
 
 #if defined(DPS_USING_CAL_SELFTEST) && (DPS_USING_CAL_SELFTEST != 0)
 /**

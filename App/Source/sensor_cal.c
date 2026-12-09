@@ -376,16 +376,16 @@ static bool cal_check_monotonic(const sensor_cal_model_t *model)
 * @brief  用全部标定点回代压力，检查最大误差
 * @param  grid           标定网格
 * @param  model          模型
-* @param  max_err_001mpa 输出：最大误差，0.001 MPa（可为 NULL）
+* @param  max_err_001mpa 输出：最大误差，kPa（内部单位，数值等同 0.001 MPa；可为 NULL）
 * @retval SENSOR_CAL_OK / SENSOR_CAL_ERR_ACCURACY
 */
 static sensor_cal_status_t cal_check_accuracy(const sensor_cal_grid_t *grid,
                                               const sensor_cal_model_t *model,
                                               int32_t *max_err_001mpa)
 {
-    int32_t max_err_01 = 0;
-    int32_t limit_001;
-    int32_t span_001;
+    int32_t max_err_kpa = 0;
+    int32_t limit_kpa;
+    int32_t span_kpa;
     uint8_t i;
     uint8_t j;
 
@@ -408,45 +408,45 @@ static sensor_cal_status_t cal_check_accuracy(const sensor_cal_grid_t *grid,
             {
                 err = -err;
             }
-            if (err > max_err_01)
+            if (err > max_err_kpa)
             {
-                max_err_01 = err;
+                max_err_kpa = err;
             }
         }
     }
 
     if (max_err_001mpa != NULL)
     {
-        *max_err_001mpa = max_err_01 * 10;
+        *max_err_001mpa = max_err_kpa;
     }
 
-    /* 量程（0.001 MPa）× 阈值千分比 / 1000 */
-    span_001 = (model->p_half * 2) * 10;
-    limit_001 = (span_001 * SENSOR_CAL_MAX_ERROR_PERMILLE) / 1000;
-    if (limit_001 < 1)
+    /* 量程（kPa）× 阈值千分比 / 1000 */
+    span_kpa = (model->p_half * 2);
+    limit_kpa = (span_kpa * SENSOR_CAL_MAX_ERROR_PERMILLE) / 1000;
+    if (limit_kpa < 1)
     {
-        limit_001 = 1;
+        limit_kpa = 1;
     }
 
-    return ((max_err_01 * 10) <= limit_001) ? SENSOR_CAL_OK : SENSOR_CAL_ERR_ACCURACY;
+    return (max_err_kpa <= limit_kpa) ? SENSOR_CAL_OK : SENSOR_CAL_ERR_ACCURACY;
 }
 
 /**
 * @brief  单温度紧凑数据的回代精度校验
-* @param  p              压力点数组
+* @param  p              压力点数组（kPa）
 * @param  raw            原始码数组
 * @param  count          点数
 * @param  model          模型
-* @param  max_err_001mpa 输出：最大误差，0.001 MPa（可为 NULL）
+* @param  max_err_001mpa 输出：最大误差，kPa（内部单位，数值等同 0.001 MPa；可为 NULL）
 * @retval SENSOR_CAL_OK / SENSOR_CAL_ERR_ACCURACY
 */
 static sensor_cal_status_t cal_check_accuracy_single(const int32_t *p, const int32_t *raw,
                                                      uint8_t count, const sensor_cal_model_t *model,
                                                      int32_t *max_err_001mpa)
 {
-    int32_t max_err_01 = 0;
-    int32_t limit_001;
-    int32_t span_001;
+    int32_t max_err_kpa = 0;
+    int32_t limit_kpa;
+    int32_t span_kpa;
     uint8_t i;
 
     for (i = 0U; i < count; i++)
@@ -465,25 +465,25 @@ static sensor_cal_status_t cal_check_accuracy_single(const int32_t *p, const int
         {
             err = -err;
         }
-        if (err > max_err_01)
+        if (err > max_err_kpa)
         {
-            max_err_01 = err;
+            max_err_kpa = err;
         }
     }
 
     if (max_err_001mpa != NULL)
     {
-        *max_err_001mpa = max_err_01 * 10;
+        *max_err_001mpa = max_err_kpa;
     }
 
-    span_001 = (model->p_half * 2) * 10;
-    limit_001 = (span_001 * SENSOR_CAL_MAX_ERROR_PERMILLE) / 1000;
-    if (limit_001 < 1)
+    span_kpa = (model->p_half * 2);
+    limit_kpa = (span_kpa * SENSOR_CAL_MAX_ERROR_PERMILLE) / 1000;
+    if (limit_kpa < 1)
     {
-        limit_001 = 1;
+        limit_kpa = 1;
     }
 
-    return ((max_err_01 * 10) <= limit_001) ? SENSOR_CAL_OK : SENSOR_CAL_ERR_ACCURACY;
+    return (max_err_kpa <= limit_kpa) ? SENSOR_CAL_OK : SENSOR_CAL_ERR_ACCURACY;
 }
 
 /**
@@ -645,7 +645,7 @@ bool sensor_cal_model_is_valid(const sensor_cal_model_t *model)
 * @param  model        模型
 * @param  raw          原始码
 * @param  t_01c        温度，0.1 ℃
-* @param  pressure     输出：压力，0.01 MPa
+* @param  pressure     输出：压力，kPa
 * @param  extrapolated 输出：是否超出标定范围
 * @retval SENSOR_CAL_OK / SENSOR_CAL_ERR_PARAM / SENSOR_CAL_ERR_RANGE
 */
@@ -663,7 +663,8 @@ sensor_cal_status_t sensor_cal_eval(const sensor_cal_model_t *model, int32_t raw
     float slope;
     float pf;
     bool  converged = false;
-    bool  extrap = false;
+    bool  extrap = false;                             /* 压力超出标定范围（|p̂|>1 或牛顿未收敛） */
+    bool  temp_limited = false;                       /* 温度被限幅到标定端点，只影响 extrapolated 输出 */
     uint8_t a;
     uint8_t b;
     uint8_t iter;
@@ -680,18 +681,20 @@ sensor_cal_status_t sensor_cal_eval(const sensor_cal_model_t *model, int32_t raw
 
     tn = ((float)(t_01c - model->t_center)) / (float)model->t_half;
 
-    /* 温度超出标定范围：不沿温度多项式外推，t̂ 限幅到端点（按最近端点温度的曲线换算） */
+    /* 温度超出标定范围：不沿温度多项式外推，t̂ 限幅到端点（按最近端点温度的曲线换算）。
+     * 限幅只影响换算所用的曲线与 extrapolated 输出，不改变压力反解的求解方式：
+     * 此时牛顿根仍可能落在 [-1,1] 内，不能按越界外推处理。 */
     if (model->n > 1U)
     {
         if (tn < -1.0f)
         {
             tn = -1.0f;
-            extrap = true;
+            temp_limited = true;
         }
         else if (tn > 1.0f)
         {
             tn = 1.0f;
-            extrap = true;
+            temp_limited = true;
         }
     }
 
@@ -768,6 +771,8 @@ sensor_cal_status_t sensor_cal_eval(const sensor_cal_model_t *model, int32_t raw
         edge = 0.0f;                              /* 落在标定范围内，直接使用牛顿根 */
     }
 
+    /* 只有压力越界（或牛顿未收敛）才改用端点切线外推；温度限幅不走到这里，
+     * 已经收敛的牛顿根必须保留，否则 m=3 的曲线会被 p̂=0 处的切线替换成偏值。 */
     if (extrap)
     {
         u_edge = k[0] + (k[1] * edge);
@@ -810,7 +815,7 @@ sensor_cal_status_t sensor_cal_eval(const sensor_cal_model_t *model, int32_t raw
 
     if (extrapolated != NULL)
     {
-        *extrapolated = extrap;
+        *extrapolated = extrap || temp_limited;
     }
 
     return SENSOR_CAL_OK;
@@ -1029,11 +1034,11 @@ sensor_cal_status_t sensor_cal_fit_auto(const sensor_cal_grid_t *grid,
 
 /**
 * @brief  单温度多点拟合：直接由 p[]/raw[] 拟合 u(p)，固定 n=1
-* @param  p             压力点数组，0.01 MPa，严格递增
+* @param  p             压力点数组，kPa，严格递增
 * @param  raw           对应的滤波后原始码
 * @param  count         点数 2~SENSOR_CAL_P_POINTS_MAX
 * @param  model         输出模型
-* @param  max_err_001mpa 输出最大回代误差，0.001 MPa（可为 NULL）
+* @param  max_err_001mpa 输出最大回代误差，kPa（数值等同 0.001 MPa；可为 NULL）
 * @retval SENSOR_CAL_OK / 错误码
 * @note   不构造完整 M×N 网格，供 P97 菜单使用。
 *         阶次从高到低：count >= 3 时先拟合二次（m=3），通过单调性和精度校验即采用，
@@ -1165,105 +1170,6 @@ sensor_cal_status_t sensor_cal_fit_single(const int32_t *p, const int32_t *raw, 
     }
 
     return best_status;
-}
-
-/**
-* @brief  三点数据迁移拟合：经过三点的单调二次曲线；非单调时不生成模型
-* @param  p              压力点数组（恰好 3 点），0.01 MPa，严格递增
-* @param  raw            对应的原始码
-* @param  model          输出：模型（m=3、n=1）
-* @param  max_err_001mpa 输出：最大回代误差，0.001 MPa（可为 NULL）
-* @retval SENSOR_CAL_OK / ERR_PARAM / ERR_DATA / ERR_SOLVE / ERR_ACCURACY
-* @note   专供“用已存三点标定数据生成曲面模型”的上电迁移：
-*         - 二次曲线经过三点，回代误差为 0，三个标定点的读数与原三点标定一致；
-*         - 若二次在标定区间内非单调（两端导数异号，三点曲率/一致性差），返回
-*           ERR_ACCURACY 且不生成模型，调用方继续使用三点分段线性。不能退化为直线：
-*           直线只能经过其中两点，被舍弃的标定点读数必然偏正，与迁移前的显示不一致；
-*         - 本函数不调用 sensor_cal_eval/牛顿迭代，栈占用只有几十字节；
-*         - 失败时 model 被清零（无效），调用方不得保存。
-*/
-sensor_cal_status_t sensor_cal_fit_three_point(const int32_t *p, const int32_t *raw,
-                                               sensor_cal_model_t *model, int32_t *max_err_001mpa)
-{
-    float pn[3];
-    float u[3];
-    float d01;
-    float d12;
-    float c0;
-    float c1;
-    float c2;
-    float d0;
-    float d2;
-    int32_t span;
-    uint8_t i;
-
-    if ((p == NULL) || (raw == NULL) || (model == NULL))
-    {
-        return SENSOR_CAL_ERR_PARAM;
-    }
-
-    /* 先清零：任何失败路径下 model 都保持无效（m=0），不会被当成可用模型 */
-    memset(model, 0, sizeof(sensor_cal_model_t));
-
-    if ((p[0] >= p[1]) || (p[1] >= p[2]))
-    {
-        return SENSOR_CAL_ERR_DATA;
-    }
-
-    span = p[2] - p[0];
-    if (span <= 0)
-    {
-        return SENSOR_CAL_ERR_DATA;
-    }
-    model->n = 1U;
-    model->p_center = p[0] + (span / 2);
-    model->p_half = (span + 1) / 2;
-    model->t_center = 0;
-    model->t_half = 1;
-
-    for (i = 0U; i < 3U; i++)
-    {
-        pn[i] = ((float)p[i] - (float)model->p_center) / (float)model->p_half;
-        u[i] = (float)raw[i];
-    }
-
-    /* 二次曲线：经过三点的精确解（均差形式） */
-    d01 = (u[1] - u[0]) / (pn[1] - pn[0]);
-    d12 = (u[2] - u[1]) / (pn[2] - pn[1]);
-    c2 = (d12 - d01) / (pn[2] - pn[0]);
-    c1 = d01 - (c2 * (pn[1] + pn[0]));
-    c0 = u[0] - (c1 * pn[0]) - (c2 * pn[0] * pn[0]);
-
-    /* 导数是 p̂ 的一次函数：两端同号即在整个标定区间内单调可逆 */
-    d0 = c1 + (2.0f * c2 * pn[0]);
-    d2 = c1 + (2.0f * c2 * pn[2]);
-
-    if (!(((d0 > 0.0f) && (d2 > 0.0f)) || ((d0 < 0.0f) && (d2 < 0.0f))))
-    {
-        /* 非单调：不生成模型，调用方继续用三点分段线性。
-         * 不能改用直线或其它不经过三点的曲线：被舍弃的标定点读数必然偏正，
-         * 而三点数据与 P98 零点是配套标定的，保留零点也抵消不了这个偏移。 */
-        return SENSOR_CAL_ERR_ACCURACY;
-    }
-
-    model->m = 3U;
-    model->c[0][0] = c0;
-    model->c[1][0] = c1;
-    model->c[2][0] = c2;
-
-    if (!sensor_cal_model_is_valid(model))
-    {
-        model->m = 0U;
-        return SENSOR_CAL_ERR_SOLVE;
-    }
-
-    /* 曲线经过三点，回代误差为 0 */
-    if (max_err_001mpa != NULL)
-    {
-        *max_err_001mpa = 0;
-    }
-
-    return SENSOR_CAL_OK;
 }
 
 #if defined(DPS_USING_CAL_SELFTEST) && (DPS_USING_CAL_SELFTEST != 0)
@@ -1449,7 +1355,7 @@ void sensor_cal_selftest(void)
         }
     }
 
-    desc_raw = grid.raw[4][0];                      /* 100 MPa、80 ℃ 的原始码，翻转后应落到 t[2] */
+    desc_raw = grid.raw[4][0];                      /* 10 MPa（10000 kPa）、80 ℃ 的原始码，翻转后应落到 t[2] */
     sensor_cal_grid_sort_temperature(&grid);
 
     temp_pass = (grid.t[0] == -400) && (grid.t[1] == 200) && (grid.t[2] == 800) &&

@@ -17,23 +17,25 @@ virtualFolder:
         - path: ../Source/common.c
         - path: ../Source/board.c
         - path: ../Source/interrupts.c
-        - path: ../Source/bsp_gpio.c
         - path: ../Source/bsp_key.c
         - path: ../Source/ht1620.c
+        - path: ../Source/gx1832.c
+        - path: ../Source/bsp_rs485.c
         - path: ../Source/display_lcm59020.c
         - path: ../Source/display_st7567.c
         - path: ../Source/display.c
-        - path: ../Source/cs1237.c
         - path: ../Source/sensor.c
-        - path: ../Source/sensor_cs1237.c
+        - path: ../Source/jhm1400.c
+        - path: ../Source/sensor_jhm1400.c
         - path: ../Source/sensor_cal.c
         - path: ../Source/sensor_temp.c
         - path: ../Source/param.c
         - path: ../Source/app_menu.c
+        - path: ../Source/app_menu_view.c
         - path: ../Source/app_measure.c
-        - path: ../Source/app_alarm.c
         - path: ../Source/app_log.c
         - path: ../Source/app_cal.c
+        - path: ../Source/app_modbus.c
       folders: []
     - name: u8g2
       files:
@@ -116,14 +118,12 @@ targets:
   "2088":
     cppPreprocessAttrs:
       defineList:
-        - DPS_DISPLAY_LCM59020=1
-        - DPS_DISPLAY_ST7567=0
+        - DPS_DISPLAY_PANEL=0
       incList:
         - ../../Drivers/Lib/Include
         - ../../Drivers/CMSIS/Core
         - ../../Drivers/CMSIS/Device
         - ../Include
-        - ../u8g2
         - ../../rtthread-nano/rt-thread/include
         - ../../segger-rtt/RTT
         - ../../segger-rtt/Config
@@ -150,7 +150,7 @@ targets:
             C_FLAGS: --diag_suppress=1 --diag_suppress=1295
             c99-mode: true
             one-elf-section-per-function: true
-            optimization: level-0
+            optimization: level-3
             warnings: all-warnings
           global:
             output-debug-info: enable
@@ -251,8 +251,7 @@ targets:
   2088_ST7567:
     cppPreprocessAttrs:
       defineList:
-        - DPS_DISPLAY_LCM59020=0
-        - DPS_DISPLAY_ST7567=1
+        - DPS_DISPLAY_PANEL=1
       incList:
         - ../../Drivers/Lib/Include
         - ../../Drivers/CMSIS/Core
@@ -277,15 +276,14 @@ targets:
         options:
           version: 4
           afterBuildTasks: []
-          asm-compiler:
-            defines: []
+          asm-compiler: {}
           beforeBuildTasks: []
           c/cpp-compiler:
             CXX_FLAGS: --diag_suppress=1 --diag_suppress=1295
             C_FLAGS: --diag_suppress=1 --diag_suppress=1295
             c99-mode: true
             one-elf-section-per-function: true
-            optimization: level-0
+            optimization: level-3
             warnings: all-warnings
           global:
             output-debug-info: enable
@@ -296,7 +294,6 @@ targets:
             output-format: elf
             ro-base: "0x00000000"
             rw-base: "0x20000000"
-            xo-base: ""
         scatterFilePath: ""
         storageLayout:
           RAM:

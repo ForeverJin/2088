@@ -4,7 +4,7 @@
 * @author             2088 Project
 * @brief              多点标定与温度补偿标定算法（两阶段最小二乘 + 曲面反解）。
 *
-*                     本模块只做数学计算，不依赖 RT-Thread、不访问 CS1237 总线、不读写 Flash：
+*                     本模块只做数学计算，不依赖 RT-Thread、不访问 JHM1400F 总线、不读写 Flash：
 *                       - sensor_cal_grid_*    采集 M×N 个标定点 (p, t, u)；
 *                       - sensor_cal_fit_auto() 两阶段最小二乘求系数矩阵 C，并做单调性/精度校验；
 *                       - sensor_cal_eval()    运行时由原始码 u 和温度 t 反解压力 p；
@@ -16,19 +16,19 @@
 *                     m=3、n=3 时在线只需解一元二次方程（用牛顿迭代，避免依赖 libm）。
 *
 *                     N=1 时 n=1，模型退化为“单温度多点标定” u = k0 + k1·p̂ + k2·p̂²，
-*                     不需要温度量，可在没有 NTC/PT100 的现有硬件上使用。
+*                     不需要温度量，可在无温度输入的硬件上使用。
 *
 *                     编译开关（rtconfig.h）：
-*                       - DPS_USING_SENSOR_FIT=0  本模块不参与编译，压力换算走三点分段线性；
+*                       - DPS_USING_SENSOR_FIT 固定为 1（=0 由 sensor.h 的 #error 拦截）；
 *                       - DPS_USING_SENSOR_FIT=1  启用本模块；
 *                       - DPS_USING_CAL_SELFTEST=1（且 FIT=1）启用合成数据自检。
 *
 **************************************************************************************************
 * @attention
 * 数值约定：
-*   - 压力 p 单位 0.01 MPa，温度 t 单位 0.1 ℃，原始码 u 为 CS1237 滤波后的 24 位有符号值；
+*   - 压力 p 单位 kPa（1 kPa = 0.001 MPa），温度 t 单位 0.1 ℃，原始码 u 为 JHM1400F 的 24 位有符号值；
 *   - 内部系数与中间量用 float（Cortex-M0+ 无 FPU，走软件浮点）；不调用 sqrtf/fabsf/isfinite；
-*   - 压力结果四舍五入到 0.01 MPa；精度指标单位为 0.001 MPa；
+*   - 压力结果四舍五入到 kPa；精度指标数值等同 0.001 MPa；
 *   - 标定时只算一次并保存 C；运行期只做求值，不再做最小二乘。
 *
 * @attention
@@ -70,7 +70,7 @@ typedef struct
 {
     uint8_t p_count;                                            /**< 压力点数 M，2~8 */
     uint8_t t_count;                                            /**< 温度点数 N，1~7 */
-    int32_t p[SENSOR_CAL_P_POINTS_MAX];                         /**< 压力点，0.01 MPa，递增 */
+    int32_t p[SENSOR_CAL_P_POINTS_MAX];                         /**< 压力点，kPa，递增 */
     int32_t t[SENSOR_CAL_T_POINTS_MAX];                         /**< 温度点，0.1 ℃，递增 */
     int32_t raw[SENSOR_CAL_P_POINTS_MAX][SENSOR_CAL_T_POINTS_MAX]; /**< 原始码 */
     uint8_t captured[SENSOR_CAL_P_POINTS_MAX];                  /**< 每行已采集位图 */
@@ -85,8 +85,8 @@ typedef struct
 {
     uint8_t m;                                                  /**< 压力阶数（系数个数），2~3 */
     uint8_t n;                                                  /**< 温度阶数（系数个数），1~3 */
-    int32_t p_center;                                           /**< 压力归一化中心，0.01 MPa */
-    int32_t p_half;                                             /**< 压力归一化半宽，0.01 MPa，>0 */
+    int32_t p_center;                                           /**< 压力归一化中心，kPa */
+    int32_t p_half;                                             /**< 压力归一化半宽，kPa，>0 */
     int32_t t_center;                                           /**< 温度归一化中心，0.1 ℃ */
     int32_t t_half;                                             /**< 温度归一化半宽，0.1 ℃，>0 */
     float   c[SENSOR_CAL_M_MAX][SENSOR_CAL_N_MAX];              /**< 系数 c[a][b] */
@@ -111,7 +111,7 @@ typedef enum
 * @param  grid     网格
 * @param  p_count  压力点数 2~8
 * @param  t_count  温度点数 1~7
-* @param  p_points 压力点数组，0.01 MPa，严格递增；可为 NULL（先建空网格，随后逐点写入）
+* @param  p_points 压力点数组，kPa，严格递增；可为 NULL（先建空网格，随后逐点写入）
 * @param  t_points 温度点数组，0.1 ℃，严格递增；可为 NULL（单温度，或随后逐点写入）
 * @retval 无
 */
@@ -144,7 +144,7 @@ void sensor_cal_grid_sort_temperature(sensor_cal_grid_t *grid);
 * @param  m              压力阶数 2~3，且 m ≤ p_count
 * @param  n              温度阶数 1~3，且 n ≤ t_count
 * @param  model          输出：拟合模型（失败时内容不可用）
-* @param  max_err_001mpa 输出：全部标定点回代压力的最大误差，0.001 MPa（可为 NULL）
+* @param  max_err_001mpa 输出：全部标定点回代压力的最大误差，kPa（数值等同 0.001 MPa；可为 NULL）
 * @retval SENSOR_CAL_OK / ERR_PARAM / ERR_DATA / ERR_SOLVE / ERR_ACCURACY
 * @note   第一阶段逐温度拟合 u(p)，第二阶段逐系数拟合 k_a(t)。
 *         校验包括：系数有限、du/dp 同号、回代误差 ≤ 0.5% 量程。
@@ -156,7 +156,7 @@ sensor_cal_status_t sensor_cal_fit(const sensor_cal_grid_t *grid, uint8_t m, uin
 * @brief  自动选阶拟合：按 (3,3)→(3,2)→(2,3)→(2,2) 从高阶到低阶依次尝试，取第一个达标模型
 * @param  grid           标定网格
 * @param  model          输出：拟合模型
-* @param  max_err_001mpa 输出：最大回代误差，0.001 MPa（可为 NULL）
+* @param  max_err_001mpa 输出：最大回代误差，kPa（数值等同 0.001 MPa；可为 NULL）
 * @retval SENSOR_CAL_OK 已找到达标模型
 * @retval SENSOR_CAL_ERR_ACCURACY 所有阶次都不达标；model 返回误差最小的一组，调用方不得保存
 * @retval 其它错误码
@@ -169,11 +169,11 @@ sensor_cal_status_t sensor_cal_fit_auto(const sensor_cal_grid_t *grid,
 
 /**
 * @brief  单温度多点拟合：直接由 p[]/raw[] 拟合 u(p)，固定 n=1
-* @param  p             压力点数组，0.01 MPa，严格递增
+* @param  p             压力点数组，kPa，严格递增
 * @param  raw           对应的滤波后原始码
 * @param  count         点数 2~SENSOR_CAL_P_POINTS_MAX
 * @param  model         输出：拟合模型
-* @param  max_err_001mpa 输出：最大回代误差，0.001 MPa（可为 NULL）
+* @param  max_err_001mpa 输出：最大回代误差，kPa（数值等同 0.001 MPa；可为 NULL）
 * @retval SENSOR_CAL_OK / ERR_PARAM / ERR_DATA / ERR_SOLVE / ERR_ACCURACY
 * @note   不构造完整 M×N 网格（省约 292 B RAM），供 P97 菜单使用。
 *         阶次从高到低：count >= 3 时先拟合二次（m=3），满足单调性和 0.5% 量程精度
@@ -186,34 +186,18 @@ sensor_cal_status_t sensor_cal_fit_single(const int32_t *p, const int32_t *raw, 
                                           sensor_cal_model_t *model, int32_t *max_err_001mpa);
 
 /**
-* @brief  三点数据迁移拟合：经过三点的单调二次曲线；非单调时不生成模型
-* @param  p              压力点数组（恰好 3 点），0.01 MPa，严格递增
-* @param  raw            对应的原始码
-* @param  model          输出：模型（m=3、n=1）
-* @param  max_err_001mpa 输出：最大回代误差，0.001 MPa（可为 NULL）
-* @retval SENSOR_CAL_OK / ERR_PARAM / ERR_DATA / ERR_SOLVE / ERR_ACCURACY
-* @note   专供“用已存三点标定数据生成曲面模型”的上电迁移：
-*         - 二次曲线经过三点，误差为 0，三个标定点的读数与原三点标定一致；
-*         - 若二次在标定区间内非单调（两端导数异号，三点曲率/一致性差），返回
-*           ERR_ACCURACY 且不生成模型，调用方继续使用三点分段线性。不能退化为直线：
-*           直线只能经过其中两点，被舍弃的标定点读数必然偏正，与迁移前的显示不一致；
-*         - 不调用 sensor_cal_eval，栈占用只有几十字节；
-*         - 失败时 model 被清零（无效），调用方不得保存。
-*/
-sensor_cal_status_t sensor_cal_fit_three_point(const int32_t *p, const int32_t *raw,
-                                               sensor_cal_model_t *model, int32_t *max_err_001mpa);
-
-/**
 * @brief  由原始码和温度反解压力
 * @param  model       模型（必须有效）
 * @param  raw         原始码
 * @param  t_01c       温度，0.1 ℃（n=1 时忽略）
-* @param  pressure    输出：压力，0.01 MPa
+* @param  pressure    输出：压力，kPa
 * @param  extrapolated 输出：是否超出标定范围（线性外推）；可为 NULL
 * @retval SENSOR_CAL_OK / ERR_PARAM / ERR_RANGE
-* @note   |p̂|>1 时不再外推二次曲线，改用端点切线线性外推，与三点标定的外推口径一致。
+* @note   |p̂|>1 时不再外推二次曲线，改用端点切线线性外推，与参考工程 CalPressur() 的外推口径一致。
 *         n>1 且温度超出标定范围（|t̂|>1）时，t̂ 限幅到端点：按最近端点温度的曲线换算，
 *         不沿温度多项式外推（二次项在范围外容易发散）；此时同样置 extrapolated。
+*         温度限幅只改变换算曲线，不改变压力反解方式：压力仍在标定范围内时使用牛顿根，
+*         不做端点切线外推。
 */
 sensor_cal_status_t sensor_cal_eval(const sensor_cal_model_t *model, int32_t raw, int32_t t_01c,
                                     int32_t *pressure, bool *extrapolated);

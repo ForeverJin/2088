@@ -31,9 +31,9 @@ typedef struct
 
 static bsp_key_ctx_t key_ctx[BSP_KEY_NUM] =
 {
+    { DPS_KEY1_PORT, DPS_KEY1_PIN, 0U, 0U, 0U },
     { DPS_KEY2_PORT, DPS_KEY2_PIN, 0U, 0U, 0U },
     { DPS_KEY3_PORT, DPS_KEY3_PIN, 0U, 0U, 0U },
-    { DPS_KEY4_PORT, DPS_KEY4_PIN, 0U, 0U, 0U },
 };
 
 /*-------------------------------------------functions------------------------------------------*/
@@ -47,7 +47,8 @@ void bsp_key_init(void)
     std_gpio_init_t init;
     uint8_t i;
 
-    std_rcc_gpio_clk_enable(DPS_GPIOA_CLK);
+    std_rcc_gpio_clk_enable(DPS_GPIOB_CLK);
+    std_rcc_gpio_clk_enable(DPS_GPIOF_CLK);
 
     std_gpio_struct_init(&init);
     init.mode = GPIO_MODE_INPUT;

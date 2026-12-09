@@ -33,6 +33,8 @@
 #include "sensor.h"
 #include "cs1237.h"
 
+#if DPS_SENSOR_CS1237
+
 /*-------------------------------------------defines--------------------------------------------*/
 /* 上电丢弃若干次成功转换再开始测量（CS1237 10Hz 时约 300ms） */
 #define CS1237_PREHEAT_SAMPLES          (3U)
@@ -246,6 +248,9 @@ static int32_t sensor_cs1237_read(int32_t *raw, uint32_t timeout_ms)
 /** 内置 CS1237 后端操作表 */
 const sensor_ops_t sensor_cs1237_ops =
 {
+    "cs1237",
     sensor_cs1237_init,
     sensor_cs1237_read
 };
+
+#endif /* DPS_SENSOR_CS1237 */

@@ -86,11 +86,14 @@ Revision: $Rev: 18601 $
 #endif
 
 #ifndef   BUFFER_SIZE_UP
-  #define BUFFER_SIZE_UP                            (256)   // Size of the buffer for terminal output of target, up to host (Default: 1k)
+  #define BUFFER_SIZE_UP                            (128)   // Size of the buffer for terminal output of target, up to host (Default: 1k)
+                                                          // 2088: 6 KB SRAM 很紧，从 256 降到 128。单次 rt_kprintf 最长
+                                                          // RT_CONSOLEBUF_SIZE-1 = 95 字符，仍能整行写入；主机不及时读取时整段丢弃
 #endif
 
 #ifndef   BUFFER_SIZE_DOWN
-  #define BUFFER_SIZE_DOWN                          (64)    // Size of the buffer for terminal input to target from host (Usually keyboard input) (Default: 16)
+  #define BUFFER_SIZE_DOWN                          (16)    // Size of the buffer for terminal input to target from host (Usually keyboard input) (Default: 16)
+                                                          // 2088: 下行命令只有 "log on"/"log off"（≤15 字符），32 够用
 #endif
 
 #ifndef   SEGGER_RTT_PRINTF_BUFFER_SIZE

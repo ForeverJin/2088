@@ -18,23 +18,23 @@
 /*------------------------------------------includes--------------------------------------------*/
 #include <rtthread.h>
 #include "main.h"
-#include "bsp_gpio.h"
 #include "bsp_key.h"
+#include "bsp_rs485.h"
 #include "display.h"
 #include "sensor.h"
 #include "sensor_temp.h"
 #include "app_cal.h"
 #include "param.h"
 #include "app_measure.h"
-#include "app_alarm.h"
 #include "app_log.h"
+#include "app_modbus.h"
 #include "app_menu.h"
 /*-------------------------------------------defines--------------------------------------------*/
 /* 测量线程参数（无堆静态线程模式：TCB+栈都是静态数组，不能用 rt_thread_create） */
-#define APP_THREAD_STACK_SIZE    (512)                   /* 线程栈：含滤波int64除法与报警日志深度 */
-#define APP_THREAD_PRIORITY      (20)                    /* 低于菜单(15)/主线程(10)，高于idle */
+#define APP_THREAD_STACK_SIZE    (448)                   /* 线程栈：callgraph 最深 364 B（含滤波 int64 除法），+64 B = 428，取 448 */
+#define APP_THREAD_PRIORITY      (4)                     /* 低于菜单(3)，高于 modbus(5)/idle(7) */
 #define APP_THREAD_TIMESLICE     (10)
-#define APP_SAMPLE_PERIOD_MS     (APP_MEASURE_PERIOD_MS) /* 采样周期：CS1237 默认 10Hz */
+#define APP_SAMPLE_PERIOD_MS     (APP_MEASURE_PERIOD_MS) /* 采样周期：100 ms（JHM1400F OSR=128 约 70 ms） */
 /*-------------------------------------------variables-------------------------------------------*/
 static struct rt_thread app_thread;                      /* 测量线程控制块 */
 static rt_uint8_t app_stack[APP_THREAD_STACK_SIZE];      /* 测量线程静态栈 */
@@ -52,16 +52,14 @@ static void idle_hook_feed_iwdg(void)
 }
 
 /**
-* @brief  测量线程入口：周期读 CS1237，滤波/换算后驱动报警
+* @brief  测量线程入口：周期读压力 ADC，滤波/换算后更新测量快照
 * @param  parameter 线程参数（未使用）
 * @retval 无
-* @note   传感器单读者：只有本线程访问 CS1237 总线；P99 标定只读取本线程维护的
-*         “最近原始值”快照，因此不需要互斥量。
-*         处理链：sensor_temp_update（每秒一次，PT100）
-*         → sensor_read → app_measure_update（P17 滤波 / P9 换算）→ app_alarm_update
-*         （E.1～E.5、继电器、指示灯）。
-*         周期性状态输出由日志线程（app_log.c）负责，本线程只在报警跳变时打印，
-*         避免同一个信息每秒被打印两遍。
+* @note   传感器单读者：只有本线程访问压力 ADC 总线（JHM1400F 硬件 SPI1）；
+*         按键标定（P97/P96）只读取本线程维护的“最近原始值”快照，不需要互斥量。
+*         处理链：sensor_temp_update（每秒一次，GX1832）
+*         → sensor_read → app_measure_update（P17 滤波 / P9 换算）。
+*         周期性状态输出由日志服务（app_log.c，运行在菜单线程）负责。
 */
 static void app_thread_entry(void *parameter)
 {
@@ -72,7 +70,7 @@ static void app_thread_entry(void *parameter)
 
     while (1)
     {
-        /* PT100 温度：内部按 SENSOR_TEMP_PERIOD_MS 限速，未到周期立即返回。
+        /* GX1832 温度：非阻塞状态机，先发起转换、约 800 ms 后由后续调用读回。
          * 温度更新到 sensor 层后，曲面模型（n>1）才有可用的温度输入。 */
         (void)sensor_temp_update();
 
@@ -85,7 +83,8 @@ static void app_thread_entry(void *parameter)
             app_measure_mark_invalid(&meas);
         }
 
-        app_alarm_update(&meas, param_get());
+        /* meas 只用于刷新 app_measure 模块内的快照（日志服务读取），本线程不再消费 */
+        (void)meas;
 
         rt_thread_mdelay(APP_SAMPLE_PERIOD_MS);
     }
@@ -117,14 +116,15 @@ int main(void)
     std_rcc_clear_reset_flags();
     rt_kprintf("reset flags: 0x%04X\r\n", (unsigned int)reset_flags);
 
-    /* 板级外设初始化（引脚定义见 dps_board.h，依据硬件连接说明）
-     * 顺序：先让继电器/指示灯处于安全电平，再初始化按键，最后压力接口。
-     * 初始化后继电器保持释放、指示灯全灭。 */
-    bsp_gpio_init();
+    /* 按键初始化（引脚定义见 dps_board.h） */
     bsp_key_init();
 
-    /* 显示抽象层：后端由 rtconfig.h 的 DPS_DISPLAY_* 选择。
-     * 应用只调用 display_*；换屏时新增/替换 backend，不改本文件。 */
+    /* RS485 方向脚 + UART2 硬件初始化：默认接收态、9600-8N1。
+     * 从站地址/波特率在 param_init() 之后由 app_modbus_init() 按 P14/P15 应用。 */
+    bsp_rs485_init();
+
+    /* 显示抽象层：后端由 rtconfig.h 的 DPS_DISPLAY_PANEL 条件编译选择。
+     * 应用只调用 display_*；换屏只改 rtconfig.h 和后端文件，不改本文件。 */
     if (display_init(DISPLAY_DEFAULT_OPS) != RT_EOK)
     {
         rt_kprintf("!!! display init failed: %s\r\n", DISPLAY_DEFAULT_OPS->name);
@@ -137,23 +137,35 @@ int main(void)
     display_test_pattern();
 #endif
 
-    /* 传感器抽象层：绑定 CS1237 后端并配置引脚。标定数据由 param_init() 之后才可用，
-     * 因此这里只做硬件初始化，换算时再通过 param_get() 读取标定值。 */
-    if (sensor_init(&sensor_cs1237_ops) != SENSOR_OK)
+    /* 传感器抽象层：后端固定为 JHM1400F（见 rtconfig.h），
+     * 这里只做硬件初始化。标定数据由 param_init() 之后才可用，换算时再通过
+     * param_get() 读取标定值。 */
+    if (sensor_init(SENSOR_DEFAULT_OPS) != SENSOR_OK)
     {
-        rt_kprintf("!!! sensor init failed\r\n");
+        rt_kprintf("!!! sensor init failed: %s\r\n", SENSOR_DEFAULT_OPS->name);
+    }
+    else
+    {
+        rt_kprintf("sensor: %s ready\r\n", SENSOR_DEFAULT_OPS->name);
     }
 
-    /* PT100 温度采集（PA3/ADC_IN3）：更新 sensor 层的温度输入，供曲面模型使用。
+    /* GX1832 单总线温度采集（PA3）：更新 sensor 层的温度输入，供曲面模型使用。
      * 必须在 sensor_init() 之后，sensor_init() 会清空温度状态。 */
     sensor_temp_init();
-    rt_kprintf("temp: PT100 on ADC_IN3 (PA3) ready\r\n");
+    rt_kprintf("temp: GX1832 on PA3 (1-Wire) ready\r\n");
 
     /* 参数加载：优先读 Flash 最后两页（A/B 双槽）；无合法记录时写入默认值。
      * 菜单中选中 P8 并确认时调用 param_save() 保存全部参数。 */
     if (param_init() != PARAM_OK)
     {
         rt_kprintf("!!! param init failed, running with defaults\r\n");
+    }
+
+    /* RS485 / Modbus RTU 从站：按 P14/P15 应用从站地址与波特率，建 485 线程。
+     * 必须在 param_init() 之后（要读参数）与 bsp_rs485_init() 之后（UART2 已就绪）。 */
+    if (app_modbus_init() != RT_EOK)
+    {
+        rt_kprintf("!!! modbus init failed\r\n");
     }
 
 #if DPS_USING_SENSOR_FIT && DPS_USING_CAL_SELFTEST
@@ -164,24 +176,20 @@ int main(void)
     app_cal_selftest();
 #endif
 
-    /* 检测/报警层：无报警时按 P18（常闭/常开）建立继电器初始状态，指示灯复位。
-     * 必须在 param_init() 之后（读取 P18）、测量线程启动之前调用。 */
-    app_alarm_init();
-
     /* 参数菜单线程：扫描三个按键并推进菜单状态机，必须在按键/参数之后启动。 */
     if (app_menu_init() != RT_EOK)
     {
         rt_kprintf("!!! menu thread init failed\r\n");
     }
 
-    /* 日志线程：每秒向 RTT 打印一行状态，支持运行期 "log on"/"log off"。
-     * DPS_USING_LOG=0 或 DPS_USING_RTT=0 时直接返回，不创建线程。 */
+    /* 日志服务：菜单线程每秒向 RTT 打印一行状态，支持运行期 "log on"/"log off"。
+     * 本函数只复位状态；DPS_USING_LOG=0 或 DPS_USING_RTT=0 时模块编译为空。 */
     if (app_log_init() != RT_EOK)
     {
-        rt_kprintf("!!! log thread init failed\r\n");
+        rt_kprintf("!!! log init failed\r\n");
     }
 
-    rt_kprintf("board: relay/keys/sensor/param/menu/alarm/log initialized\r\n");
+    rt_kprintf("board: keys/sensor/param/rs485/menu/log initialized\r\n");
 
     /* 创建并启动测量线程（静态线程，无堆模式） */
     err = rt_thread_init(&app_thread, "measure",

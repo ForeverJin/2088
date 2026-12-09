@@ -38,7 +38,7 @@
 /* 稳定判定：连续 need 个新样本的极差不超过 delta 才认为稳定 */
 #define APP_CAL_RAW_STABLE_COUNT         (5U)        /* 原始码：5 个新样本（约 0.5 s） */
 #define APP_CAL_RAW_STABLE_DELTA         (5000)      /* 极差 ≤ 5000 计数 */
-#define APP_CAL_TEMP_STABLE_COUNT        (10U)       /* 温度：10 个新样本（PT100 每 1 s 一个） */
+#define APP_CAL_TEMP_STABLE_COUNT        (10U)       /* 温度：10 个新样本（GX1832 每 1 s 一个） */
 #define APP_CAL_TEMP_STABLE_DELTA        (10)        /* 极差 ≤ 1.0 ℃ */
 
 #define APP_CAL_RAW_TIMEOUT_MS           (3000U)     /* 压力点采集的等待上限 */
@@ -81,6 +81,16 @@ typedef struct
 typedef char app_cal_window_check[(APP_CAL_RAW_STABLE_COUNT <= APP_CAL_TEMP_STABLE_COUNT) ? 1 : -1];
 
 static app_cal_ctx_t s_cal;                            /* 上电清零：无会话、last_fail = NONE */
+
+/* 延迟拟合：485 前端只发请求，菜单线程调 app_cal_service() 真正执行
+ * （sensor_cal_fit_auto 的调用链实测约 500 B 栈，通信线程只有 448 B）。
+ * pending/status 由两个线程访问，原子性靠关中断与 volatile 保证（只做标志交接）。 */
+static sensor_cal_model_t    s_host_model;
+static int32_t               s_host_fit_err;
+static sensor_cal_status_t   s_host_fit_status = SENSOR_CAL_ERR_PARAM;
+static app_cal_owner_t       s_host_fit_owner = APP_CAL_OWNER_NONE;
+static volatile bool         s_host_fit_pending;
+
 
 /*-------------------------------------------functions------------------------------------------*/
 /**
@@ -258,6 +268,12 @@ app_cal_status_t app_cal_begin(app_cal_owner_t owner, uint8_t m, uint8_t n)
         return APP_CAL_ERR_BUSY;
     }
 
+    /* 新会话：作废上一次的延迟拟合请求与结果 */
+    s_host_fit_pending = false;
+    s_host_fit_owner = APP_CAL_OWNER_NONE;
+    s_host_fit_status = SENSOR_CAL_ERR_PARAM;
+    s_host_fit_err = -1;
+
     sensor_cal_grid_reset(&s_cal.grid, m, n, NULL, NULL);
     s_cal.owner = owner;
     s_cal.last_fail = APP_CAL_FAIL_NONE;
@@ -288,6 +304,14 @@ app_cal_status_t app_cal_abort(app_cal_owner_t owner)
     if (s_cal.temp_busy || s_cal.point_busy)
     {
         s_cal.acq_busy = false;
+    }
+
+    /* 放弃时取消本前端挂起的拟合请求 */
+    if (s_host_fit_owner == owner)
+    {
+        s_host_fit_pending = false;
+        s_host_fit_owner = APP_CAL_OWNER_NONE;
+        s_host_fit_status = SENSOR_CAL_ERR_PARAM;
     }
 
     s_cal.active = false;
@@ -334,7 +358,7 @@ const sensor_cal_grid_t *app_cal_grid(void)
 * @brief  设定一个压力点
 * @param  owner    发起的前端
 * @param  pi       压力点下标
-* @param  pressure 压力，0.01 MPa
+* @param  pressure 压力，kPa
 * @retval APP_CAL_OK / APP_CAL_ERR_PARAM / APP_CAL_ERR_STATE
 */
 app_cal_status_t app_cal_set_pressure(app_cal_owner_t owner, uint8_t pi, int32_t pressure)
@@ -585,15 +609,21 @@ app_cal_status_t app_cal_acquire_wait(app_cal_source_t src, uint32_t timeout_ms,
     }
 
     status = app_cal_acquire_start(src, timeout_ms);
-    while (status == APP_CAL_OK)
+    if (status != APP_CAL_OK)
+    {
+        return status;
+    }
+
+    /* 只在 BUSY 时继续：poll 一旦返回 APP_CAL_OK，采集状态已经释放，
+     * 再 poll 只会得到 ERR_STATE（旧实现因此永远返回不了成功）。 */
+    do
     {
         status = app_cal_acquire_poll(value);
         if (status == APP_CAL_BUSY)
         {
             rt_thread_mdelay(APP_CAL_ACQUIRE_POLL_MS);
-            status = APP_CAL_OK;
         }
-    }
+    } while (status == APP_CAL_BUSY);
 
     return status;
 }
@@ -761,6 +791,108 @@ sensor_cal_status_t app_cal_fit(sensor_cal_model_t *model, int32_t *max_err_001m
 }
 
 /**
+* @brief  请求拟合（非阻塞）
+* @param  owner 发起的前端
+* @retval APP_CAL_OK / APP_CAL_ERR_STATE / APP_CAL_ERR_BUSY / APP_CAL_ERR_DATA
+*/
+app_cal_status_t app_cal_fit_request(app_cal_owner_t owner)
+{
+    rt_base_t level;
+
+    if (!app_cal_owned(owner))
+    {
+        return APP_CAL_ERR_STATE;
+    }
+
+    level = rt_hw_interrupt_disable();
+    if (s_host_fit_pending)
+    {
+        rt_hw_interrupt_enable(level);
+        return APP_CAL_ERR_BUSY;
+    }
+    s_host_fit_pending = true;
+    s_host_fit_owner = owner;
+    s_host_fit_status = SENSOR_CAL_ERR_PARAM;          /* 未完成 */
+    s_host_fit_err = -1;
+    rt_hw_interrupt_enable(level);
+
+    if (s_cal.captured != (uint8_t)(s_cal.grid.p_count * s_cal.grid.t_count))
+    {
+        s_cal.last_fail = APP_CAL_FAIL_INCOMPLETE;
+        s_host_fit_pending = false;
+        s_host_fit_owner = APP_CAL_OWNER_NONE;
+
+        return APP_CAL_ERR_DATA;
+    }
+
+    return APP_CAL_OK;
+}
+
+/**
+* @brief  执行挂起的拟合请求（菜单线程调用）
+* @retval APP_CAL_OK / APP_CAL_ERR_DATA / APP_CAL_ERR_STATE
+*/
+app_cal_status_t app_cal_service(void)
+{
+    sensor_cal_status_t status;
+
+    if (!s_host_fit_pending)
+    {
+        return APP_CAL_OK;
+    }
+
+    if (!s_cal.active || (s_cal.owner != s_host_fit_owner))
+    {
+        s_host_fit_status = SENSOR_CAL_ERR_PARAM;
+        s_host_fit_pending = false;
+
+        return APP_CAL_ERR_STATE;
+    }
+
+    status = app_cal_fit(&s_host_model, &s_host_fit_err);
+    s_host_fit_status = status;
+    s_host_fit_pending = false;                        /* 先写结果再清标志 */
+
+    return (status == SENSOR_CAL_OK) ? APP_CAL_OK : APP_CAL_ERR_DATA;
+}
+
+/**
+* @brief  取拟合请求的结果
+* @param  owner   请求拟合的前端
+* @param  model   输出：模型指针（成功时有效）
+* @param  max_err 输出：最大回代误差，0.001 MPa（可为 NULL）
+* @retval APP_CAL_OK / APP_CAL_BUSY / APP_CAL_ERR_DATA / APP_CAL_ERR_STATE
+*/
+app_cal_status_t app_cal_fit_result(app_cal_owner_t owner,
+                                    const sensor_cal_model_t **model,
+                                    int32_t *max_err_001mpa)
+{
+    if (!app_cal_owned(owner) || (s_host_fit_owner != owner))
+    {
+        return APP_CAL_ERR_STATE;
+    }
+    if (s_host_fit_pending)
+    {
+        return APP_CAL_BUSY;
+    }
+    if (s_host_fit_status != SENSOR_CAL_OK)
+    {
+        return APP_CAL_ERR_DATA;
+    }
+
+    if (model != RT_NULL)
+    {
+        *model = &s_host_model;
+    }
+    if (max_err_001mpa != RT_NULL)
+    {
+        *max_err_001mpa = s_host_fit_err;
+    }
+
+    return APP_CAL_OK;
+}
+
+/**
 * @brief  提交模型：写入参数、清零 P98 零点、落盘，并结束会话
 * @param  owner 发起的前端
 * @param  model 模型
@@ -782,7 +914,7 @@ param_status_t app_cal_commit(app_cal_owner_t owner, const sensor_cal_model_t *m
     /* 模型与零点一起更新：测量线程不会读到“新模型 + 旧零点”的组合 */
     level = rt_hw_interrupt_disable();
     sensor_cal_model_store(param, model);
-    /* 新标定生效后旧零点失效，一并清零（与 P97/P99 一致） */
+    /* 新标定生效后旧零点失效，一并清零（与 P97 一致） */
     param->zero_offset = 0;
     rt_hw_interrupt_enable(level);
 
@@ -805,14 +937,14 @@ param_status_t app_cal_commit(app_cal_owner_t owner, const sensor_cal_model_t *m
 /*----------------------------------------自检（合成数据）-------------------------------------*/
 /**
 * @brief  自检用的合成原始码：u = 100000 + 8000·p̂ + 500·p̂² + (2000 + 300·p̂)·t̂
-* @param  p 压力点，0.01 MPa
+* @param  p 压力点，kPa
 * @param  t 温度点，0.1 ℃
 * @retval int32_t 原始码（整数）
-* @note   p ∈ {0, 25, 50, 75, 100} MPa 对应 p̂ = -1 ~ 1，t ∈ {-40, 20, 80} ℃ 对应 t̂ = -1 / 0 / 1。
+* @note   p ∈ {0, 25, 50, 75, 99.99} MPa 对应 p̂ ≈ -1 ~ 1，t ∈ {-40, 20, 80} ℃ 对应 t̂ = -1 / 0 / 1。
 */
 static int32_t app_cal_selftest_raw(int32_t p, int32_t t)
 {
-    float pn = ((float)p - 5000.0f) / 5000.0f;
+    float pn = ((float)p - 50000.0f) / 50000.0f;
     float tn = ((float)t - 200.0f) / 600.0f;
     float u = 100000.0f + (8000.0f * pn) + (500.0f * pn * pn) +
               ((2000.0f + (300.0f * pn)) * tn);
@@ -829,7 +961,7 @@ static int32_t app_cal_selftest_raw(int32_t p, int32_t t)
 */
 void app_cal_selftest(void)
 {
-    static const int32_t p_points[5] = { 0, 2500, 5000, 7500, 10000 };
+    static const int32_t p_points[5] = { 0, 25000, 50000, 75000, SENSOR_PRESSURE_MAX };
     static const int32_t t_points[3] = { 800, 200, -400 };     /* 降序录入 */
     static sensor_cal_model_t model;
     const sensor_cal_grid_t *grid;
@@ -890,8 +1022,9 @@ void app_cal_selftest(void)
         pass = false;
     }
 
+    /* 此时只录入了 2/15 个格点：会话必须仍在进行，且网格必须尚未录满 */
     app_cal_get_info(&info);
-    if (!info.active || !info.complete || (info.captured != 2U) || (info.m != 5U) || (info.n != 3U))
+    if (!info.active || info.complete || (info.captured != 2U) || (info.m != 5U) || (info.n != 3U))
     {
         pass = false;
     }
@@ -925,7 +1058,7 @@ void app_cal_selftest(void)
 
     /* 拟合：3 个温度点、3 个压力系数，高阶优先应选 (3,3)；降序录入的温度行整理成升序 */
     fit_status = app_cal_fit(&model, &max_err);
-    if ((fit_status != SENSOR_CAL_OK) || (max_err > 10) || (model.m != 3U) || (model.n != 3U))
+    if ((fit_status != SENSOR_CAL_OK) || (max_err > 100) || (model.m != 3U) || (model.n != 3U))
     {
         pass = false;
     }

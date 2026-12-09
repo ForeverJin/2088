@@ -1,0 +1,89 @@
+/************************************************************************************************/
+/**
+* @file               app_modbus.h
+* @author             2088 Project
+* @brief              Modbus RTU 从站：帧解析、寄存器表、485 线程与 485 标定前端。
+*
+*                     分工：
+*                       - bsp_rs485.c 只管 UART2 字节收发与 DE 方向；
+*                       - 本模块判帧（最后一个字节后静默 ≥3.5 字符）、CRC、功能码、
+*                         寄存器读写、参数落盘，以及通过 app_cal 的上位机标定流程。
+*
+*                     寄存器表是“草案 v0”（../DOC/Modbus寄存器表_2088_草案.md）：
+*                     正式协议文档到位后只改 app_modbus.c 的 s_regs[]，引擎不用动。
+*
+**************************************************************************************************
+* @attention
+* 帧约定（沿用同平台 MiGan 从站的做法）：
+*   - FC03/04 读、FC06 写单个、FC16 写多个；其它功能码 → 异常 01；
+*   - 坏 CRC、地址不符 → 静默丢弃（不应答）；广播（地址 0）只执行写、不应答；
+*   - 读未映射地址填 0；写未映射/只读 → 异常 02；数量/值越界 → 异常 03；
+*   - 设备侧失败（未标定、标定忙、落盘失败）→ 异常 04；
+*   - 每次写请求成功后立即 param_save()（FC16 一帧只写一次 Flash）。
+*
+* 从站地址/波特率复用 P14/P15：P14=地址 1~247，P15=波特率代号
+* （0=9600、1=19200、2=38400、3=115200），8N1 固定。写这两个寄存器成功后，
+* 应答先用旧配置发完，再切换（见 modbus_sync_config）。
+*
+* 485 标定前端（APP_CAL_OWNER_HOST）只做“设备自采”：上位机发命令、读进度；
+* 拟合经 app_cal_fit_request() 交给菜单线程执行（拟合链约 500~604 B 栈，本线程只有 448 B）。
+*
+**************************************************************************************************
+* @attention
+* Copyright (c) CEC Huada Electronic Design Co.,Ltd. All rights reserved.
+*
+**************************************************************************************************
+*/
+
+/* 避免头文件重复引用 */
+#ifndef APP_MODBUS_H
+#define APP_MODBUS_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*------------------------------------------includes--------------------------------------------*/
+#include <rtthread.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+/*-------------------------------------------defines--------------------------------------------*/
+#define APP_MODBUS_MAX_FRAME            (64U)       /* 与 bsp_rs485 接收环一致；超长帧丢弃 */
+#define APP_MODBUS_MAX_RESPONSE         (48U)       /* 5 + 2×16 + 2，读数量上限 16 */
+#define APP_MODBUS_MAX_READ_REGS        (16U)
+#define APP_MODBUS_VERSION              (0x0100U)   /* 草案 v0：主版本.次版本 */
+
+/*-------------------------------------------functions------------------------------------------*/
+/**
+* @brief  初始化 Modbus 从站：按 P14/P15 应用地址与波特率、建 485 线程
+* @retval RT_EOK 成功；其他值为线程创建失败
+* @note   必须在 param_init() 之后、bsp_rs485_init() 之后调用。
+*         编译开关 DPS_USING_RS485=0 时直接返回 RT_EOK，不建线程。
+*/
+rt_err_t app_modbus_init(void);
+
+/**
+* @brief  处理一帧 Modbus RTU 请求（纯函数，不碰 UART）
+* @param  req  请求帧（含 CRC）
+* @param  len  请求长度
+* @param  resp 应答缓冲（至少 APP_MODBUS_MAX_RESPONSE 字节）
+* @retval uint16_t 应答长度；0 = 不应答（坏 CRC、地址不符、广播写、广播读）
+* @note   供 485 线程与自检共用。
+*/
+uint16_t app_modbus_handle(const uint8_t *req, uint16_t len, uint8_t *resp);
+
+#if defined(DPS_MODBUS_SELFTEST) && (DPS_MODBUS_SELFTEST != 0)
+/**
+* @brief  协议引擎自检：灌合成帧检查读写/异常/广播，不依赖 485 硬件
+* @retval 无
+* @note   不修改参数（只用越界写与广播失败用例）；结果打印到 RTT：modbus selftest: PASS/FAIL。
+*/
+void app_modbus_selftest(void);
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* APP_MODBUS_H */

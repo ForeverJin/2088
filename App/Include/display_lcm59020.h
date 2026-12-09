@@ -2,21 +2,31 @@
 /**
 * @file               display_lcm59020.h
 * @author             2088 Project
-* @brief              第一版显示后端：LCM59020 段码 LCD（HT1620，1/4 Duty、1/3 Bias）。
+* @brief              屏幕 A 显示后端：LCM59020 段码 LCD（HT1620 四线，4 COM）。
 *
 *                     本文件是“面板层”：负责 LCM59020 的段码表、数码管字符和语义图标到
 *                     S/X 段的映射；底层时序由 ht1620.c 负责。应用代码应使用 display.h
 *                     的通用接口，只有上板调试段码时才直接调用本文件的 lcm59020_* 接口。
+*                     display_screen_show() 的段码实现从屏幕无关的 display_screen_t 里按
+*                     版面类型（kind + number）取主值或短标记，自己排到通用字段（≤5 字符，
+*                     D1~D5），并显示 unit 和 progress 刻度；页面模型不需要预排版。
 *
-*                     段码表依据 ../DOC/LCM59020_段码排布说明.md 第 6 节整理：
-*                       - 数码管 D1~D5 为大号、D6~D8 为小号，共 8 位；
-*                       - 数字段 A~G 的 COM 分布在大/小号之间不同，已在 .c 表内逐个映射；
-*                       - X1~X21 为顶部弧形刻度，S1~S34 为状态/单位图标（见下方别名）。
+*                     段表索引 = HT1620 芯片 SEG 号（0~27），功能取自
+*                     ../DOC/LCM59020_段码排布说明.md 第 6 节的 PIN 表。显示板接线
+*                     （2026-12-07 修订）：
+*                       - 玻璃 SEG1~SEG28（U2 PIN5~PIN32）<- 芯片 SEG0~SEG27
+*                       - 芯片 SEG28~SEG31 未接
+*                     即：玻璃 SEGn 用芯片 SEG(n-1)，全段连续。
+*                     数组索引直接写芯片 SEG 号，不再做二次换算。
+*
+*                     数码管 D1~D8（5 大 + 3 小）与 S1~S34、X1~X21 均已接线；
+*                     D6~D8 位于左下角，通用显示字段不使用（LCM59020_TEXT_DIGITS=5），
+*                     需要时用 lcm59020_show_char()/lcm59020_set_bit() 直接访问。
 *
 * @attention
-* 资料冲突：模组说明写 CS 高有效、RC 256K 时钟；HT1620 手册为 CS 低有效、32.768kHz 晶振。
-* 底层按 HT1620 手册实现（CS 低有效，不发时钟源命令）；若实物 CS 经反相器，改 ht1620.c
-* 的 HT1620_CS_ACTIVE_HIGH。COM1~COM4 按顺序对应 HT1620 COM0~COM3，上板整行错位时先核对。
+* 新显示板 U4 = HT1620（CS# 低有效、四线含 RD#），U2 = LCD59020（1/4 Duty、1/3 Bias）。
+* HT1620 固定 1/3 Bias + 4 COM，内部电荷泵产生 VEE=-VDD/2，VLCD≈1.5×VDD。
+* COM1~COM4 按顺序对应 HT1620 COM0~COM3，上板整行错位时先核对接线。
 *
 **************************************************************************************************
 * @attention
@@ -41,13 +51,15 @@ extern "C" {
 #if DPS_DISPLAY_LCM59020
 
 /*-------------------------------------------defines--------------------------------------------*/
-#define LCM59020_SEG_COUNT              (32U)       /* HT1620 显示 RAM 地址数 */
+#define LCM59020_SEG_COUNT              (32U)       /* HT1620 显示 RAM 地址数；本板接 SEG0~SEG27（SEG28~SEG31 未接） */
 #define LCM59020_COM_COUNT              (4U)        /* 1/4 Duty */
-#define LCM59020_DIGIT_COUNT            (8U)        /* D1~D8 */
+#define LCM59020_DIGIT_COUNT            (8U)        /* 硬件数码管 D1~D8（D6~D8 为左下角小数码管） */
+#define LCM59020_TEXT_DIGITS            (5U)        /* 通用显示字段位数：D1~D5（大数码管一排） */
 
 /*-----------------------------------------type define------------------------------------------*/
 /**
 * @brief  数码管位置（D1 为第 1 位，具体左/右顺序以面板丝印为准）
+* @note   D1~D5 为大号（中部一排），D6~D8 为左下角小号；均可用，通用显示只用 D1~D5。
 */
 typedef enum
 {
@@ -56,9 +68,9 @@ typedef enum
     LCM59020_D3,                /* 大号 */
     LCM59020_D4,                /* 大号 */
     LCM59020_D5,                /* 大号 */
-    LCM59020_D6,                /* 小号 */
-    LCM59020_D7,                /* 小号 */
-    LCM59020_D8,                /* 小号 */
+    LCM59020_D6,                /* 小号，左下角 */
+    LCM59020_D7,                /* 小号，左下角 */
+    LCM59020_D8,                /* 小号，左下角 */
     LCM59020_DIGIT_NUM
 } lcm59020_digit_t;
 
@@ -172,7 +184,7 @@ void lcm59020_flush(void);
 
 /**
 * @brief  直接设置/清除一个显示点（上板核对段码用）
-* @param  seg SEG 线号 0~31
+* @param  seg HT1620 SEG 号 0~31（本板接 0~27，SEG28~SEG31 未接）
 * @param  com COM 序号 0~3（对应模组 COM1~COM4）
 * @param  on  true=点亮
 */
@@ -180,7 +192,7 @@ void lcm59020_set_bit(uint8_t seg, uint8_t com, bool on);
 
 /**
 * @brief  读取影子 RAM 中的一个显示点
-* @param  seg SEG 线号 0~31
+* @param  seg HT1620 SEG 号 0~31（本板接 0~27，SEG28~SEG31 未接）
 * @param  com COM 序号 0~3
 * @retval true=点亮；越界返回 false
 */
@@ -202,14 +214,14 @@ void lcm59020_set_mark(uint8_t pos, bool on);
 
 /**
 * @brief  在指定数码管上显示一个字符（面板原始接口）
-* @param  pos 数码管位置（0~7）
+* @param  pos 数码管位置（0~7，对应 D1~D8）
 * @param  ch  支持 0~9、A/a、b/B、C、c、d/D、E、F、H、h、L、P、r、t、U/u、'-'、空格
 * @note   只改影子 RAM，需 lcm59020_flush() 生效。
 */
 void lcm59020_show_char(uint8_t pos, char ch);
 
 /**
-* @brief  段码全量测试图：显示 12345678 并点亮全部 X/S 符号
+* @brief  段码全量测试图：D1~D8 显示 12345678 并点亮全部 X/S 符号
 * @note   用于核对段码映射/COM 行序，正式产品不要调用。
 */
 void lcm59020_test_pattern(void);

@@ -61,7 +61,7 @@ void SysTick_Handler(void)
 * @brief  微秒级忙等延时（覆盖 kservice.c 中的 RT_WEAK 空实现）
 * @param  us 延时时长（微秒），建议 >= 1
 * @retval 无
-* @note   只用于 CS1237 这类需要亚微秒级电平保持的位操作。
+* @note   只用于 HT1620 写时序、GX1832 单总线这类需要微秒级电平保持的位操作。
 *         不能用 std_delayus()：它直接改写 SysTick->LOAD/VAL，会破坏 RT-Thread 节拍。
 *         循环次数按 48MHz 粗略标定（约 3 个周期/次迭代，取偏慢值），
 *         系统时钟变化后需重新核对；此处不追求 1us 精度。

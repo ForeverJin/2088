@@ -15,9 +15,10 @@
 
 /*------------------------------------------includes--------------------------------------------*/
 #include <rtthread.h>
+#include "rtconfig.h"
 #include "interrupts.h"
-#include "cs1237.h"
 #include "dps_rtt.h"
+#include "bsp_rs485.h"
 
 /*------------------------------------------variables-------------------------------------------*/
 /* Nano头文件未导出当前线程指针（cpuport.c同样自行extern） */
@@ -50,33 +51,19 @@ void SVC_Handler(void)
 /******************************************************************************/
 /*                            外设中断服务程序                                 */
 /******************************************************************************/
+/* 当前没有外设使用 EXTI0/EXTI1：按键为周期轮询，JHM1400F 轮询状态字，
+ * GX1832 单总线为位操作。新外设需要 EXTI 时在这里追加 xxx_IRQHandler，
+ * 并在 interrupts.h 声明。 */
+
 /**
-* @brief  EXTI Line 0/1 中断：PF1（CS1237 DOUT）下降沿 = 一次转换完成
+* @brief  UART2 中断服务程序（RS485 接收）
 * @retval 无
-* @note   ISR 只清挂起位并释放信号量，24 位数据的位操作读取仍在测量线程里完成。
-*         必须包 rt_interrupt_enter/leave：非 SMP 版 rt_schedule() 用
-*         rt_interrupt_nest 判断上下文，漏掉会在中断里直接切换线程栈。
-*         CS1237_USING_DOUT_EXTI=0 时不会使能该中断，分支只做防御性清挂起。
+* @note   只压环/清标志，不调用内核 API；帧解析在 app_modbus 线程。
 */
-void EXTI0_1_IRQHandler(void)
+void UART2_IRQHandler(void)
 {
-    rt_interrupt_enter();
-
-#if CS1237_USING_DOUT_EXTI
-    if (std_exti_get_pending_status(DPS_CS1237_DOUT_EXTI_LINE))
-    {
-        cs1237_dout_falling_isr();
-    }
-#else
-    if (std_exti_get_pending_status(DPS_CS1237_DOUT_EXTI_LINE))
-    {
-        std_exti_clear_pending(DPS_CS1237_DOUT_EXTI_LINE);
-    }
-#endif
-
-    rt_interrupt_leave();
+    bsp_rs485_rx_isr();
 }
-
 
 /******************************************************************************/
 /*                       RT-Thread 内核接管的中断入口                          */
