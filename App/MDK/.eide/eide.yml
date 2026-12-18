@@ -226,8 +226,8 @@ targets:
               isChecked: true
               isStartup: true
               mem:
-                size: "0xfc00"
-                startAddr: "0x8000000"
+                size: "0xfc0dc00"
+                startAddr: "0x8002000"
               tag: IROM
             - id: 2
               isChecked: false
@@ -358,8 +358,8 @@ targets:
               isChecked: true
               isStartup: true
               mem:
-                size: "0xfc00"
-                startAddr: "0x8000000"
+                size: "0xfc0dc00"
+                startAddr: "0x8002000"
               tag: IROM
             - id: 2
               isChecked: false

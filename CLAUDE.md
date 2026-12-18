@@ -58,6 +58,15 @@ cd "App/MDK"
 
 成功判据：退出码 0，且 `build_log.txt` 中出现 `0 Error(s)`。
 
+**Bootloader 命令行构建**（独立镜像，入口 `0x08000000`；分区/协议/上位机见下文“Bootloader”一节）
+
+```bash
+cd "Bootloader/MDK"
+"D:/keil_stm32/UV4/UV4.exe" -b 2088BL.uvprojx -j0 -o build_log.txt
+```
+
+成功判据同上；产物 `Bootloader/MDK/Objects/2088BL.axf|hex`。
+
 **Keil 命令行烧录**
 
 ```bash
@@ -119,6 +128,26 @@ RAM = RW + ZI，总共 6144 B。默认构建（`-O3`）剩 **1056 B（17%）**�
 | 中断（MSP 512 B） | 512 | 96 最高（SysTick） | `SysTick_Handler → rt_os_tick_callback → rt_tick_increase → rt_timer_check`；UART2 24 B、HardFault 112 B |
 
 日志服务 `app_log_service()` 运行在菜单线程，最深 332 B（`app_log_report → rt_snprintf`），小于菜单线程的 604 B，不单独占栈；`DPS_USING_LOG=0` 或 `DPS_USING_RTT=0` 时整段条件编译剔除。
+
+## Bootloader（`Bootloader/`，RS485 有线升级）
+
+单槽方案：只存一套应用镜像，Bootloader 只负责“有线刷固件”。分区表唯一来源 `Bootloader/Include/bl_layout.h`（带编译期自检）：
+
+| 区域 | 地址 | 大小 | 说明 |
+|---|---|---|---|
+| Bootloader 代码 | `0x08000000`–`0x08001DFF` | 7.5 KB | `Bootloader/MDK/2088BL.uvprojx`，IROM `0x1E00` |
+| 启动记录 | `0x08001E00`–`0x08001FFF` | 512 B | `bl_record_t`：magic / length / crc32 / check |
+| 应用 | `0x08002000`–`0x0800FBFF` | 55 KB | IROM 起始 `0x08002000`、大小 `0xDC00`（uvprojx 的 `<Cpu>`/`IROM`/`OCR_RVCT4` 与两份 eide.yml） |
+| 参数 A/B | `0x0800FC00`–`0x0800FFFF` | 1 KB | `param.c`，地址不变 |
+
+- **入口**（`Bootloader/Source/main.c`）：上电同时按住 **KEY2 + KEY3** → 留在升级模式；否则 `bl_boot_check()` 校验启动记录（CRC32 + 向量表），通过则跳转 `APP_BASE`，否则留在升级模式。跳转前把 WRP bit0 清 0（保护 `0x08000000` 起 8 KB），应用运行期间 Bootloader 与启动记录不可擦写。
+- **提交点**：升级过程（BEGIN/DATA）不要求改记录；`END` 重算整片 CRC32 并检查向量表，全部通过才擦写启动记录。提交前任何掉电都会让上电校验失败 → 停在升级模式等重传，不变砖。
+- **首次烧录采纳**：启动记录页整页空白（例如 J-Link 直接烧了 Bootloader + 应用两个 hex）且向量表合理时，按应用区最后一个非空页算长度/CRC32 并写入记录。
+- **协议**（`Bootloader/Include/bl_proto.h` 文件头有完整帧格式）：自定义帧 `AA 55 | CMD | SEQ | LEN(2) | PAYLOAD | CRC16(2)`（小端，Modbus CRC16 覆盖 CMD..PAYLOAD）；命令 PING=0x01 / BEGIN=0x02 / DATA=0x03（SEQ=页号，每帧 ≤512 B）/ END=0x04 / REBOOT=0x05，应答 CMD|0x80、负载首字节 STATUS。RS485 半双工、8N1、固定波特率 `BL_UART_BAUD`（115200，见 `Bootloader/Include/bl_uart.h`，默认与上位机一致）。
+- **上位机**：`python tools/bl_flash.py --port COM5 flash App/MDK/Objects/2088.hex`（另有 `--ping` / `--reboot`）；HEX 基址必须是 `0x08002000`。9600 波特刷 36 KB 约 1 分钟，115200 约 5 秒。
+- **烧录注意**：Keil 保持 “Erase Sectors”；整片擦除会清掉 Bootloader/启动记录/参数。**改了应用后用 J-Link 直接下载新应用**：旧启动记录还在、CRC 不符 → 上电停在升级模式，用 `bl_flash.py` 刷一遍即可（`END` 重写记录），或在整片擦除后先烧 Bootloader 再烧应用。
+- **组成**：Bootloader 复用 `App/Source/common.c`（系统时钟）和 `App/Include/dps_board.h`（引脚）；不使用 RT-Thread/RTT。`bl_sys.c` 用 SysTick 1 ms 仅做时基（`SysTick_Handler` 覆盖 startup.s 弱定义），跳转前关闭。升级时段码屏不驱动（无显示）。`-O3` 下约 3.9 KB（`Code=3696 RO=256 RW=16 ZI=1560`）。
+- **EIDE**：Bootloader 只有 Keil 工程；应用新增源文件仍按下一节两处登记。
 
 ## 新增源文件的登记——最常见的链接错误
 
@@ -199,10 +228,11 @@ startup.s  →  SystemInit (Drivers/CMSIS/Device/system.c)  →  rtthread_startu
 
 ## 参数持久化（`param.c` / `param.h`）
 
-产品参数（P1、P2、P9～P15、P17 + 标定/零点/曲面模型）存放在 Flash 最后两页，应用 IROM 已收缩到 `0xFC00`：
+产品参数（P1、P2、P9～P15、P17 + 标定/零点/曲面模型）存放在 Flash 最后两页，分区表见 `Bootloader/Include/bl_layout.h`：
 
 ```
-0x08000000 ~ 0x0800FBFF   应用代码（uvprojx 与 eide.yml 的 IROM 均为 0xFC00）
+0x08000000 ~ 0x08001FFF   Bootloader + 启动记录（8 KB，见 Bootloader 一节）
+0x08002000 ~ 0x0800FBFF   应用代码（uvprojx 与 eide.yml 的 IROM 均为 0x08002000 / 0xDC00）
 0x0800FC00 ~ 0x0800FDFF   参数槽 A（512 B 页）
 0x0800FE00 ~ 0x0800FFFF   参数槽 B（512 B 页）
 ```
@@ -220,7 +250,7 @@ startup.s  →  SystemInit (Drivers/CMSIS/Device/system.c)  →  rtthread_startu
 - 字段顺序/类型变化会改变掉电存储格式，必须同时递增 `param.c` 的 `PARAM_VERSION`；记录大小必须保持 4 字节整数倍（有编译期断言）。
 - `param_save()` 同步阻塞约 3–5 ms，不可在中断中调用；**现在是菜单线程与 485 线程两个写者**，`param.c` 内部有静态互斥量把落盘串行化（`param_init()` 里 `rt_mutex_init`，`param_save()`/`param_factory_reset()` 内取放），调用点不用改。
 - 默认值在 `param.c` 的 `s_defaults`（说明书未给出默认值，全部为 0 并标注待确认）；**修改参数范围/步长只改 `app_menu.c` 的 `s_menu_items[]`，改默认值只改 `s_defaults`**。
-- 改 IROM 大小必须在 `uvprojx` 的 `IROM`/`OCR_RVCT4` 与 `eide.yml` 的 `mem.size` 两处同步；如果恢复成 `0x10000`，链接出的代码可能覆盖参数页。
+- 改 IROM 起始/大小必须在 `uvprojx` 的 `<Cpu>`/`IROM`/`OCR_RVCT4` 与两份 `eide.yml` 的 `startAddr`/`mem.size` 同步，并与 `Bootloader/Include/bl_layout.h` 的自检一致；如果越过 `0x0800FC00`，链接出的代码可能覆盖参数页。
 
 ## 板级 I/O（`dps_board.h` 是引脚的唯一来源）
 
