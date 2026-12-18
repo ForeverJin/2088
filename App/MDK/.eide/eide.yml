@@ -189,7 +189,7 @@ targets:
             - id: 1
               isChecked: true
               mem:
-                size: "0x1800"
+                size: "0x17F8"
                 startAddr: "0x20000000"
               noInit: false
               tag: IRAM
@@ -321,7 +321,7 @@ targets:
             - id: 1
               isChecked: true
               mem:
-                size: "0x1800"
+                size: "0x17F8"
                 startAddr: "0x20000000"
               noInit: false
               tag: IRAM

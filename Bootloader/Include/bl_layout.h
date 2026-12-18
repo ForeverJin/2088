@@ -59,6 +59,15 @@ extern "C" {
 #define BL_PARAM_BASE                   (0x0800FC00UL)
 #define BL_PARAM_SIZE                   (0x400UL)            /* 参数槽 A/B 各一页 */
 
+/* RAM 握手字（应用 → Bootloader 的单向请求）：应用要进升级模式时往 BL_HANDSHAKE_ADDR
+ * 写 {BL_HANDSHAKE_MAGIC, ~BL_HANDSHAKE_MAGIC} 再软件复位（NVIC_SystemReset）。
+ * Bootloader 上电读到它且复位原因为软件复位 → 直接进升级模式（读后总是清零）。
+ * 占用 6 KB RAM 的最后 8 字节：应用工程 IRAM 大小已缩到 0x17F8 把这段留空。 */
+#define BL_RAM_BASE                     (0x20000000UL)
+#define BL_RAM_SIZE                     (0x1800UL)           /* 6 KB */
+#define BL_HANDSHAKE_ADDR               (BL_RAM_BASE + BL_RAM_SIZE - 8UL)
+#define BL_HANDSHAKE_MAGIC              (0x5AA5C0DEUL)
+
 /*-----------------------------------------type define------------------------------------------*/
 /* 分区自检：任何一条不成立都编译失败。改分区时先让这里通过，再同步工程设置。 */
 typedef char bl_layout_check_wrp_block[((BL_RECORD_BASE + BL_RECORD_SIZE) - BL_CODE_BASE) == 0x2000UL ? 1 : -1]; /* BL 区 = 8 KB WRP 粒度 */
@@ -68,6 +77,7 @@ typedef char bl_layout_check_vtor_align[(APP_BASE % 256UL) == 0UL ? 1 : -1];    
 typedef char bl_layout_check_page_align[(APP_BASE % BL_FLASH_PAGE_SIZE) == 0UL ? 1 : -1];
 typedef char bl_layout_check_param_border[APP_END == BL_PARAM_BASE ? 1 : -1];
 typedef char bl_layout_check_flash_end[(BL_PARAM_BASE + BL_PARAM_SIZE) == (BL_FLASH_BASE + BL_FLASH_TOTAL_SIZE) ? 1 : -1];
+typedef char bl_layout_check_handshake_ram_end[(BL_HANDSHAKE_ADDR + 8UL) == (BL_RAM_BASE + BL_RAM_SIZE) ? 1 : -1];
 
 #ifdef __cplusplus
 }

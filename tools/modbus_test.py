@@ -5,6 +5,7 @@
     python tools/modbus_test.py --port COM5                 # 冒烟测试（读实时/参数/快照）
     python tools/modbus_test.py --port COM5 --scan          # 扫描从站地址与波特率
     python tools/modbus_test.py --port COM5 --cal           # 交互式跑一遍 485 标定（设备自采）
+    python tools/modbus_test.py --port COM5 --bootloader    # 让应用复位进 Bootloader 升级模式
     python tools/modbus_test.py --crc "01 03 00 00 00 01"   # 只补 CRC，不连设备
 
 寄存器表见 ../DOC/Modbus寄存器表_2088_草案.md。
@@ -36,6 +37,7 @@ REG_P14 = 0x0015
 REG_P15 = 0x0016
 REG_ZERO_CMD = 0x0020
 REG_FACTORY_CMD = 0x0021
+REG_BOOT_CMD = 0x0022
 
 REG_CAL_CTRL = 0x0200
 REG_CAL_M = 0x0201
@@ -275,6 +277,7 @@ def main() -> int:
     parser.add_argument("--addr", type=int, default=1)
     parser.add_argument("--scan", action="store_true", help="扫描地址与波特率")
     parser.add_argument("--cal", action="store_true", help="交互式 485 标定（设备自采）")
+    parser.add_argument("--bootloader", action="store_true", help="写动作寄存器 0x0022 让应用复位进 Bootloader")
     parser.add_argument("--crc", help="给十六进制帧补 CRC，例如 \"01 03 00 00 00 01\"")
     args = parser.parse_args()
 
@@ -295,7 +298,14 @@ def main() -> int:
 
     modbus = Modbus(args.port, args.baud, args.addr)
     try:
-        if args.cal:
+        if args.bootloader:
+            try:
+                modbus.write(REG_BOOT_CMD, ACTION_MAGIC)
+                print("已发送进入 Bootloader 指令，设备将复位进入升级模式")
+                print("随后用 python tools/bl_flash.py --port ... flash 固件.hex 刷写")
+            except RuntimeError as exc:
+                print(f"未收到应答（{exc}）：设备可能已在 Bootloader，直接改用 tools/bl_flash.py")
+        elif args.cal:
             calibration(modbus)
         else:
             smoke(modbus)

@@ -131,7 +131,7 @@ RAM = RW + ZI，总共 6144 B。默认构建（`-O3`）剩 **1056 B（17%）**�
 
 ## Bootloader（`Bootloader/`，RS485 有线升级）
 
-单槽方案：只存一套应用镜像，Bootloader 只负责“有线刷固件”。分区表唯一来源 `Bootloader/Include/bl_layout.h`（带编译期自检）：
+单槽方案：只存一套应用镜像，Bootloader 只负责“有线刷固件”。分区表唯一来源 `Bootloader/Include/bl_layout.h`（带编译期自检）；**完整协议、流程、示例帧与掉电语义见 `Bootloader/README.md`**：
 
 | 区域 | 地址 | 大小 | 说明 |
 |---|---|---|---|
@@ -140,13 +140,13 @@ RAM = RW + ZI，总共 6144 B。默认构建（`-O3`）剩 **1056 B（17%）**�
 | 应用 | `0x08002000`–`0x0800FBFF` | 55 KB | IROM 起始 `0x08002000`、大小 `0xDC00`（uvprojx 的 `<Cpu>`/`IROM`/`OCR_RVCT4` 与两份 eide.yml） |
 | 参数 A/B | `0x0800FC00`–`0x0800FFFF` | 1 KB | `param.c`，地址不变 |
 
-- **入口**（`Bootloader/Source/main.c`）：上电同时按住 **KEY2 + KEY3** → 留在升级模式；否则 `bl_boot_check()` 校验启动记录（CRC32 + 向量表），通过则跳转 `APP_BASE`，否则留在升级模式。跳转前把 WRP bit0 清 0（保护 `0x08000000` 起 8 KB），应用运行期间 Bootloader 与启动记录不可擦写。
+- **入口**（`Bootloader/Source/main.c`）：① 上电同时按住 **KEY2 + KEY3**；② 应用运行时写 Modbus 动作寄存器 **0x0022**（值 `0x5AA5`，`app_modbus.c`）：应用往 RAM 握手字 `0x200017F8` 写 `BL_HANDSHAKE_MAGIC`（`0x5AA5C0DE`）+反码并软复位，Bootloader 见“软件复位标志 + 魔数”进入升级模式（读后总是清零）；③ 以上都没有时 `bl_boot_check()` 校验启动记录（CRC32 + 向量表），通过则跳转 `APP_BASE`，否则留在升级模式。跳转前把 WRP bit0 清 0（保护 `0x08000000` 起 8 KB）。应用工程 IRAM 已缩到 `0x17F8`，把 6 KB RAM 最后 8 字节留给握手区（应用在 `app_modbus.c` 里 include `Bootloader/Include/bl_layout.h`）。
 - **提交点**：升级过程（BEGIN/DATA）不要求改记录；`END` 重算整片 CRC32 并检查向量表，全部通过才擦写启动记录。提交前任何掉电都会让上电校验失败 → 停在升级模式等重传，不变砖。
 - **首次烧录采纳**：启动记录页整页空白（例如 J-Link 直接烧了 Bootloader + 应用两个 hex）且向量表合理时，按应用区最后一个非空页算长度/CRC32 并写入记录。
 - **协议**（`Bootloader/Include/bl_proto.h` 文件头有完整帧格式）：自定义帧 `AA 55 | CMD | SEQ | LEN(2) | PAYLOAD | CRC16(2)`（小端，Modbus CRC16 覆盖 CMD..PAYLOAD）；命令 PING=0x01 / BEGIN=0x02 / DATA=0x03（SEQ=页号，每帧 ≤512 B）/ END=0x04 / REBOOT=0x05，应答 CMD|0x80、负载首字节 STATUS。RS485 半双工、8N1、固定波特率 `BL_UART_BAUD`（115200，见 `Bootloader/Include/bl_uart.h`，默认与上位机一致）。
-- **上位机**：`python tools/bl_flash.py --port COM5 flash App/MDK/Objects/2088.hex`（另有 `--ping` / `--reboot`）；HEX 基址必须是 `0x08002000`。9600 波特刷 36 KB 约 1 分钟，115200 约 5 秒。
+- **上位机**：`python tools/bl_flash.py --port COM5 flash App/MDK/Objects/2088.hex`（另有 `--ping` / `--reboot`）；HEX 基址必须是 `0x08002000`。应用在运行时也可先 `python tools/modbus_test.py --port COM5 [--baud 9600] --bootloader`（写 0x0022=0x5AA5）让设备自动复位进升级模式，不必按按键。
 - **烧录注意**：Keil 保持 “Erase Sectors”；整片擦除会清掉 Bootloader/启动记录/参数。**改了应用后用 J-Link 直接下载新应用**：旧启动记录还在、CRC 不符 → 上电停在升级模式，用 `bl_flash.py` 刷一遍即可（`END` 重写记录），或在整片擦除后先烧 Bootloader 再烧应用。
-- **组成**：Bootloader 复用 `App/Source/common.c`（系统时钟）和 `App/Include/dps_board.h`（引脚）；不使用 RT-Thread/RTT。`bl_sys.c` 用 SysTick 1 ms 仅做时基（`SysTick_Handler` 覆盖 startup.s 弱定义），跳转前关闭。升级时段码屏不驱动（无显示）。`-O3` 下约 3.9 KB（`Code=3696 RO=256 RW=16 ZI=1560`）。
+- **组成**：Bootloader 复用 `App/Source/common.c`（系统时钟）和 `App/Include/dps_board.h`（引脚）；不使用 RT-Thread/RTT。`bl_sys.c` 用 SysTick 1 ms 仅做时基（`SysTick_Handler` 覆盖 startup.s 弱定义），跳转前关闭。升级时段码屏不驱动（无显示）。`-O3` 下约 3.9 KB（`Code=3748 RO=256 RW=16 ZI=1560`）。
 - **EIDE**：Bootloader 只有 Keil 工程；应用新增源文件仍按下一节两处登记。
 
 ## 新增源文件的登记——最常见的链接错误
@@ -426,13 +426,13 @@ L <秒>s P=<压力> W=<重量> r=<原始值> c=<标定有效> s=<饱和> T=<温�
 - **判帧**：485 线程看到缓冲里有字节后，等“最后一个字节后静默 ≥3.5 字符”再取帧：9600→5 ms、19200→3 ms、38400→2 ms、115200→1 ms（`s_gap_ticks`）。帧长上限 64 B，超长/溢出只丢帧并限流打日志。
 - **发送**：`bsp_rs485_send()`：清 TC → 先清接收环 → DE 高 → 逐字节等 TXE → 全部写完**等 TC** → DE 拉低。不能等 TXE 就拉低，否则最后一个字节被截断。发送阻塞约等于帧传输时间（9600 下 10 字节约 10 ms），只在 485 线程里调用。
 - **协议**（沿用 MiGan 从站的做法）：FC03/04 读、FC06 写单个、FC16 写多个；坏 CRC 与地址不符静默丢弃；广播只写不应答；读未映射填 0、写未映射异常 02、数量/值越界异常 03、设备侧失败（未标定/采样过期/落盘失败/标定忙）异常 04；每次写请求成功后 `param_save()`（FC16 一帧一次）。
-- **寄存器表是草案 v0**：地址/语义集中在 `app_modbus.c` 的 `s_regs[]`，文档在 `../DOC/Modbus寄存器表_2088_草案.md`（正式协议到了只改表 + 文档，引擎不动）。该文档 3.5/3.6 的 4G/报警节在当前固件中没有对应实现（P4/P7/P8/P11/P31/P32 不在参数结构体里），3.2 中“0x0003、0x0010~0x0014 未映射”也已过时——一律以 `s_regs[]` 为准。表里含实时值（压力/重量/原始码/温度/模型）、P1/P2/P9~P15/P17/P98、动作命令（零点清零、恢复出厂，确认值 0x5AA5）、485 标定块 0x0200~0x0209。P1/P2 在 0x001A/0x001B（只影响面板显示，0x0002 实时压力仍固定 0.01 MPa）。**协议单位保持 0.01 MPa，固件内部是 kPa：** 0x0002 压力、0x0019 零点（`MB_SRC_ZERO_OFFSET`）、0x0209 标定压力都在读写边界用 `modbus_kpa_to_centi_mpa()` / `modbus_centi_mpa_to_kpa()` 换算（×10 / ÷10，四舍五入），寄存器表本身与上位机文档不需要改口径。
+- **寄存器表是草案 v0**：地址/语义集中在 `app_modbus.c` 的 `s_regs[]`，文档在 `../DOC/Modbus寄存器表_2088_草案.md`（正式协议到了只改表 + 文档，引擎不动）。该文档 3.5/3.6 的 4G/报警节在当前固件中没有对应实现（P4/P7/P8/P11/P31/P32 不在参数结构体里），3.2 中“0x0003、0x0010~0x0014 未映射”也已过时——一律以 `s_regs[]` 为准。表里含实时值（压力/重量/原始码/温度/模型）、P1/P2/P9~P15/P17/P98、动作命令（零点清零、恢复出厂、进 Bootloader，确认值 0x5AA5）、485 标定块 0x0200~0x0209。P1/P2 在 0x001A/0x001B（只影响面板显示，0x0002 实时压力仍固定 0.01 MPa）。**协议单位保持 0.01 MPa，固件内部是 kPa：** 0x0002 压力、0x0019 零点（`MB_SRC_ZERO_OFFSET`）、0x0209 标定压力都在读写边界用 `modbus_kpa_to_centi_mpa()` / `modbus_centi_mpa_to_kpa()` 换算（×10 / ÷10，四舍五入），寄存器表本身与上位机文档不需要改口径。
 - **从站地址/波特率复用 P14/P15**：P14=地址 1~247，P15=波特率档 0=9600 / 1=19200 / 2=38400 / 3=115200，8N1 固定。非法值回落 1 / 9600。写 P14/P15 的应答**先用旧配置发完**，下一轮循环再由 `modbus_sync_config()` 切换（换波特率时主站要自行换挡）。
 - **并发**：`param_save()` 现在由菜单线程与 485 线程共用，`param.c` 内部有一个静态互斥量（`param_init()` 建立）；多字段写用 `rt_enter_critical()`/`rt_hw_interrupt_disable()` 包住，避免读到半套参数。
 - **485 标定前端（设备自采）**：用 `APP_CAL_OWNER_HOST`。写 0x0200 开/关会话，0x0209 设压力点，0x0203=10/11 启温度点/压力点采集（设备自己等稳定后录入），0x0203=12 拟合、=13 提交；进度读 0x0206~0x0208。**拟合不在 485 线程执行**：`app_cal_fit_request()` 置请求，菜单线程每轮调 `app_cal_service()` 跑 `app_cal_fit()`（深度约 500 B，485 线程栈放不下），485 线程轮询 `app_cal_fit_result()`；提交（`app_cal_commit()`，含落盘）在 485 线程完成。会话互斥：面板 P96 占着时 485 的 `app_cal_begin()` 返回 `ERR_BUSY`（异常 04）。
 - **零点清零**用 `sensor_get_last_pressure()`（测量线程维护的“未减零点压力”快照），485 线程不跑 `sensor_raw_to_pressure()` 的浮点链；`app_measure` 也缓存了与 P9 无关的重量（`app_measure_last_weight()`），供日志与 485 读取。
 - **开关/自检**：`rtconfig.h` 的 `DPS_USING_RS485`（默认 1；为 0 时模块编译为空、不建线程，但仍要求 `DPS_USING_SENSOR_FIT=1`，否则 `app_modbus.c` 用 `#error` 拦截）。`DPS_MODBUS_SELFTEST=1` 时启动向 `app_modbus_handle()` 灌合成帧（读版本、未映射填 0、越界写、广播、FC16 整段拒绝、坏 CRC、地址不符、标定 begin/abort/未录满拟合），输出 `modbus selftest: PASS/FAIL`。
-- **PC 工具**：`python tools/modbus_test.py --port COMx [--scan|--cal]`，另有 `--crc "01 03 00 00 00 01"` 补 CRC。
+- **PC 工具**：`python tools/modbus_test.py --port COMx [--scan|--cal|--bootloader]`，另有 `--crc "01 03 00 00 00 01"` 补 CRC。`--bootloader` 写 0x0022=0x5AA5，应用应答后软复位进 Bootloader 升级模式。
 
 ## 源码布局与职责
 

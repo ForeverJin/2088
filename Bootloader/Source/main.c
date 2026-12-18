@@ -6,9 +6,10 @@
 *
 *                     启动条件（按顺序）：
 *                       1. 上电同时按住 KEY2 + KEY3：留在升级模式（手动强制）；
-*                       2. 否则 bl_boot_check()：启动记录有效、向量表合理且应用区 CRC32 相符
+*                       2. RAM 握手字 + 软件复位标志（应用经 485 指令请求）：留在升级模式；
+*                       3. 否则 bl_boot_check()：启动记录有效、向量表合理且应用区 CRC32 相符
 *                          → 跳转到 APP_BASE；
-*                       3. 否则（无记录 / 记录无效 / CRC 不符）→ 留在升级模式。
+*                       4. 否则（无记录 / 记录无效 / CRC 不符）→ 留在升级模式。
 *                     升级模式运行 bl_proto_run()（帧格式与命令见 bl_proto.h），
 *                     END 提交成功或 REBOOT 后由协议层复位；复位后正常启动应用。
 *
@@ -77,6 +78,26 @@ static bool bl_entry_hold_requested(void)
 }
 
 /**
+* @brief  应用请求入口：RAM 握手字 + 软件复位标志
+* @retval true=请求进入升级模式
+* @note   只在复位原因为软件复位时认（冷上电 SRAM 内容随机，不会误触发）；
+*         读取后总是清零这两个字，避免残留魔数让之后的无关软件复位再进升级模式。
+*/
+static bool bl_handshake_requested(void)
+{
+    volatile uint32_t *hs = (volatile uint32_t *)BL_HANDSHAKE_ADDR;
+    uint32_t w0 = hs[0];
+    uint32_t w1 = hs[1];
+
+    hs[0] = 0U;
+    hs[1] = 0U;
+
+    return std_rcc_get_reset_flag(RCC_RESET_FLAG_SW) &&
+           (w0 == BL_HANDSHAKE_MAGIC) &&
+           (w1 == (uint32_t)(~BL_HANDSHAKE_MAGIC));
+}
+
+/**
 * @brief  跳转前最后一步（嵌入式汇编）：换栈 → 写 VTOR → 开中断 → 跳转
 * @param  sp        应用初始 MSP（APP_BASE 处第一个字）
 * @param  reset_vec 应用复位向量（APP_BASE + 4，Thumb 地址）
@@ -126,11 +147,16 @@ static void bl_jump_to_app(void)
 int main(void)
 {
     bl_record_t rec;
+    bool hold;
+    bool handshake;
 
     system_clock_config();
     bl_sys_tick_init();
 
-    if (!bl_entry_hold_requested())
+    hold = bl_entry_hold_requested();
+    handshake = bl_handshake_requested();                       /* 总是调用：顺带清掉残留魔数 */
+
+    if (!hold && !handshake)
     {
         if (bl_boot_check(&rec) == BL_APPLICATION_READY)
         {
