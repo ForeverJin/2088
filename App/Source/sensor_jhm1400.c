@@ -38,7 +38,7 @@
 /**
 * @brief  后端初始化
 * @retval 0=成功，-1=失败
-* @note   jhm1400_init() 内部完成引脚配置、NOR 切换、OSR/AFE 配置与首帧丢弃。
+* @note   jhm1400_init() 内部完成引脚配置、CMD 切换、OSR/AFE 配置与首帧丢弃。
 */
 static int32_t sensor_jhm1400_init(void)
 {

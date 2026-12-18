@@ -150,6 +150,8 @@ extern "C" {
  *
  * 协议与 DS18B20 兼容（CT1820/GX1832G）：SKIP ROM(0xCC) + CONVERT(0x44) /
  * READ SCRATCHPAD(0xBE)，12 位分辨率 0.0625 °C，转换时间最长 750 ms。
+ * 2026-12-16 实测：NOPULL 时 PA3 恒为低（R23 外部上拉未生效，待核对焊接/料号），
+ * 开内部上拉后总线空闲为高且器件正常应答；gx1832.c 因此启用 GPIOPU（板上 10k 若存在则并联）。
  * 时基用 rt_hw_us_delay()，单字节/复位脉冲期间关中断保护时序。
  * 本驱动由测量线程每 100 ms 调一次 sensor_temp_update()，用非阻塞状态机
  * （先发起转换、下次调用再读），不阻塞 750 ms。 */
@@ -194,6 +196,30 @@ extern "C" {
  * 100=8x 101=4x 110=2x 111=1x。128x 单次电桥转换 69.6 ms，100 ms 采样周期内可完成。 */
 #define JHM1400_OSR_P                   (0U)
 #define JHM1400_OSR_T                   (0U)
+
+/* JHM1400F 工作模式（编译期切换，改 JHM1400_WORK_MODE 即可）：
+ *   NOR (0)：每次测量完成后自动深度休眠；最低功耗，但休眠时内部电路（含 VDDB）关闭，
+ *            本板外部恒流源 U1 由 VDDB 供电，NOR 下每次唤醒后前端需重新建立；
+ *   CMD (1)：行为同 NOR，但空闲时内部电路保持上电、不深度休眠（当前默认）；
+ *   CYC (2)：按周期自动重复执行最后收到的测量命令；支持片内 IIR 滤波（见下面三个参数），
+ *            读取时直接取最近一次周期结果，不再每次发送测量命令。
+ * 注意：CYC 周期必须 >= 单次转换时间（OSR=128 约 69.6 ms），表 5-1 编码：
+ *   000~111 -> 约 8/16/32/64/128/256/512/1024 ms，建议 MEAS_CYC >= 4（128 ms）。 */
+#define JHM1400_MODE_NOR                (0U)
+#define JHM1400_MODE_CMD                (1U)
+#define JHM1400_MODE_CYC                (2U)
+#ifndef JHM1400_WORK_MODE
+#define JHM1400_WORK_MODE               JHM1400_MODE_CMD
+#endif
+
+/* CYC 模式参数（仅 JHM1400_WORK_MODE == JHM1400_MODE_CYC 时写入 SYS_CFG 0xEE）：
+ *   TM_RATE[2:0]  bit[8:6]：测温频率，000=每周期都测，001=每2次…（表 5-2；用 0xAD 纯电桥时可不管）
+ *   MEAS_CYC[2:0] bit[5:3]：周期编码，见上表（4 ≈ 128 ms）
+ *   IIR_CO[2:0]   bit[2:0]：片内 IIR 系数（表 5-3）：000=关闭(1) 001=2 010=4 011=8 100+=16
+ *                           IIR 越大带宽越低、噪声越小，但响应越慢 */
+#define JHM1400_CYC_TM_RATE             (0U)
+#define JHM1400_CYC_MEAS_CYC            (4U)
+#define JHM1400_CYC_IIR_CO              (3U)
 
 /* AFE 配置寄存器写入（对应 SDK 例程 JHM_press_temp_original 的 CMD_CFG1_REG/CMD_CFG2_REG）：
  *   默认值 0x261A/0x0840 取自 SDK 例程，只适合 SDK 的演示传感器；SDK 原文已注明

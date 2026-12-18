@@ -10,7 +10,7 @@
 *                     本工程使用 CIU32F032 硬件 SPI1；具体引脚尚未确定，集中在 dps_board.h
 *                     的“压力 ADC 方案二”一节（当前为 SPI1 默认引脚占位），确认硬件后只改宏。
 *
-*                     工作方式（NOR 模式，按需测量）：
+*                     工作方式（由 dps_board.h 的 JHM1400_WORK_MODE 选择：NOR / CMD / CYC）：
 *                       - 除 NOP(0xFA) 外，每条命令固定 3 字节：命令 + 2 个数据字节；
 *                       - 命令执行后用 NOP 读回：首字节恒为 status，随后按命令返回数据；
 *                       - 0xAD 返回 24 位补码原始电桥值（DPS_JHM1400_USE_CAL=0，默认）；
@@ -65,11 +65,15 @@ extern "C" {
 
 /* SYS_CFG_REG 的 CAL_EN（bit11）：0=输出 ADC 原始值，1=输出补偿校准后的值 */
 #define JHM1400_SYS_CFG_CAL_EN          (0x0800U)
+/* SYS_CFG_REG 的 POWERON_EN（bit10）：0=测量完自动掉电，1=测量完不掉电 */
+#define JHM1400_SYS_CFG_POWERON_EN      (0x0400U)
 
 /* 状态字（数据手册表 6-3） */
 #define JHM1400_STATUS_BUSY             (0x80U)     /* bit7：1=测量中 */
 #define JHM1400_STATUS_MODE_MASK        (0x60U)     /* bit[6:5]：00 NOR / 01 CYC / 1x CMD */
 #define JHM1400_STATUS_MODE_NOR         (0x00U)
+#define JHM1400_STATUS_MODE_CYC         (0x20U)     /* bit[6:5]=01 */
+#define JHM1400_STATUS_MODE_CMD         (0x40U)     /* bit6=1（1x）表示 CMD 模式 */
 #define JHM1400_STATUS_CRC_ERR          (0x10U)     /* bit4：OTP CRC 失败；未写 OTP 时置 1 属正常 */
 #define JHM1400_STATUS_CAL_EN           (0x08U)     /* bit3：校准计算已启用 */
 #define JHM1400_STATUS_FIFO_MASK        (0x07U)
@@ -93,11 +97,13 @@ typedef enum
 
 /*-------------------------------------------functions------------------------------------------*/
 /**
-* @brief  初始化 JHM1400F：配置 SPI1 与 CSB，切 NOR，设置 OSR/AFE
+* @brief  初始化 JHM1400F：配置 SPI1 与 CSB，切换工作模式，设置 OSR/AFE
 * @param  timeout_ms 每步等待 BUSY 清零/模式切换的超时（ms）
 * @retval JHM1400_OK 成功；JHM1400_ERR_TIMEOUT 等待超时；JHM1400_ERR_COMM 通信异常
-* @note   流程对应 SDK 的 JHM_press_temp_original()：START_NOR → 0xAC 写 OSR →
+* @note   流程对应 SDK 的 JHM_press_temp_original()：切模式（NOR/CMD/CYC，见
+*         dps_board.h 的 JHM1400_WORK_MODE）→ 0xAC 写 OSR →
 *         （校准模式）0xEE 置 CAL_EN → （原始模式）0xEB/0xEC 写 AFE → 丢弃首帧。
+*         CYC 模式还会写 SYS_CFG（周期/IIR）并把测量命令作为最后一个命令使其自动重复。
 *         须在调度器启动后调用（内部用 rt_thread_mdelay 等待）。
 */
 jhm1400_status_t jhm1400_init(uint32_t timeout_ms);

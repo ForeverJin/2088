@@ -18,6 +18,8 @@
 #include "dps_rtt.h"
 
 /*------------------------------------------variables-------------------------------------------*/
+static rt_uint32_t s_delay_ticks_per_us = 0U;       /* SysTick 每微秒计数（首次调用时按 SystemCoreClock 求出） */
+
 #if defined(RT_USING_USER_MAIN) && defined(RT_USING_HEAP)
 /* RT-Thread 内核堆：片上 SRAM 共 6KB，按 2KB 分配给内核堆（RT_USING_HEAP 打开后生效） */
 #define RT_HEAP_SIZE    (2048)
@@ -59,21 +61,77 @@ void SysTick_Handler(void)
 
 /**
 * @brief  微秒级忙等延时（覆盖 kservice.c 中的 RT_WEAK 空实现）
-* @param  us 延时时长（微秒），建议 >= 1
+* @param  us 延时时长（微秒）
 * @retval 无
 * @note   只用于 HT1620 写时序、GX1832 单总线这类需要微秒级电平保持的位操作。
 *         不能用 std_delayus()：它直接改写 SysTick->LOAD/VAL，会破坏 RT-Thread 节拍。
-*         循环次数按 48MHz 粗略标定（约 3 个周期/次迭代，取偏慢值），
-*         系统时钟变化后需重新核对；此处不追求 1us 精度。
+*         用 SysTick->VAL（HCLK 计数，1 µs = 48 个计数）轮询实际流逝的计数，精度不受
+*         优化等级/循环开销影响。旧实现每次调用都做一次软件除法（SystemCoreClock /
+*         3000000）并按 ~3 周期/次估算空循环，48 MHz 下每次调用固定多出约 7 µs、
+*         循环又多花约 2.3 倍时间：GX1832 读时隙采样点被推到下降沿后约 37 µs（要求
+*         15 µs 内），总线永远读回 1。
 */
 void rt_hw_us_delay(rt_uint32_t us)
 {
-    volatile rt_uint32_t loops = us * (SystemCoreClock / 3000000U);
+    rt_uint32_t reload;
+    rt_uint32_t period;
+    rt_uint32_t remaining;
 
-    while (loops > 0U)
+    if (us == 0U)
     {
-        loops--;
-        __NOP();
+        return;
+    }
+
+    reload = SysTick->LOAD;
+
+    if (((SysTick->CTRL & SysTick_CTRL_ENABLE_Msk) == 0U) || (reload == 0U))
+    {
+        /* SysTick 未启动（正常启动流程不会走到这里）：退回保守的忙等循环 */
+        volatile rt_uint32_t loops = us * (SystemCoreClock / 4000000U);
+
+        while (loops > 0U)
+        {
+            loops--;
+            __NOP();
+        }
+        return;
+    }
+
+    if (s_delay_ticks_per_us == 0U)
+    {
+        s_delay_ticks_per_us = SystemCoreClock / 1000000U;
+        if (s_delay_ticks_per_us == 0U)
+        {
+            s_delay_ticks_per_us = 1U;
+        }
+    }
+
+    remaining = us * s_delay_ticks_per_us;
+    period = reload + 1U;
+
+    /* 每段最多等 period-1 个计数：VAL 是递减计数器，单段内用取模差值判断流逝量，
+     * 超过一整圈就拆成多段，避免回绕歧义。 */
+    while (remaining > 0U)
+    {
+        rt_uint32_t chunk = (remaining >= period) ? (period - 1U) : remaining;
+        rt_uint32_t start = SysTick->VAL;
+        rt_uint32_t elapsed = 0U;
+
+        while (elapsed < chunk)
+        {
+            rt_uint32_t now = SysTick->VAL;
+
+            if (start >= now)
+            {
+                elapsed = start - now;
+            }
+            else
+            {
+                elapsed = period - (now - start);
+            }
+        }
+
+        remaining -= chunk;
     }
 }
 

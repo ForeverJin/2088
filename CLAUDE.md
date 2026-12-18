@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **2088** 的固件工程，目标器件 **CIU32F032x8**（CEC 华大，Cortex-M0+，无 FPU，64 KB Flash / 6 KB SRAM），内核 **RT-Thread Nano v4.1.1**，控制台为 **SEGGER RTT**。
 
-当前已实现：RT-Thread Nano 移植（时钟/IWDG/SysTick/RTT/HardFault）、板级 I/O、分层显示（菜单状态机 → 页面模型 → 显示服务 → 屏幕后端；后端由 `DPS_DISPLAY_PANEL` 条件编译选择，现有 LCM59020 段码屏（HT1620）后端并预留 ST7567 128×64 点阵屏后端，菜单逻辑与主值显示逻辑不随屏变化）、压力 ADC 采集与传感器抽象（JHM1400F 硬件 SPI1；曲面模型换算，内部压力单位 kPa）、GX1832 单总线温度采集、标定接口层 `app_cal`（会话、校验、稳定采集、拟合、提交；按键菜单与 485 共用）与 P96 温度补偿标定、P1～P3/P9～P17 Flash 持久化、参数菜单（菜单状态经 `display_screen_show()` 显示、RTT 同步日志）、测量处理（P17 滤波 / P9 压力/重量换算 / P1 显示单位与 P2 小数位）、日志服务（并入菜单线程）、**RS485 / Modbus RTU 从站（UART2 + 独立 485 线程；寄存器表为草案 v0，含 485 标定前端）**。各层职责与关键约定见下文对应章节。**报警逻辑（E.3～E.5）、指示灯驱动、继电器输出与两路光耦输入（原 E.1/E.2 防挤压）均已按项目需求删除。**
+当前已实现：RT-Thread Nano 移植（时钟/IWDG/SysTick/RTT/HardFault）、板级 I/O、分层显示（菜单状态机 → 页面模型 → 显示服务 → 屏幕后端；后端由 `DPS_DISPLAY_PANEL` 条件编译选择，现有 LCM59020 段码屏（HT1620）后端并预留 ST7567 128×64 点阵屏后端，菜单逻辑与主值显示逻辑不随屏变化）、压力 ADC 采集与传感器抽象（JHM1400F 硬件 SPI1；曲面模型换算，内部压力单位 kPa）、GX1832 单总线温度采集、标定接口层 `app_cal`（会话、校验、稳定采集、拟合、提交；按键菜单与 485 共用）与 P96 温度补偿标定、P97 单温度多点拟合、P1～P3/P9～P15/P17 Flash 持久化、参数菜单（菜单状态经 `display_screen_show()` 显示、RTT 同步日志）、测量处理（P17 滤波 / P9 压力/重量换算 / P1 显示单位与 P2 小数位）、日志服务（并入菜单线程）、**RS485 / Modbus RTU 从站（UART2 + 独立 485 线程；寄存器表为草案 v0，含 485 标定前端）**。各层职责与关键约定见下文对应章节。**报警逻辑（E.3～E.5）、指示灯驱动、继电器输出与两路光耦输入（原 E.1/E.2 防挤压）均已按项目需求删除。**
 
 **尚未实现**：正式 Modbus 寄存器表（协议文档未定，当前为草案 v0，见 `../DOC/Modbus寄存器表_2088_草案.md`）。
 
@@ -19,11 +19,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `../DOC/JHM1400F_SDK/` —— JHM1400F 压力 ADC 资料：`JHM1400F_Datasheet.md`（SPI 时序 6.3 节、命令集 6.5 节、状态字 6.4 节）、`JHM1400F_例程使用说明.md`、两个 STM32 硬件 SPI 例程（`Src/jhm.c` 是 `jhm1400.c` 命令流程的蓝本）
 - `../DOC/HT1620_HT1620G.md`、`../DOC/LCM59020_段码排布说明.md` —— 新板段码屏的控制器/玻璃资料（见 `ht1620.c` / `display_lcm59020.c`）；`../DOC/TM1622B_规格书.md` 为上一版显示板（TM1622B）资料，`../DOC/ZKYD-COG12864B-035.md` 是屏幕 B（ST7567 128×64 点阵屏）的模组资料（后端 `display_st7567.c` 已预留、未启用，见“显示层”一节），`参考/u8g2-master/` 是它所用的 u8g2 上游参考；当前硬件上用不到这两份
 - `../原理图/屏幕59020/` —— `2088GTTRS485-1.SchDoc`（显示板）+ `2088GTTRS485-1_原理图说明.md`、`2088GTTRS485.SchDoc`（主控板）+ `2088GTTRS485_原理图说明.md`（2026-12-07 修订版）；段表/引脚以这两份说明和 SchDoc 为准
-- `../DOC/Modbus寄存器表_2088_草案.md` —— 485 寄存器表草案 v0（地址/语义与 `app_modbus.c` 的 `s_regs[]` 一一对应，正式协议到了改表和文档）；同平台的完整参考实现见 `d:/software/huqiyang_git/MiGan/DOC/Modbus寄存器表.md`
+- `../DOC/Modbus寄存器表_2088_草案.md` —— 485 寄存器表草案 v0。**以 `app_modbus.c` 的 `s_regs[]` 为准**：文档 3.1/3.2 中“0x0003、0x0010~0x0014 未映射”的说法已过时（固件已映射重量与 P9~P13），3.5“4G 移植参数”与 3.6“报警判定”在当前固件中没有对应实现（P4/P7/P8/P11/P31/P32 不在 `dps_param_t` 中）；正式协议到了改表和文档，引擎不动。同平台的完整参考实现见 `d:/software/huqiyang_git/MiGan/DOC/Modbus寄存器表.md`
 
 > 原工程的 `../DOC/硬件连接说明.md`、`../DOC/产品需求说明.md`、`../DOC/CIU32F032x6x8数据手册_V1.5.md`、`../DOC/多点标定与温度补偿算法.md` **未随新工程保留**。`dps_board.h` 的引脚/有效电平、`param.h` 的参数定义目前只能从代码注释反推；若补回这些文档，请同步更新本节及正文引用。查引脚复用时，同级项目里有一份数据手册可用：`d:/software/huqiyang_git/MiGan/DOC/CIU32F032x6x8数据手册_V1.5.md`（表 3-2 端口复用功能映射）。
 
-仓库内 `README.md`（构建/使用说明）与 `architecture.md`（架构拆解）可作背景阅读，但部分内容已落后于代码，**不要直接引用其中的数字**：README 仍写 `DPS_USING_RTT` 默认 0（现为 1）、参数布局 v3（现为 v6）、CS1237 迁移前的体积基线，并保留数码管/`bsp_seg_*`/`app_menu_set_normal_value()`/HX710B 的历史段落。与代码冲突时一律以代码为准。
+仓库内 `README.md`（构建/使用说明）与 `architecture.md`（架构拆解）可作背景阅读，但部分内容已落后于代码，**不要直接引用其中的数字**：README 仍写 `DPS_USING_RTT` 默认 0（现为 1）、CS1237 迁移前的体积基线，开头仍称“尚未包含 Modbus/RS485”（实际已实现），并保留数码管/`bsp_seg_*`/`app_menu_set_normal_value()`/HX710B 的历史段落；`architecture.md` 是 HX710B 时代的拆解（文件头已标历史）。参数布局以代码为准（当前 `PARAM_VERSION=10`）。与代码冲突时一律以代码为准。
 
 ## 外设开发：先查数据手册和 SDK（强制）
 
@@ -42,7 +42,7 @@ CIU32F032 的外设命名（LPUART、IRTIM、COMP）与 STM32/GD32 不同，不�
 
 > 路径约定：本文命令以仓库根 `Template/` 为当前目录。若会话从 `App/MDK/` 启动（本仓库的 VS Code 默认工作目录），Keil 命令直接在该目录执行，`tools/...` 与 `../DOC/...` 分别写成 `../../tools/...`、`../../DOC/...`。
 >
-> 配置只改 `App/Include/rtconfig.h`。`App/MDK/` 下可能残留一份旧的 `rtconfig.h` 副本，两套构建的包含路径都指向 `App/Include/`，该副本不参与编译。
+> 配置只改 `App/Include/rtconfig.h`。`App/MDK/` 下若出现 `rtconfig.h` 副本（当前仓库中已无此文件），两套构建的包含路径都指向 `App/Include/`，该副本不参与编译。
 
 | 系统 | 工程文件 | 产物 |
 |---|---|---|
@@ -67,11 +67,11 @@ cd "App/MDK"
 
 成功判据：日志以 `Erase Done. Programming Done. Verify OK` 结束。
 
-**EIDE 构建/烧录**：本机没有独立的 EIDE 命令行程序，只能用 VS Code 打开工作区后执行预定义任务 `build`、`flash`、`build and flash`、`rebuild`、`clean`（定义在 `.vscode/tasks.json`）。器件包已随仓库放在 `eide/.pack/` 与 `eide/.cmsis/` 下，无需联网安装。
+**EIDE 构建/烧录**：本机没有独立的 EIDE 命令行程序，只能用 VS Code 打开工作区后执行预定义任务 `build`、`flash`、`build and flash`、`rebuild`、`clean`（分别定义在 `eide/.vscode/tasks.json` 与 `App/MDK/.vscode/tasks.json`）。器件包已随仓库放在 `eide/.pack/` 与 `eide/.cmsis/` 下，无需联网安装。
 
-> **仓库里有两份 EIDE 工程**：`eide/.eide/eide.yml`（工作区 `eide/2088.code-workspace`，跟踪在仓库中，含随仓库携带的 `.pack/`、`.cmsis/`）和 `App/MDK/.eide/eide.yml`（工作区 `App/MDK/2088.code-workspace`，本地未跟踪，产物在 `App/MDK/build/2088/`，2026-11-26 已构建通过）。两份工程的 `virtualFolder` 相互独立，新增 `.c` 文件必须按**当前实际打开的工程**登记；不确定用哪份时两处都加，避免 `L6218E: Undefined symbol`。`App/MDK/.cmsis/` 是 EIDE 生成的器件缓存（大量文件），不要提交。
+> **仓库里有两份 EIDE 工程**：`eide/.eide/eide.yml`（工作区 `eide/2088.code-workspace`，跟踪在仓库中，含随仓库携带的 `.pack/`、`.cmsis/`）和 `App/MDK/.eide/eide.yml`（工作区 `App/MDK/2088.code-workspace`，产物在 `App/MDK/build/2088/`，2026-11-26 已构建通过；该文件现已随仓库跟踪）。两份工程的 `virtualFolder` 相互独立，新增 `.c` 文件必须按**当前实际打开的工程**登记；不确定用哪份时两处都加，避免 `L6218E: Undefined symbol`。`App/MDK/.cmsis/` 是 EIDE 生成的器件缓存（大量文件），不要提交。
 
-> **EIDE Target（切屏开关）**：两份 EIDE 工程各有两个 Target，用工具栏的目标按钮选择：`2088` = 段码屏（`-D DPS_DISPLAY_PANEL=0`），`2088_ST7567` = 点阵屏（`-D DPS_DISPLAY_PANEL=1`，另带 u8g2 包含路径）。两者只有 `defineList` / `incList` 不同，其余工具链、存储布局、下载配置必须保持一致（改了一个要同步另一个）。Keil 只有一个 Target，切屏改 `rtconfig.h` 的 `DPS_DISPLAY_PANEL`。`DPS_DISPLAY_PANEL` 带 `#ifndef`，所以 EIDE 的 `-D` 优先于 `rtconfig.h` 的默认值；派生宏 `DPS_DISPLAY_LCM59020` / `DPS_DISPLAY_ST7567` 会 `#undef` 掉命令行定义，旧的 `-D DPS_DISPLAY_LCM59020=1` 不起作用，不要再写。`App/MDK/.eide/eide.yml` 是本地未跟踪文件，从外部修改它的注意事项见下一段。
+> **EIDE Target（切屏开关）**：两份 EIDE 工程各有两个 Target，用工具栏的目标按钮选择：`2088` = 段码屏（`-D DPS_DISPLAY_PANEL=0`），`2088_ST7567` = 点阵屏（`-D DPS_DISPLAY_PANEL=1`，另带 u8g2 包含路径）。两者只有 `defineList` / `incList` 不同，其余工具链、存储布局、下载配置必须保持一致（改了一个要同步另一个）。Keil 只有一个 Target，切屏改 `rtconfig.h` 的 `DPS_DISPLAY_PANEL`。`DPS_DISPLAY_PANEL` 带 `#ifndef`，所以 EIDE 的 `-D` 优先于 `rtconfig.h` 的默认值；派生宏 `DPS_DISPLAY_LCM59020` / `DPS_DISPLAY_ST7567` 会 `#undef` 掉命令行定义，旧的 `-D DPS_DISPLAY_LCM59020=1` 不起作用，不要再写。`App/MDK/.eide/eide.yml` 已随仓库跟踪，但它仍是 EIDE 会写回的文件，从外部修改它的注意事项见下一段。
 >
 > EIDE 会把内存里的工程写回 `eide.yml`，**Reload Window 的停用阶段也会写一次**。对正在 EIDE 里打开的工程（通常是 `App/MDK/.eide/eide.yml`），“外部改完再重载”无效——改动会被停用时的写回覆盖（2026-12-08 试了两次都这样）。可行做法：写入后立刻把文件设为只读（`attrib +R`），再 Reload Window，新窗口读到新内容后尽快解除（`attrib -R`，只读期间 EIDE 存不了工程）；最稳妥还是在 EIDE 界面里改。没在 EIDE 里打开的工程（`eide/.eide/eide.yml`）可以直接改。两份工程要同步。
 
@@ -81,7 +81,7 @@ cd "App/MDK"
 - 段码表：`python -I tools/lcd_map_check.py`（把 `display_lcm59020.c` 的映射与 `../DOC/LCM59020_段码排布说明.md` 逐格比对，当前全部接线的 111 个单元一致：8 位数码管 × 7 段 + 55 个符号）。
 - 485/Modbus：板端 `DPS_MODBUS_SELFTEST=1` + `DPS_USING_LOG=0`（自检构建的 main 栈 640 B，避免与日志服务争 SRAM，`app_modbus.c` 有 `#error` 保护），启动输出 `modbus selftest: PASS`（不接主站也能跑）；联调用 USB-RS485 适配器执行 `python tools/modbus_test.py --port COMx`（冒烟：读实时/参数、写 P9 回读、越界异常），`--scan` 扫描地址与波特率，`--cal` 走一遍 485 标定（设备自采）。寄存器与示例帧（CRC 已复核）见 `../DOC/Modbus寄存器表_2088_草案.md`。
 - 显示上板：把 `rtconfig.h` 的 `DPS_DISPLAY_SELFTEST` 设为 1，通用自检图应在 D1~D5 显示 `12345`、MPa 单位、全部语义图标和半量程刻度；需要逐段核对时再调用 `lcm59020_test_pattern()`（D1~D8 显示 `12345678`，点亮全部 X/S 符号，含 S22~S24）。
-- 显示分层（两块屏）：`app_menu.c`、`app_menu_view.c`、`display.c`、`main.c` 必须与屏无关，改动显示相关代码后做一次语法检查——在仓库根 `Template/` 执行 `arm-none-eabi-gcc -fsyntax-only -mcpu=cortex-m0plus -mthumb -DCIU32F032 -DDPS_DISPLAY_PANEL=1 -IDrivers/CMSIS/Core -IDrivers/CMSIS/Device -IDrivers/Lib/Include -IApp/Include -Irtthread-nano/rt-thread/include -Isegger-rtt/RTT -Isegger-rtt/Config -IApp/MDK/RTE/_2088 App/Source/app_menu.c App/Source/app_menu_view.c App/Source/display.c App/Source/main.c`（EIDE 自带的 GCC，位于 `C:\Users\jy\.eide\tools\gcc_arm\bin`），四个文件应零错误；`-DDPS_DISPLAY_PANEL=2` 应触发 `display.h` 的 `#error`。
+- 显示分层（两块屏）：`app_menu.c`、`app_menu_view.c`、`display.c`、`main.c` 必须与屏无关，改动显示相关代码后做一次语法检查——在仓库根 `Template/` 执行 `arm-none-eabi-gcc -fsyntax-only -mcpu=cortex-m0plus -mthumb -DCIU32F032 -DDPS_DISPLAY_PANEL=1 -IDrivers/CMSIS/Core -IDrivers/CMSIS/Device -IDrivers/Lib/Include -IApp/Include -Irtthread-nano/rt-thread/include -Isegger-rtt/RTT -Isegger-rtt/Config App/Source/app_menu.c App/Source/app_menu_view.c App/Source/display.c App/Source/main.c`（`arm-none-eabi-gcc` 若不在 PATH，用 EIDE 自带的 GCC，位于 `C:\Users\jy\.eide\tools\gcc_arm\bin`），四个文件应零错误；`-DDPS_DISPLAY_PANEL=2` 应触发 `display.h` 的 `#error`。
 
 **体积基线**（Keil 命令行构建）：
 
@@ -127,7 +127,7 @@ RAM = RW + ZI，总共 6144 B。默认构建（`-O3`）剩 **1056 B（17%）**�
 1. `App/MDK/2088.uvprojx`（加入对应分组）
 2. 当前使用的 EIDE 工程（`eide/.eide/eide.yml`；若打开的是 `App/MDK/2088.code-workspace`，则是 `App/MDK/.eide/eide.yml`）的 `virtualFolder`
 
-只改一处，另一套构建就会报 `L6218E: Undefined symbol`。注意 `eide.yml` 的 `srcDirs` 为空数组，**只有显式列在 `virtualFolder` 里的文件才会被编译**——把文件丢进源码目录本身不起作用。
+只改一处，另一套构建就会报 `L6218E: Undefined symbol`。注意 `eide.yml` 的 `srcDirs` 为空数组，**只有显式列在 `virtualFolder` 里的文件才会被编译**——把文件丢进源码目录本身不起作用。根 `.gitignore` 仍列着 `App/MDK/2088.uvprojx` / `2088.uvoptx`，但两者已被 git 跟踪（`.gitignore` 只影响未跟踪文件），改动照常提交。
 
 显示后端有两个文件：`display_lcm59020.c`（屏幕 A，当前硬件）与 `display_st7567.c`（屏幕 B，已登记，未选中时被 `#if DPS_DISPLAY_ST7567` 整体剔除）；`App/u8g2/` 的 19 个源文件作为 `u8g2` 组登记在三份工程文件里（段码屏 Target 下没有任何引用，链接器整段丢弃，对体积零影响，只是多编 19 个文件）；`tm1622b.c`、`cs1237.c`、`sensor_cs1237.c` 保留在磁盘但**不登记到工程**（`tm1622b.c` 是上一版 TM1622B 显示板驱动）；新增文件（如 `ht1620.c`、`gx1832.c`、`bsp_rs485.c`、`app_modbus.c`）必须同时登记 `2088.uvprojx` 和两份 `eide.yml`。Keil 的 C 编译器 MiscControls 为 `--split_sections --diag_suppress=1`（后者压掉 u8g2 源文件“末行无换行”的 `#1-D` 警告，EIDE 工程里对应 `--diag_suppress=1 --diag_suppress=1295`），未引用的函数由链接器丢弃。
 
@@ -149,7 +149,7 @@ startup.s  →  SystemInit (Drivers/CMSIS/Device/system.c)  →  rtthread_startu
 3. `SysTick_Config(SystemCoreClock / RT_TICK_PER_SECOND)` —— 1 ms 节拍（`RT_TICK_PER_SECOND == 1000`）
 4. 控制台 / 堆初始化（仅当打开 `RT_USING_HEAP` 时才初始化堆）
 
-`main()` 的顺序同样是依赖顺序：喂狗钩子 → 复位原因 → `bsp_key_init()` → `sensor_init(SENSOR_DEFAULT_OPS)` → `param_init()` →（可选，`DPS_USING_CAL_SELFTEST=1` 时）`sensor_cal_selftest()`、`app_cal_selftest()` → `app_menu_init()` → `app_log_init()` → 测量线程。
+`main()` 的顺序同样是依赖顺序：喂狗钩子 → 复位原因 → `bsp_key_init()` → `bsp_rs485_init()` → `display_init(DISPLAY_DEFAULT_OPS)` →（可选，`DPS_DISPLAY_SELFTEST=1` 时）`display_test_pattern()` → `sensor_init(SENSOR_DEFAULT_OPS)` → `sensor_temp_init()` → `param_init()` → `app_modbus_init()` →（可选，`DPS_USING_CAL_SELFTEST=1` 时）`sensor_cal_selftest()`、`app_cal_selftest()` → `app_menu_init()` → `app_log_init()` → 测量线程。依赖关系：`bsp_rs485_init()` 必须在 `app_modbus_init()` 之前（UART2 先就绪），`app_modbus_init()` 在 `param_init()` 之后（读 P14/P15），`sensor_temp_init()` 在 `sensor_init()` 之后（后者会清空温度状态）。
 
 时钟细节：AHB 与 APB 均不分频，因此 PCLK = 48 MHz。**LPUART1 是例外**——它的内核时钟是 RCH 经预分频（常用 /2 ≈ 24 MHz），而 UART1/UART2 直接使用 PCLK。两者的波特率配置不能互相照抄。
 
@@ -176,7 +176,7 @@ startup.s  →  SystemInit (Drivers/CMSIS/Device/system.c)  →  rtthread_startu
   jhm1400.c 0xAD/0xAC → sensor_jhm1400.c 适配
   → sensor.c 曲面模型换算 − P98 零点
   → app_measure.c P17 一阶低通 + P9 压力/重量
-  → app_log.c 每秒快照到 RTT（日志服务，运行在菜单线程，不访问总线）
+  → app_log.c 每 500 ms（2 Hz）快照到 RTT（日志服务，运行在菜单线程，不访问总线）
 
 配置流（菜单线程，10 ms 扫描）：bsp_key.c → app_menu.c 状态机 → param_save() → Flash A/B 槽
 标定流（按键前端）：app_menu.c P96 → app_cal.c 接口层 → sensor_cal.c 拟合 → param_save()
@@ -189,7 +189,7 @@ startup.s  →  SystemInit (Drivers/CMSIS/Device/system.c)  →  rtthread_startu
 
 ### 延时：不要用 `std_delayus()` / `std_delayms()`
 
-厂商的 `std_delayus()`/`std_delayms()` 直接改写 SysTick 装载值，会破坏 RT-Thread 的 1 ms 节拍（调度与喂狗都受影响）。`board.c` 用 `rt_hw_us_delay()` 覆盖了内核的 `RT_WEAK` 空实现（NOP 忙等，按 48 MHz 粗标定），位操作类驱动（如 HT1620、GX1832）只用它；毫秒级等待一律 `rt_thread_mdelay()`。
+厂商的 `std_delayus()`/`std_delayms()` 直接改写 SysTick 装载值，会破坏 RT-Thread 的 1 ms 节拍（调度与喂狗都受影响）。`board.c` 用 `rt_hw_us_delay()` 覆盖了内核的 `RT_WEAK` 空实现（轮询 `SysTick->VAL` 按 HCLK 计数计时，首次调用缓存每 µs 计数；SysTick 未启动时才退回忙等），位操作类驱动（如 HT1620、GX1832）只用它；毫秒级等待一律 `rt_thread_mdelay()`。**不要改回按循环次数估算的 NOP 忙等**：每次调用的软件除法开销（约 7 µs）叠加以 ~2.3 倍偏慢的循环会把 GX1832 读时隙采样点推到下降沿后 ~37 µs（要求 15 µs 内），温度恒为无效。
 
 ### 看门狗与故障恢复
 
@@ -302,8 +302,8 @@ startup.s  →  SystemInit (Drivers/CMSIS/Device/system.c)  →  rtthread_startu
 
 ## 温度采集 GX1832（`sensor_temp.c` / `sensor_temp.h` / `gx1832.c`）
 
-- **硬件**：U6 GX1832（CT1820/GX1832G）的 DIO 接 PA3，单根开漏总线，R23 10k 上拉到 VCC_3V3。引脚在 `dps_board.h` 的“温度采集 GX1832”一节。**注意图上 VCC_3V3 与全板 VCC_3.3V 未连通，硬件不短接则读不到温度。**
-- **协议**：DS18B20 兼容，SKIP ROM(0xCC) + CONVERT T(0x44) / READ SCRATCHPAD(0xBE)；12 位分辨率 0.0625 °C，转换最长 750 ms；读 9 字节并做 Dallas CRC8 校验。`gx1832.c` 负责位时序（PA3 开漏，`rt_hw_us_delay`，单字节/复位脉冲期间关中断）。
+- **硬件**：U6 GX1832（CT1820/GX1832G）的 DIO 接 PA3，单根开漏总线，R23 10k 上拉到 VCC_3.3V（主控板 17:12 修订后）。引脚在 `dps_board.h` 的“温度采集 GX1832”一节。**2026-12-16 实测：该板 PA3 配 NOPULL 时恒为低（R23 外部上拉未生效，焊接/料号待核），开内部上拉后总线空闲为高、器件正常应答；`gx1832_init()` 已启用 GPIO_PULLUP（外部 10k 若在位并联无碍）。**
+- **协议**：DS18B20 兼容，SKIP ROM(0xCC) + CONVERT T(0x44) / READ SCRATCHPAD(0xBE)；12 位分辨率 0.0625 °C，转换最长 750 ms。`gx1832.c` 负责位时序（PA3 开漏，`rt_hw_us_delay`，单字节/复位脉冲期间关中断）。**2026-12-16 实测该板 GX1832 只返回前 5 字节有效（如 `50 05 55 00 7F`，0x0550=上电默认 85 °C，转换后 `5D 01`/`5E 01`≈21.8~21.9 °C），第 6~9 字节读回 0xFF、无可用 CRC，故 `GX1832_VERIFY_CRC` 默认 0，只读温度所需的 2 字节再做全 0/全 FF 与范围检查。**
 - **非阻塞状态机**：测量线程每 100 ms 调 `sensor_temp_update()`。没有转换在进行时先 `gx1832_start_convert()`；距发起 ≥ `GX1832_CONV_MS`（800 ms）后读回。成功做 0.1 °C 一阶 IIR（旧 3/4 + 新 1/4）并 `sensor_set_temperature()`；失败（无应答/CRC/超范围 −55~125 °C）立即置无效并清滤波。
 - **日志**：`app_log.c` 的周期行末尾 `T=<温度>`（0.1 °C），无效时 `T=--`。
 - **资料**：参考实现见 `../../MiGan/参考/OCFM_V2-main/Drivers/CT1820/`（CT1820 = GX1832G）；本工程 `DOC/` 未附 GX1832 规格书。
@@ -368,7 +368,7 @@ RTT 缓冲在 `segger-rtt/Config/SEGGER_RTT_Conf.h`：上行 256→**128**、下
 
 ## 日志服务（`app_log.c`）
 
-日志服务只负责**周期性状态快照**，不接管事件日志：菜单操作（`app_menu.c`）仍直接 `rt_kprintf`。**不单独建线程**：菜单线程每轮（10 ms）调用 `app_log_service()`，服务内部按 `rt_tick_get()` 每 1 s 打印一行（典型 ≤ 70 字符；`RT_CONSOLEBUF_SIZE`=96，极端大数值可能被截断）：
+日志服务只负责**周期性状态快照**，不接管事件日志：菜单操作（`app_menu.c`）仍直接 `rt_kprintf`。**不单独建线程**：菜单线程每轮（10 ms）调用 `app_log_service()`，服务内部按 `rt_tick_get()` 每 `APP_LOG_PERIOD_MS`（当前 500 ms，2 Hz；用于观察原始码）打印一行（典型 ≤ 70 字符；`RT_CONSOLEBUF_SIZE`=96，极端大数值可能被截断）：
 
 ```
 L <秒>s P=<压力> W=<重量> r=<原始值> c=<标定有效> s=<饱和> T=<温度>
@@ -396,7 +396,7 @@ L <秒>s P=<压力> W=<重量> r=<原始值> c=<标定有效> s=<饱和> T=<温�
 - **判帧**：485 线程看到缓冲里有字节后，等“最后一个字节后静默 ≥3.5 字符”再取帧：9600→5 ms、19200→3 ms、38400→2 ms、115200→1 ms（`s_gap_ticks`）。帧长上限 64 B，超长/溢出只丢帧并限流打日志。
 - **发送**：`bsp_rs485_send()`：清 TC → 先清接收环 → DE 高 → 逐字节等 TXE → 全部写完**等 TC** → DE 拉低。不能等 TXE 就拉低，否则最后一个字节被截断。发送阻塞约等于帧传输时间（9600 下 10 字节约 10 ms），只在 485 线程里调用。
 - **协议**（沿用 MiGan 从站的做法）：FC03/04 读、FC06 写单个、FC16 写多个；坏 CRC 与地址不符静默丢弃；广播只写不应答；读未映射填 0、写未映射异常 02、数量/值越界异常 03、设备侧失败（未标定/采样过期/落盘失败/标定忙）异常 04；每次写请求成功后 `param_save()`（FC16 一帧一次）。
-- **寄存器表是草案 v0**：地址/语义集中在 `app_modbus.c` 的 `s_regs[]`，文档在 `../DOC/Modbus寄存器表_2088_草案.md`（正式协议到了只改表 + 文档，引擎不动）。表里含实时值（压力/重量/原始码/温度/模型）、P1/P2/P9~P17/P98、动作命令（零点清零、恢复出厂，确认值 0x5AA5）、485 标定块 0x0200~0x0209。P1/P2 在 0x001A/0x001B（只影响面板显示，0x0002 实时压力仍固定 0.01 MPa）。**协议单位保持 0.01 MPa，固件内部是 kPa：** 0x0002 压力、0x0019 零点（`MB_SRC_ZERO_OFFSET`）、0x0209 标定压力都在读写边界用 `modbus_kpa_to_centi_mpa()` / `modbus_centi_mpa_to_kpa()` 换算（×10 / ÷10，四舍五入），寄存器表本身与上位机文档不需要改口径。
+- **寄存器表是草案 v0**：地址/语义集中在 `app_modbus.c` 的 `s_regs[]`，文档在 `../DOC/Modbus寄存器表_2088_草案.md`（正式协议到了只改表 + 文档，引擎不动）。该文档 3.5/3.6 的 4G/报警节在当前固件中没有对应实现（P4/P7/P8/P11/P31/P32 不在参数结构体里），3.2 中“0x0003、0x0010~0x0014 未映射”也已过时——一律以 `s_regs[]` 为准。表里含实时值（压力/重量/原始码/温度/模型）、P1/P2/P9~P15/P17/P98、动作命令（零点清零、恢复出厂，确认值 0x5AA5）、485 标定块 0x0200~0x0209。P1/P2 在 0x001A/0x001B（只影响面板显示，0x0002 实时压力仍固定 0.01 MPa）。**协议单位保持 0.01 MPa，固件内部是 kPa：** 0x0002 压力、0x0019 零点（`MB_SRC_ZERO_OFFSET`）、0x0209 标定压力都在读写边界用 `modbus_kpa_to_centi_mpa()` / `modbus_centi_mpa_to_kpa()` 换算（×10 / ÷10，四舍五入），寄存器表本身与上位机文档不需要改口径。
 - **从站地址/波特率复用 P14/P15**：P14=地址 1~247，P15=波特率档 0=9600 / 1=19200 / 2=38400 / 3=115200，8N1 固定。非法值回落 1 / 9600。写 P14/P15 的应答**先用旧配置发完**，下一轮循环再由 `modbus_sync_config()` 切换（换波特率时主站要自行换挡）。
 - **并发**：`param_save()` 现在由菜单线程与 485 线程共用，`param.c` 内部有一个静态互斥量（`param_init()` 建立）；多字段写用 `rt_enter_critical()`/`rt_hw_interrupt_disable()` 包住，避免读到半套参数。
 - **485 标定前端（设备自采）**：用 `APP_CAL_OWNER_HOST`。写 0x0200 开/关会话，0x0209 设压力点，0x0203=10/11 启温度点/压力点采集（设备自己等稳定后录入），0x0203=12 拟合、=13 提交；进度读 0x0206~0x0208。**拟合不在 485 线程执行**：`app_cal_fit_request()` 置请求，菜单线程每轮调 `app_cal_service()` 跑 `app_cal_fit()`（深度约 500 B，485 线程栈放不下），485 线程轮询 `app_cal_fit_result()`；提交（`app_cal_commit()`，含落盘）在 485 线程完成。会话互斥：面板 P96 占着时 485 的 `app_cal_begin()` 返回 `ERR_BUSY`（异常 04）。
@@ -408,11 +408,11 @@ L <秒>s P=<压力> W=<重量> r=<原始值> c=<标定有效> s=<饱和> T=<温�
 
 - `App/Source/` —— `main.c`（入口、复位原因、初始化顺序、测量线程）、`board.c`（RT-Thread 板级移植：SysTick、`rt_hw_board_init`、`rt_hw_us_delay`、控制台输出）、`common.c`（系统时钟、IWDG）、`interrupts.c`（NMI/SVC、`UART2_IRQHandler`、强定义的 HardFault）、`bsp_key.c`（KEY1~KEY3 消抖）、`bsp_rs485.c`（RS485：UART2 初始化/波特率、DE 方向时序、接收环形缓冲与 ISR、半双工发送）、`app_modbus.c`（Modbus RTU 从站：CRC、功能码、寄存器表、485 线程、485 标定前端）、`ht1620.c`（HT1620 四线位操作与显示 RAM 写入）、`display.c`（显示服务/ops 分发）、`display_lcm59020.c`（屏幕 A 段码后端：段表 + 段码排版，D1~D8/通用 D1~D5）、`display_st7567.c`（屏幕 B 点阵后端，已登记、未启用）、`gx1832.c`（GX1832 单总线时序/CRC）、`jhm1400.c`（JHM1400F 硬件 SPI1：命令帧、状态轮询、0xAD/0xAC 读数）、`sensor.c`（传感器抽象层、曲面模型换算、零点减法、最近原始值/未减零点压力快照）、`sensor_jhm1400.c`（JHM1400F 后端适配）、`sensor_temp.c`（GX1832 非阻塞采集与 IIR）、`sensor_cal.c`（多点/温度补偿：两阶段最小二乘、在线牛顿反解、单调性/精度校验、合成数据自检）、`app_cal.c`（标定接口层 + 延迟拟合三件套）、`param.c`（参数默认值、Flash 持久化、落盘互斥量）、`app_menu.c`（参数菜单线程）、`app_menu_view.c`（页面模型：菜单状态 → 屏幕无关的 `display_screen_t`）、`app_measure.c`（P17 滤波与 P9 压力/重量换算、重量快照）、`app_log.c`（日志服务与编译期/运行期开关，运行在菜单线程）。`tm1622b.c`、`cs1237.c`、`sensor_cs1237.c` 仍在磁盘但不登记到工程；`display_st7567.c` 已登记，仅在 `DPS_DISPLAY_PANEL=1` 时参与编译。
 - `App/Include/` —— `rtconfig.h`（内核配置与项目功能开关）、`dps_board.h`（引脚唯一来源）、`display.h`（显示服务/ops 表/页面模型 `display_screen_t`）、`display_lcm59020.h`、`display_st7567.h`、`ht1620.h`、`gx1832.h`、`bsp_key.h`、`bsp_rs485.h`、`app_modbus.h`、`dps_rtt.h`、`common.h`、`main.h`、`interrupts.h`、`sensor.h`、`sensor_temp.h`、`sensor_cal.h`、`app_cal.h`、各业务头文件
-- `Drivers/` —— 厂商 STD 库（18 个 `std_*.c` 全部编入，链接器丢弃未引用函数）与 CMSIS；是 `../CIU32F032_STDLib_V1.0.1/Drivers/` 的副本，升级时从上游同步并保持两套工程登记一致
+- `Drivers/` —— 厂商 STD 库（16 个 `std_*.c` 加 `std.c`，共 17 个源文件全部编入，链接器丢弃未引用函数）与 CMSIS；是 `../CIU32F032_STDLib_V1.0.1/Drivers/` 的副本，升级时从上游同步并保持两套工程登记一致
 - `rtthread-nano/` —— RT-Thread Nano 源码子集；**只有两套工程文件里列出的文件会被编译**（不是整棵树）
 - `segger-rtt/` —— SEGGER RTT v6.73b
-- `eide/` —— 仓库跟踪的 EIDE 工程、随仓库携带的器件包（`.pack/`、`.cmsis/`）、VS Code 工作区与任务；`App/MDK/` 下另有一份本地未跟踪的 EIDE 工程（产物 `App/MDK/build/`，见“构建与烧录”）
-- `tools/` —— PC 端参考/校验脚本：`cal_surface_ref.py`（曲面标定合成数据自检 / CSV 拟合，可读板端 `cal: p,t,u` 行）、`lcd_map_check.py`（`display_lcm59020.c` 段码表与排布说明逐格比对）、`modbus_test.py`（485 冒烟测试 / 地址波特率扫描 / 485 标定流程 / 补 CRC）；不参与固件构建
+- `eide/` —— 仓库跟踪的 EIDE 工程、随仓库携带的器件包（`.pack/`、`.cmsis/`）、VS Code 工作区与任务；`App/MDK/` 下另有一份同构的 EIDE 工程（`App/MDK/.eide/eide.yml`，已随仓库跟踪，产物 `App/MDK/build/`，见“构建与烧录”）
+- `tools/` —— PC 端参考/校验脚本：`cal_surface_ref.py`（曲面标定合成数据自检 / CSV 拟合，可读板端 `cal: p,t,u` 行）、`lcd_map_check.py`（`display_lcm59020.c` 段码表与排布说明逐格比对）、`modbus_test.py`（485 冒烟测试 / 地址波特率扫描 / 485 标定流程 / 补 CRC）、`ui_design/`（屏幕 B 的 128×64 版面 mockup 与生成脚本 `render_mockups.py`，需 Pillow）；不参与固件构建
 - `App/MDK/startup.s` —— 两套构建系统共用；`Stack_Size = 0x200`（512 B，MSP，仅供中断/异常使用），`Heap_Size = 0`
 
 ## 扩展固件时的约定

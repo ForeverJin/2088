@@ -13,7 +13,7 @@
 *                       SDK SSC_Transmit  -> jhm1400_spi_write_cmd()
 *                       SDK SSC_Receive   -> jhm1400_spi_read_frame()
 *                       SDK check_jhm_status -> jhm1400_wait_ready()
-*                       SDK CMD_NOR + HAL_Delay(1000) -> jhm1400_wait_nor()
+*                       SDK 模式切换（NOR/CMD）-> jhm1400_wait_cmd()
 *
 **************************************************************************************************
 * @attention
@@ -46,6 +46,16 @@
 
 #if JHM1400_AFE_CFG_WRITE && DPS_JHM1400_USE_CAL
 #error "JHM1400: AFE config writes invalidate OTP calibration; set JHM1400_AFE_CFG_WRITE=0 when DPS_JHM1400_USE_CAL=1"
+#endif
+
+#if (JHM1400_WORK_MODE != JHM1400_MODE_NOR) && \
+    (JHM1400_WORK_MODE != JHM1400_MODE_CMD) && \
+    (JHM1400_WORK_MODE != JHM1400_MODE_CYC)
+#error "JHM1400_WORK_MODE must be JHM1400_MODE_NOR, JHM1400_MODE_CMD or JHM1400_MODE_CYC"
+#endif
+
+#if (JHM1400_CYC_TM_RATE > 7U) || (JHM1400_CYC_MEAS_CYC > 7U) || (JHM1400_CYC_IIR_CO > 7U)
+#error "JHM1400 CYC config macros must be in 0..7"
 #endif
 
 /*-------------------------------------------functions------------------------------------------*/
@@ -139,9 +149,13 @@ static void jhm1400_spi_init(void)
     std_spi_init(DPS_JHM1400_SPI, &spi_init);
 
     std_spi_nss_output_enable(DPS_JHM1400_SPI);
-    std_spi_set_nss_output(DPS_JHM1400_SPI, SPI_NSS_OUTPUT_HIGH);
     std_spi_clear_flag(DPS_JHM1400_SPI, (SPI_CLEAR_FLAG_OVR | SPI_CLEAR_FLAG_MMF));
     std_spi_enable(DPS_JHM1400_SPI);
+    /* 硬件 NSS 输出必须为低：本芯片 SPI 主机在 NSSO=1（高）时视为未选中，不产生时钟，
+     * RXFNE 永不置位（实测 CR2=1 时 ISR=0、传输卡死；CR2=0 时 ISR=TXFE|RXFNE）。
+     * 必须在 SPE=1 之后写：SPE=0 时对 CR2.NSSO 的写被忽略（实测写 0 读回仍为 1）。
+     * 真正的片选是 GPIO CSB（PA4），NSS 引脚并未配成 AF，这里只影响内部 NSS 判定。 */
+    std_spi_set_nss_output(DPS_JHM1400_SPI, SPI_NSS_OUTPUT_LOW);
 }
 
 /**
@@ -278,13 +292,40 @@ static jhm1400_status_t jhm1400_wait_ready(uint32_t timeout_ms)
 }
 
 /**
-* @brief  等待芯片进入 NOR 且空闲
+* @brief  判断状态字中的工作模式是否与期望模式匹配
+* @param  status 状态字节
+* @param  mode   JHM1400_MODE_NOR / CMD / CYC
+* @retval true=模式匹配
+*/
+static bool jhm1400_mode_matches(uint8_t status, uint8_t mode)
+{
+    uint8_t mode_bits = (uint8_t)(status & JHM1400_STATUS_MODE_MASK);
+
+    if (mode == JHM1400_MODE_NOR)
+    {
+        return (mode_bits == JHM1400_STATUS_MODE_NOR);
+    }
+    if (mode == JHM1400_MODE_CYC)
+    {
+        return (mode_bits == JHM1400_STATUS_MODE_CYC);
+    }
+    if (mode == JHM1400_MODE_CMD)
+    {
+        /* CMD 模式 bit[6:5]=1x，bit6 为 1 */
+        return ((mode_bits & JHM1400_STATUS_MODE_CMD) != 0U);
+    }
+    return false;
+}
+
+/**
+* @brief  等待芯片进入指定工作模式且空闲
+* @param  mode       期望工作模式
 * @param  timeout_ms 等待上限，ms
 * @retval JHM1400_OK / JHM1400_ERR_TIMEOUT / JHM1400_ERR_COMM
-* @note   对应 SDK 的 CMD_NOR + HAL_Delay(1000)。数据手册 5.2：模式切换命令会延时至
-*         当前测量周期结束；CYC 最慢 1024 ms，2 s 上限足够。
+* @note   数据手册 5.2：模式切换命令会延时至当前测量周期结束；CYC 最慢 1024 ms，
+*         2 s 上限足够。
 */
-static jhm1400_status_t jhm1400_wait_nor(uint32_t timeout_ms)
+static jhm1400_status_t jhm1400_wait_mode(uint8_t mode, uint32_t timeout_ms)
 {
     rt_tick_t deadline;
     uint8_t status;
@@ -301,8 +342,7 @@ static jhm1400_status_t jhm1400_wait_nor(uint32_t timeout_ms)
         return JHM1400_ERR_COMM;
     }
 
-    if (((status & JHM1400_STATUS_MODE_MASK) == JHM1400_STATUS_MODE_NOR) &&
-        ((status & JHM1400_STATUS_BUSY) == 0U))
+    if (jhm1400_mode_matches(status, mode) && ((status & JHM1400_STATUS_BUSY) == 0U))
     {
         return JHM1400_OK;
     }
@@ -326,22 +366,73 @@ static jhm1400_status_t jhm1400_wait_nor(uint32_t timeout_ms)
             return st;
         }
 
-        if (((status & JHM1400_STATUS_MODE_MASK) == JHM1400_STATUS_MODE_NOR) &&
-            ((status & JHM1400_STATUS_BUSY) == 0U))
+        if (jhm1400_mode_matches(status, mode) && ((status & JHM1400_STATUS_BUSY) == 0U))
         {
             return JHM1400_OK;
         }
     }
 }
 
+#if JHM1400_WORK_MODE == JHM1400_MODE_CYC
 /**
-* @brief  初始化 JHM1400F：配置 SPI1、切 NOR、设置 OSR/AFE、丢弃首帧
+* @brief  等待一次新的转换完成（CYC 模式专用）
+* @param  timeout_ms 等待上限，ms；0 表示不等待直接读当前缓冲区
+* @retval JHM1400_OK / JHM1400_ERR_TIMEOUT / JHM1400_ERR_COMM
+* @note   CYC 模式下芯片自动周期测量：若调用时正在测量则等它结束；若处于周期间空闲，
+*         先等下一次 BUSY 拉高，再等 BUSY 清零，确保读到的是新转换结果而不是旧值。
+*/
+static jhm1400_status_t jhm1400_wait_new_conversion(uint32_t timeout_ms)
+{
+    rt_tick_t deadline;
+    uint8_t status;
+    jhm1400_status_t st;
+    bool seen_busy = false;
+
+    if (timeout_ms == 0U)
+    {
+        return JHM1400_OK;
+    }
+
+    deadline = rt_tick_get() + rt_tick_from_millisecond((rt_int32_t)timeout_ms);
+
+    while (1)
+    {
+        st = jhm1400_read_status(&status);
+        if (st != JHM1400_OK)
+        {
+            return st;
+        }
+        if (status == 0xFFU)
+        {
+            return JHM1400_ERR_COMM;
+        }
+
+        if ((status & JHM1400_STATUS_BUSY) != 0U)
+        {
+            seen_busy = true;
+        }
+        else if (seen_busy)
+        {
+            return JHM1400_OK;
+        }
+
+        if ((rt_int32_t)(deadline - rt_tick_get()) <= 0)
+        {
+            return JHM1400_ERR_TIMEOUT;
+        }
+
+        rt_thread_mdelay(1);
+    }
+}
+#endif
+
+/**
+* @brief  初始化 JHM1400F：配置 SPI1、切换工作模式、设置 OSR/AFE、丢弃首帧
 * @param  timeout_ms 每步等待上限，ms；0 时用 JHM1400_INIT_TIMEOUT_MS
 * @retval JHM1400_OK / JHM1400_ERR_COMM / JHM1400_ERR_TIMEOUT
-* @note   流程对应 SDK JHM_press_temp_original()：
-*           CMD_NOR -> CMD_SET_OSR(0xAC) -> CMD_CFG1(0xEB) -> CMD_CFG2(0xEC) -> 首帧丢弃
-*         校准模式（DPS_JHM1400_USE_CAL=1）对应 JHM_read_calibration()：
-*           CMD_NOR -> CMD_SYS_CFG(0xEE,0x0800) -> CMD_GET_B_T(0xAC)
+* @note   工作模式由 dps_board.h 的 JHM1400_WORK_MODE 编译期选择（NOR/CMD/CYC）。
+*         流程：切模式 → （校准/CYC）写 SYS_CFG → 0xAC 写 OSR → AFE_CFG1/2
+*         → （CYC）把测量命令设为最后一条命令 → 丢弃首帧。
 */
 jhm1400_status_t jhm1400_init(uint32_t timeout_ms)
 {
@@ -349,6 +440,9 @@ jhm1400_status_t jhm1400_init(uint32_t timeout_ms)
     uint8_t osr;
     uint8_t i;
     int32_t discard;
+#if DPS_JHM1400_USE_CAL || (JHM1400_WORK_MODE == JHM1400_MODE_CYC)
+    uint16_t sys_cfg = 0U;
+#endif
 
     if (timeout_ms == 0U)
     {
@@ -358,18 +452,39 @@ jhm1400_status_t jhm1400_init(uint32_t timeout_ms)
     jhm1400_spi_init();
     rt_thread_mdelay(1);                    /* tSTA1 ≤ 1 ms；保留给刚上电的板子 */
 
-    /* 1. 切 NOR（SDK: CMD_NOR + HAL_Delay(1000)） */
+    /* 1. 切换工作模式（宏选择，编译期确定）。
+     * CYC 模式下芯片会自动周期执行最后命令，先留在 NOR 把寄存器配完，最后再切 CYC。 */
+#if JHM1400_WORK_MODE == JHM1400_MODE_NOR
     (void)jhm1400_spi_write_cmd(JHM1400_CMD_START_NOR, 0U);
     rt_thread_mdelay(JHM1400_CMD_SETTLE_MS);
-    st = jhm1400_wait_nor(timeout_ms);
+    st = jhm1400_wait_mode(JHM1400_MODE_NOR, timeout_ms);
+#elif JHM1400_WORK_MODE == JHM1400_MODE_CYC
+    (void)jhm1400_spi_write_cmd(JHM1400_CMD_START_NOR, 0U);
+    rt_thread_mdelay(JHM1400_CMD_SETTLE_MS);
+    st = jhm1400_wait_mode(JHM1400_MODE_NOR, timeout_ms);
+#else
+    (void)jhm1400_spi_write_cmd(JHM1400_CMD_START_CMD, 0U);
+    rt_thread_mdelay(JHM1400_CMD_SETTLE_MS);
+    st = jhm1400_wait_mode(JHM1400_MODE_CMD, timeout_ms);
+#endif
     if (st != JHM1400_OK)
     {
         return st;
     }
 
+#if DPS_JHM1400_USE_CAL || (JHM1400_WORK_MODE == JHM1400_MODE_CYC)
+    /* 2. SYS_CFG：校准使能（校准模式）与 CYC 周期/IIR 参数 */
+    sys_cfg = 0U;
 #if DPS_JHM1400_USE_CAL
-    /* 2. 使能校准计算（SDK: CMD_SYS_CFG 0x0800） */
-    (void)jhm1400_spi_write_cmd(JHM1400_CMD_SET_REG_SYS_CFG, JHM1400_SYS_CFG_CAL_EN);
+    sys_cfg |= JHM1400_SYS_CFG_CAL_EN;
+#endif
+#if JHM1400_WORK_MODE == JHM1400_MODE_CYC
+    sys_cfg |= JHM1400_SYS_CFG_POWERON_EN;
+    sys_cfg |= (uint16_t)(((uint16_t)(JHM1400_CYC_TM_RATE & 0x07U) << 6) |
+                          ((uint16_t)(JHM1400_CYC_MEAS_CYC & 0x07U) << 3) |
+                          (uint16_t)(JHM1400_CYC_IIR_CO & 0x07U));
+#endif
+    (void)jhm1400_spi_write_cmd(JHM1400_CMD_SET_REG_SYS_CFG, sys_cfg);
     rt_thread_mdelay(JHM1400_CMD_SETTLE_MS);
     st = jhm1400_wait_ready(timeout_ms);
     if (st != JHM1400_OK)
@@ -410,6 +525,29 @@ jhm1400_status_t jhm1400_init(uint32_t timeout_ms)
 #endif
 #endif
 
+#if JHM1400_WORK_MODE == JHM1400_MODE_CYC
+    /* 寄存器配置完成后再切 CYC；进入后立即把测量命令设为最后一条，使其自动周期执行 */
+    (void)jhm1400_spi_write_cmd(JHM1400_CMD_START_CYC, 0U);
+    rt_thread_mdelay(JHM1400_CMD_SETTLE_MS);
+    st = jhm1400_wait_mode(JHM1400_MODE_CYC, timeout_ms);
+    if (st != JHM1400_OK)
+    {
+        return st;
+    }
+
+#if DPS_JHM1400_USE_CAL
+    (void)jhm1400_spi_write_cmd(JHM1400_CMD_BT_MEAS, (uint16_t)((uint16_t)osr << 8));
+#else
+    (void)jhm1400_spi_write_cmd(JHM1400_CMD_B_MEAS, 0U);
+#endif
+    rt_thread_mdelay(JHM1400_CMD_SETTLE_MS);
+    st = jhm1400_wait_ready(timeout_ms);
+    if (st != JHM1400_OK)
+    {
+        return st;
+    }
+#endif
+
     /* 5. 丢弃首帧，避免 AFE 刚上电/刚换配置的偏差进入测量 */
     for (i = 0U; i < (uint8_t)JHM1400_PREHEAT_SAMPLES; i++)
     {
@@ -428,8 +566,10 @@ jhm1400_status_t jhm1400_init(uint32_t timeout_ms)
 * @param  raw        输出：原始电桥值
 * @param  timeout_ms 等待转换完成的超时，ms
 * @retval JHM1400_OK / JHM1400_ERR_PARAM / JHM1400_ERR_TIMEOUT / JHM1400_ERR_COMM
-* @note   原始模式：0xAD + 4 字节帧，24 位补码符号扩展（SDK 的解析没有符号扩展，这里修正）；
-*         校准模式：0xAC + 6 字节帧，20 位无符号电桥左移 4 位，温度字段丢弃。
+* @note   NOR/CMD：原始模式发 0xAD 读 4 字节，校准模式发 0xAC 读 6 字节；
+*         CYC：芯片自动周期测量，这里等待一次新转换完成后直接读输出缓冲区。
+*         原始模式 24 位补码符号扩展（SDK 的解析没有符号扩展，这里修正）；
+*         校准模式 20 位无符号电桥左移 4 位，温度字段丢弃。
 */
 jhm1400_status_t jhm1400_read_raw(int32_t *raw, uint32_t timeout_ms)
 {
@@ -447,15 +587,30 @@ jhm1400_status_t jhm1400_read_raw(int32_t *raw, uint32_t timeout_ms)
 
 #if DPS_JHM1400_USE_CAL
     osr = (uint8_t)(((JHM1400_OSR_T & 0x07U) << 4) | (JHM1400_OSR_P & 0x07U));
+#endif
 
+#if JHM1400_WORK_MODE == JHM1400_MODE_CYC
+    /* CYC：芯片自动周期转换，等待一次新转换完成，直接读取最新结果 */
+    st = jhm1400_wait_new_conversion(timeout_ms);
+    if (st != JHM1400_OK)
+    {
+        return st;
+    }
+#else
+#if DPS_JHM1400_USE_CAL
     (void)jhm1400_spi_write_cmd(JHM1400_CMD_BT_MEAS, (uint16_t)((uint16_t)osr << 8));
+#else
+    (void)jhm1400_spi_write_cmd(JHM1400_CMD_B_MEAS, 0U);
+#endif
     rt_thread_mdelay(JHM1400_CMD_SETTLE_MS);
     st = jhm1400_wait_ready(timeout_ms);
     if (st != JHM1400_OK)
     {
         return st;
     }
+#endif
 
+#if DPS_JHM1400_USE_CAL
     st = jhm1400_spi_read_frame(frame, JHM1400_CAL_FRAME_LEN);
     if (st != JHM1400_OK)
     {
@@ -468,14 +623,6 @@ jhm1400_status_t jhm1400_read_raw(int32_t *raw, uint32_t timeout_ms)
             ((uint32_t)frame[3] >> 4);
     *raw = (int32_t)(value << 4);
 #else
-    (void)jhm1400_spi_write_cmd(JHM1400_CMD_B_MEAS, 0U);
-    rt_thread_mdelay(JHM1400_CMD_SETTLE_MS);
-    st = jhm1400_wait_ready(timeout_ms);
-    if (st != JHM1400_OK)
-    {
-        return st;
-    }
-
     st = jhm1400_spi_read_frame(frame, JHM1400_B_RAW_FRAME_LEN);
     if (st != JHM1400_OK)
     {

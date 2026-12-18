@@ -7,8 +7,9 @@
 *                     1-Wire 位操作（DS18B20 兼容时序）：
 *                       复位：拉低 600 µs -> 释放 -> 70 µs 内采样 presence（低=有器件）
 *                       写 0：拉低 62 µs；写 1：拉低 2 µs 后释放，保持 60 µs
-*                       读位：拉低 2 µs -> 释放 -> 12 µs 时采样 -> 总时隙 62 µs
-*                     PA3 为开漏输出，写 1 即释放总线，靠外部 10k 上拉。
+*                       读位：拉低 2 µs -> 释放 -> 10 µs 时采样 -> 总时隙 60 µs
+*                     PA3 为开漏输出，写 1 即释放总线；开启内部上拉（实测该板仅靠 R23
+*                     外部上拉时总线恒低，见 gx1832_init）。
 *
 **************************************************************************************************
 * @attention
@@ -45,6 +46,8 @@
 
 #define GX1832_RAW_MIN                  (-880)      /* -55 °C × 16 */
 #define GX1832_RAW_MAX                  (2000)      /* +125 °C × 16 */
+#define GX1832_FRAME_MIN_LEN            (2U)        /* 温度 LSB/MSB，仅这两字节即可换算 */
+#define GX1832_FRAME_CRC_LEN            (9U)        /* 完整 scratchpad（含 8 字节数据 + CRC） */
 
 /*-------------------------------------------functions------------------------------------------*/
 /**
@@ -218,7 +221,9 @@ static uint8_t gx1832_crc8(const uint8_t *data, uint8_t len)
 /**
 * @brief  初始化 GX1832 引脚
 * @retval 无
-* @note   PA3 开漏输出、无内部上下拉；外部 10k 上拉到 VCC_3V3。
+* @note   PA3 开漏输出并开启内部上拉。2026-12-16 实测该板 NOPULL 时 PA3 恒为低
+*         （R23 外部上拉未生效），开启内部上拉后总线空闲为高且 GX1832 正常应答；
+*         板上有 10k 外部上拉时内部上拉并联也不影响时序。
 */
 void gx1832_init(void)
 {
@@ -232,7 +237,7 @@ void gx1832_init(void)
     std_gpio_struct_init(&gpio);
     gpio.pin = DPS_TEMP_ONEWIRE_PIN;
     gpio.mode = GPIO_MODE_OUTPUT;
-    gpio.pull = GPIO_NOPULL;
+    gpio.pull = GPIO_PULLUP;
     gpio.output_type = GPIO_OUTPUT_OPENDRAIN;
     std_gpio_init(DPS_TEMP_ONEWIRE_PORT, &gpio);
 
@@ -270,7 +275,8 @@ bool gx1832_start_convert(void)
 */
 bool gx1832_read_temp(int32_t *t_01c)
 {
-    uint8_t scratchpad[9];
+    uint8_t scratchpad[GX1832_FRAME_CRC_LEN];
+    uint8_t read_len = GX1832_VERIFY_CRC ? GX1832_FRAME_CRC_LEN : GX1832_FRAME_MIN_LEN;
     rt_base_t level;
     bool present;
     int32_t raw;
@@ -294,7 +300,7 @@ bool gx1832_read_temp(int32_t *t_01c)
     gx1832_write_byte(GX1832_CMD_SKIP_ROM);
     gx1832_write_byte(GX1832_CMD_READ_SCRATCHPAD);
 
-    for (i = 0U; i < (uint8_t)sizeof(scratchpad); i++)
+    for (i = 0U; i < read_len; i++)
     {
         scratchpad[i] = gx1832_read_byte();
     }
@@ -306,13 +312,13 @@ bool gx1832_read_temp(int32_t *t_01c)
     }
 #endif
 
-    /* 总线被拉死（上拉缺失/器件无供电）时 9 字节可能全 0 或全 FF，
+    /* 总线被拉死（上拉缺失/器件无供电）时读回可能全 0 或全 FF，
      * 其中全 0 的 CRC 恰好也通过，必须在换算前剔除。 */
     {
         bool all_zero = true;
         bool all_ff = true;
 
-        for (i = 0U; i < (uint8_t)sizeof(scratchpad); i++)
+        for (i = 0U; i < read_len; i++)
         {
             if (scratchpad[i] != 0x00U)
             {

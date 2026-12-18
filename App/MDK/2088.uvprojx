@@ -429,27 +429,27 @@
               <FileType>1</FileType>
               <FilePath>..\Source\bsp_rs485.c</FilePath>
             </File>
-<File>
+            <File>
               <FileName>display_lcm59020.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Source\display_lcm59020.c</FilePath>
             </File>
-<File>
+            <File>
               <FileName>display_st7567.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Source\display_st7567.c</FilePath>
             </File>
-<File>
+            <File>
               <FileName>display.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Source\display.c</FilePath>
             </File>
-<File>
+            <File>
               <FileName>sensor.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Source\sensor.c</FilePath>
             </File>
-<File>
+            <File>
               <FileName>jhm1400.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Source\jhm1400.c</FilePath>
@@ -506,7 +506,7 @@
             </File>
           </Files>
         </Group>
-<Group>
+        <Group>
           <GroupName>u8g2</GroupName>
           <Files>
             <File>
@@ -606,7 +606,7 @@
             </File>
           </Files>
         </Group>
-<Group>
+        <Group>
           <GroupName>STDLib</GroupName>
           <Files>
             <File>

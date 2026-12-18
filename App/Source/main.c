@@ -72,7 +72,10 @@ static void app_thread_entry(void *parameter)
     {
         /* GX1832 温度：非阻塞状态机，先发起转换、约 800 ms 后由后续调用读回。
          * 温度更新到 sensor 层后，曲面模型（n>1）才有可用的温度输入。 */
+        /* 临时诊断：暂时关闭 GX1832 温度采集 */
+#if 0
         (void)sensor_temp_update();
+#endif
 
         if (sensor_read(&sample, param_get(), SENSOR_READY_TIMEOUT_MS) == SENSOR_OK)
         {

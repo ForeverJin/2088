@@ -63,6 +63,22 @@ rt_err_t ht1620_init(void);
 void ht1620_write_all(const uint8_t ram[HT1620_SEG_COUNT]);
 
 /**
+* @brief  整帧读回显示 RAM（READ 模式 110）
+* @param  ram 输出 32 字节，索引 = 芯片 SEG 号，每字节低 4 位对应 COM0~COM3
+* @note   CS 低 -> 110 + 起始地址 0（WR 移入）-> 每地址 4 位 D0 先（RD 移出，地址自增）
+*         -> CS 高。读时钟 50 kHz；期间 DATA 引脚临时切成输入（内部上拉）。
+*/
+void ht1620_read_all(uint8_t ram[HT1620_SEG_COUNT]);
+
+/**
+* @brief  显示 RAM 读回自检：写互补图样再读回逐字节比对，结果打印到 RTT
+* @retval true=通过；false=有差异
+* @note   只证明“供电 + 串口 + RAM 读写”正常，不覆盖晶振和 LCD 偏压；
+*         会覆盖显示 RAM，调用方需在之后重写显示内容。
+*/
+bool ht1620_selftest(void);
+
+/**
 * @brief  打开 LCD 偏压发生器（LCD ON）
 * @note   建议在显示 RAM 清空并写入后再调用，避免上电瞬间显示随机内容。
 */

@@ -60,29 +60,32 @@ static uint8_t s_lcd_ram[LCM59020_SEG_COUNT];
 
 /**
 * 数码管段表：行=D1~D8，列=A~G。
-* 索引为 HT1620 SEG 号，来自原理图接线 + LCD 说明第 6 节 PIN 表：
+* 索引为 HT1620 SEG 号，来自原理图接线 + LCD 说明第 6 节 PIN 表（真值表原表）：
 *   D1: PIN22/23 -> 芯片 SEG17/18；D2: PIN20/21 -> SEG15/16；……
+*   真值表行标 COM1~COM4 对应芯片 bit0~bit3（PIN1~PIN4=COM1~COM4 接 U4 COM0~COM3）。
 *   D6~D8 在 U2 PIN5~PIN10（芯片 SEG0~SEG5），A~D 段的 COM 顺序与 D1~D5 相反，
-*   以真值表为准（例：D6 的 A 段在玻璃 SEG2/COM4，即芯片 SEG1/com3）。
+*   以真值表为准（例：D6 的 A 段在玻璃 SEG2/COM1，即芯片 SEG1/bit0；D1 的 A 段在玻璃 SEG18/COM4，即芯片 SEG17/bit3）。
+*   2026-12-15：此前按“真值表右半镜像印刷”的误解把 COM 行倒置（COM1↔COM4、COM2↔COM3），
+*   上板实测玻璃按原表（芯片 SEG7 的 COM0 点亮 PIN12 的 S30 psi），本表已按原表把 COM 位翻回。
 */
 static const lcm59020_bit_t s_digit_map[][7] =
 {
-    /* D1 */ { LCD_BIT(17, 0), LCD_BIT(17, 1), LCD_BIT(17, 2), LCD_BIT(17, 3),
-               LCD_BIT(18, 2), LCD_BIT(18, 0), LCD_BIT(18, 1) },
-    /* D2 */ { LCD_BIT(15, 0), LCD_BIT(15, 1), LCD_BIT(15, 2), LCD_BIT(15, 3),
-               LCD_BIT(16, 2), LCD_BIT(16, 0), LCD_BIT(16, 1) },
-    /* D3 */ { LCD_BIT(13, 0), LCD_BIT(13, 1), LCD_BIT(13, 2), LCD_BIT(13, 3),
-               LCD_BIT(14, 2), LCD_BIT(14, 0), LCD_BIT(14, 1) },
-    /* D4 */ { LCD_BIT(11, 0), LCD_BIT(11, 1), LCD_BIT(11, 2), LCD_BIT(11, 3),
-               LCD_BIT(12, 2), LCD_BIT(12, 0), LCD_BIT(12, 1) },
-    /* D5 */ { LCD_BIT(9, 0),  LCD_BIT(9, 1),  LCD_BIT(9, 2),  LCD_BIT(9, 3),
-               LCD_BIT(10, 2), LCD_BIT(10, 0), LCD_BIT(10, 1) },
-    /* D6 */ { LCD_BIT(1, 3),  LCD_BIT(1, 2),  LCD_BIT(1, 1),  LCD_BIT(1, 0),
-               LCD_BIT(0, 0),  LCD_BIT(0, 2),  LCD_BIT(0, 1) },
-    /* D7 */ { LCD_BIT(3, 3),  LCD_BIT(3, 2),  LCD_BIT(3, 1),  LCD_BIT(3, 0),
-               LCD_BIT(2, 0),  LCD_BIT(2, 2),  LCD_BIT(2, 1) },
-    /* D8 */ { LCD_BIT(5, 3),  LCD_BIT(5, 2),  LCD_BIT(5, 1),  LCD_BIT(5, 0),
-               LCD_BIT(4, 0),  LCD_BIT(4, 2),  LCD_BIT(4, 1) },
+    /* D1 */ { LCD_BIT(17, 3), LCD_BIT(17, 2), LCD_BIT(17, 1), LCD_BIT(17, 0),
+               LCD_BIT(18, 1), LCD_BIT(18, 3), LCD_BIT(18, 2) },
+    /* D2 */ { LCD_BIT(15, 3), LCD_BIT(15, 2), LCD_BIT(15, 1), LCD_BIT(15, 0),
+               LCD_BIT(16, 1), LCD_BIT(16, 3), LCD_BIT(16, 2) },
+    /* D3 */ { LCD_BIT(13, 3), LCD_BIT(13, 2), LCD_BIT(13, 1), LCD_BIT(13, 0),
+               LCD_BIT(14, 1), LCD_BIT(14, 3), LCD_BIT(14, 2) },
+    /* D4 */ { LCD_BIT(11, 3), LCD_BIT(11, 2), LCD_BIT(11, 1), LCD_BIT(11, 0),
+               LCD_BIT(12, 1), LCD_BIT(12, 3), LCD_BIT(12, 2) },
+    /* D5 */ { LCD_BIT(9, 3),  LCD_BIT(9, 2),  LCD_BIT(9, 1),  LCD_BIT(9, 0),
+               LCD_BIT(10, 1), LCD_BIT(10, 3), LCD_BIT(10, 2) },
+    /* D6 */ { LCD_BIT(1, 0),  LCD_BIT(1, 1),  LCD_BIT(1, 2),  LCD_BIT(1, 3),
+               LCD_BIT(0, 3),  LCD_BIT(0, 1),  LCD_BIT(0, 2) },
+    /* D7 */ { LCD_BIT(3, 0),  LCD_BIT(3, 1),  LCD_BIT(3, 2),  LCD_BIT(3, 3),
+               LCD_BIT(2, 3),  LCD_BIT(2, 1),  LCD_BIT(2, 2) },
+    /* D8 */ { LCD_BIT(5, 0),  LCD_BIT(5, 1),  LCD_BIT(5, 2),  LCD_BIT(5, 3),
+               LCD_BIT(4, 3),  LCD_BIT(4, 1),  LCD_BIT(4, 2) },
 };
 
 /* 行数必须与 LCM59020_DIGIT_COUNT 一致，漏填时编译失败（而不是静默补 0） */
@@ -92,39 +95,39 @@ typedef char lcm59020_digit_map_size_check[
 /**
 * 特殊符号表：顺序必须与 lcm59020_symbol_t 一致（X1~X21，S1~S34）。
 * 索引为 HT1620 SEG 号（0~27），每个单元来自 LCD 说明第 6 节对应 PIN 的内容：
-*   例：X1 在 PIN30 COM3 -> 芯片 SEG25 的 bit2；S25 在 PIN11 COM1 -> SEG6 的 bit0；
-*       S23 在 PIN5 COM4 -> SEG0 的 bit3。
+*   例：X1 在 PIN30 COM2 -> 芯片 SEG25 的 bit1；S25 在 PIN11 COM4 -> SEG6 的 bit3；
+*       S23 在 PIN5 COM1 -> SEG0 的 bit0；S30（psi）在 PIN12 COM1 -> SEG7 的 bit0。
 */
 static const lcm59020_bit_t s_symbol_map[] =
 {
-    /* X1  */ LCD_BIT(25, 2),  /* X2  */ LCD_BIT(25, 3),
-    /* X3  */ LCD_BIT(24, 3),  /* X4  */ LCD_BIT(24, 2),
-    /* X5  */ LCD_BIT(24, 1),  /* X6  */ LCD_BIT(24, 0),
-    /* X7  */ LCD_BIT(23, 0),  /* X8  */ LCD_BIT(23, 1),
-    /* X9  */ LCD_BIT(23, 2),  /* X10 */ LCD_BIT(23, 3),
-    /* X11 */ LCD_BIT(22, 3),  /* X12 */ LCD_BIT(22, 2),
-    /* X13 */ LCD_BIT(22, 1),  /* X14 */ LCD_BIT(22, 0),
-    /* X15 */ LCD_BIT(21, 0),  /* X16 */ LCD_BIT(21, 1),
-    /* X17 */ LCD_BIT(21, 2),  /* X18 */ LCD_BIT(21, 3),
-    /* X19 */ LCD_BIT(20, 3),  /* X20 */ LCD_BIT(20, 2),
-    /* X21 */ LCD_BIT(25, 0),
-    /* S1  */ LCD_BIT(25, 1),  /* S2  */ LCD_BIT(26, 2),
-    /* S3  */ LCD_BIT(26, 3),  /* S4  */ LCD_BIT(27, 3),
-    /* S5  */ LCD_BIT(27, 2),  /* S6  */ LCD_BIT(27, 1),
-    /* S7  */ LCD_BIT(27, 0),  /* S8  */ LCD_BIT(19, 3),
-    /* S9  */ LCD_BIT(19, 1),  /* S10 */ LCD_BIT(19, 0),
-    /* S11 */ LCD_BIT(19, 2),  /* S12 */ LCD_BIT(26, 0),
-    /* S13 */ LCD_BIT(26, 1),  /* S14 */ LCD_BIT(20, 1),
-    /* S15 */ LCD_BIT(16, 3),  /* S16 */ LCD_BIT(14, 3),
-    /* S17 */ LCD_BIT(12, 3),  /* S18 */ LCD_BIT(10, 3),
-    /* S19 */ LCD_BIT(8, 0),   /* S20 */ LCD_BIT(8, 1),
-    /* S21 */ LCD_BIT(8, 2),   /* S22 */ LCD_BIT(2, 3),
-    /* S23 */ LCD_BIT(0, 3),   /* S24 */ LCD_BIT(4, 3),
-    /* S25 */ LCD_BIT(6, 0),   /* S26 */ LCD_BIT(18, 3),
-    /* S27 */ LCD_BIT(6, 1),   /* S28 */ LCD_BIT(6, 2),
-    /* S29 */ LCD_BIT(6, 3),   /* S30 */ LCD_BIT(7, 3),
-    /* S31 */ LCD_BIT(7, 2),   /* S32 */ LCD_BIT(8, 3),
-    /* S33 */ LCD_BIT(7, 1),   /* S34 */ LCD_BIT(7, 0),
+    /* X1  */ LCD_BIT(25, 1),  /* X2  */ LCD_BIT(25, 0),
+    /* X3  */ LCD_BIT(24, 0),  /* X4  */ LCD_BIT(24, 1),
+    /* X5  */ LCD_BIT(24, 2),  /* X6  */ LCD_BIT(24, 3),
+    /* X7  */ LCD_BIT(23, 3),  /* X8  */ LCD_BIT(23, 2),
+    /* X9  */ LCD_BIT(23, 1),  /* X10 */ LCD_BIT(23, 0),
+    /* X11 */ LCD_BIT(22, 0),  /* X12 */ LCD_BIT(22, 1),
+    /* X13 */ LCD_BIT(22, 2),  /* X14 */ LCD_BIT(22, 3),
+    /* X15 */ LCD_BIT(21, 3),  /* X16 */ LCD_BIT(21, 2),
+    /* X17 */ LCD_BIT(21, 1),  /* X18 */ LCD_BIT(21, 0),
+    /* X19 */ LCD_BIT(20, 0),  /* X20 */ LCD_BIT(20, 1),
+    /* X21 */ LCD_BIT(25, 3),
+    /* S1  */ LCD_BIT(25, 2),  /* S2  */ LCD_BIT(26, 1),
+    /* S3  */ LCD_BIT(26, 0),  /* S4  */ LCD_BIT(27, 0),
+    /* S5  */ LCD_BIT(27, 1),  /* S6  */ LCD_BIT(27, 2),
+    /* S7  */ LCD_BIT(27, 3),  /* S8  */ LCD_BIT(19, 0),
+    /* S9  */ LCD_BIT(19, 2),  /* S10 */ LCD_BIT(19, 3),
+    /* S11 */ LCD_BIT(19, 1),  /* S12 */ LCD_BIT(26, 3),
+    /* S13 */ LCD_BIT(26, 2),  /* S14 */ LCD_BIT(20, 2),
+    /* S15 */ LCD_BIT(16, 0),  /* S16 */ LCD_BIT(14, 0),
+    /* S17 */ LCD_BIT(12, 0),  /* S18 */ LCD_BIT(10, 0),
+    /* S19 */ LCD_BIT(8, 3),   /* S20 */ LCD_BIT(8, 2),
+    /* S21 */ LCD_BIT(8, 1),   /* S22 */ LCD_BIT(2, 0),
+    /* S23 */ LCD_BIT(0, 0),   /* S24 */ LCD_BIT(4, 0),
+    /* S25 */ LCD_BIT(6, 3),   /* S26 */ LCD_BIT(18, 0),
+    /* S27 */ LCD_BIT(6, 2),   /* S28 */ LCD_BIT(6, 1),
+    /* S29 */ LCD_BIT(6, 0),   /* S30 */ LCD_BIT(7, 0),
+    /* S31 */ LCD_BIT(7, 1),   /* S32 */ LCD_BIT(8, 0),
+    /* S33 */ LCD_BIT(7, 2),   /* S34 */ LCD_BIT(7, 3),
 };
 
 /* 条目数必须与 lcm59020_symbol_t 一致，漏填时编译失败（而不是静默补 0） */
@@ -248,6 +251,11 @@ static rt_err_t lcm59020_init(void)
     {
         return err;
     }
+
+    /* 读回自检：写互补图样再读回比对，判断芯片串口/RAM 是否正常（结果打印到 RTT）。
+     * 此时 LCD 偏压尚未打开，自检图样不可见；下面的 clear+flush 会把 RAM 覆盖成全 0。
+     * 自检通过只说明芯片通信正常，晶振/偏压/玻璃仍要另查。 */
+    (void)ht1620_selftest();
 
     /* 先把 RAM 清零再开 LCD，避免上电瞬间显示随机内容 */
     lcm59020_clear();
