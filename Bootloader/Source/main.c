@@ -15,6 +15,9 @@
 *
 *                     跳转前把 WRP bit0 置 0，保护 0x08000000 起 8 KB（本镜像 + 启动记录），
 *                     应用运行期间这两个区域不可擦写。
+*                     看门狗最先启动（约 4.1 s）；升级模式主循环每轮喂狗，初始化或协议处理
+*                     卡死会复位回 Bootloader。仅经 485 指令进入时，若 60 s 无 CRC 正确的帧
+*                     且镜像仍有效，自动复位回应用（防止误触发后设备停在这里）。
 *                     升级时段码屏不驱动（无显示），只应答 RS485。
 *
 **************************************************************************************************
@@ -150,6 +153,7 @@ int main(void)
     bool hold;
     bool handshake;
 
+    iwdg_init();                                                /* 看门狗最先启动（后续卡死能复位重来） */
     system_clock_config();
     bl_sys_tick_init();
 
@@ -164,12 +168,14 @@ int main(void)
         }
     }
 
-    /* 留在升级模式：RS485 收命令，直到 END 提交成功或 REBOOT 后复位 */
+    /* 留在升级模式：RS485 收命令，直到 END 提交成功或 REBOOT 后复位；
+     * 经 485 指令进入（且没按按键）时允许空闲超时自动回应用。 */
     bl_uart_init(BL_UART_BAUD);
     bl_uart_rx_flush();
-    bl_proto_run();
+    bl_proto_run(handshake && !hold);
 
     for (;;)
     {
+        std_iwdg_refresh();
     }
 }

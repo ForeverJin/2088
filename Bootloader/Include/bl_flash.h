@@ -111,6 +111,14 @@ bool bl_flash_app_vectors_ok(void);
 bool bl_flash_commit(uint32_t length, uint32_t crc32);
 
 /**
+* @brief  应用镜像是否完整有效（记录有效 + 向量表合理 + CRC32 相符）
+* @retval true=可启动
+* @note   只读校验，不写 Flash，不做“首次烧录采纳”；
+*         给升级模式的“指令入口空闲超时自动回应用”用。
+*/
+bool bl_flash_app_valid(void);
+
+/**
 * @brief  上电启动判定：记录有效且 CRC 相符 → READY；
 *         记录页空白时尝试按应用区内容"采纳"（首次烧录用）；否则 NONE
 * @param  record 有效/采纳成功时输出记录（可为 NULL）

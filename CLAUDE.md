@@ -140,13 +140,13 @@ RAM = RW + ZI，总共 6144 B。默认构建（`-O3`）剩 **1056 B（17%）**�
 | 应用 | `0x08002000`–`0x0800FBFF` | 55 KB | IROM 起始 `0x08002000`、大小 `0xDC00`（uvprojx 的 `<Cpu>`/`IROM`/`OCR_RVCT4` 与两份 eide.yml） |
 | 参数 A/B | `0x0800FC00`–`0x0800FFFF` | 1 KB | `param.c`，地址不变 |
 
-- **入口**（`Bootloader/Source/main.c`）：① 上电同时按住 **KEY2 + KEY3**；② 应用运行时写 Modbus 动作寄存器 **0x0022**（值 `0x5AA5`，`app_modbus.c`）：应用往 RAM 握手字 `0x200017F8` 写 `BL_HANDSHAKE_MAGIC`（`0x5AA5C0DE`）+反码并软复位，Bootloader 见“软件复位标志 + 魔数”进入升级模式（读后总是清零）；③ 以上都没有时 `bl_boot_check()` 校验启动记录（CRC32 + 向量表），通过则跳转 `APP_BASE`，否则留在升级模式。跳转前把 WRP bit0 清 0（保护 `0x08000000` 起 8 KB）。应用工程 IRAM 已缩到 `0x17F8`，把 6 KB RAM 最后 8 字节留给握手区（应用在 `app_modbus.c` 里 include `Bootloader/Include/bl_layout.h`）。
+- **入口**（`Bootloader/Source/main.c`）：① 上电同时按住 **KEY2 + KEY3**；② 应用运行时写 Modbus 动作寄存器 **0x0022**（值 `0x5AA5`，`app_modbus.c`）：应用往 RAM 握手字 `0x200017F8` 写 `BL_HANDSHAKE_MAGIC`（`0x5AA5C0DE`）+反码并软复位，Bootloader 见“软件复位标志 + 魔数”进入升级模式（读后总是清零）；③ 以上都没有时 `bl_boot_check()` 校验启动记录（CRC32 + 向量表），通过则跳转 `APP_BASE`，否则留在升级模式。跳转前把 WRP bit0 清 0（保护 `0x08000000` 起 8 KB）。应用工程 IRAM 已缩到 `0x17F8`，把 6 KB RAM 最后 8 字节留给握手区（应用在 `app_modbus.c` 里 include `Bootloader/Include/bl_layout.h`）。仅经 485 指令进入（未按按键）时：60 s（`BL_IDLE_RETURN_MS`）没有收到 CRC 正确的帧且 `bl_flash_app_valid()` 仍成立 → 自动软复位回应用；按键入口与镜像失效时不回退。
 - **提交点**：升级过程（BEGIN/DATA）不要求改记录；`END` 重算整片 CRC32 并检查向量表，全部通过才擦写启动记录。提交前任何掉电都会让上电校验失败 → 停在升级模式等重传，不变砖。
 - **首次烧录采纳**：启动记录页整页空白（例如 J-Link 直接烧了 Bootloader + 应用两个 hex）且向量表合理时，按应用区最后一个非空页算长度/CRC32 并写入记录。
 - **协议**（`Bootloader/Include/bl_proto.h` 文件头有完整帧格式）：自定义帧 `AA 55 | CMD | SEQ | LEN(2) | PAYLOAD | CRC16(2)`（小端，Modbus CRC16 覆盖 CMD..PAYLOAD）；命令 PING=0x01 / BEGIN=0x02 / DATA=0x03（SEQ=页号，每帧 ≤512 B）/ END=0x04 / REBOOT=0x05，应答 CMD|0x80、负载首字节 STATUS。RS485 半双工、8N1、固定波特率 `BL_UART_BAUD`（115200，见 `Bootloader/Include/bl_uart.h`，默认与上位机一致）。
-- **上位机**：`python tools/bl_flash.py --port COM5 flash App/MDK/Objects/2088.hex`（另有 `--ping` / `--reboot`）；HEX 基址必须是 `0x08002000`。应用在运行时也可先 `python tools/modbus_test.py --port COM5 [--baud 9600] --bootloader`（写 0x0022=0x5AA5）让设备自动复位进升级模式，不必按按键。
+- **上位机**：`python tools/bl_flash.py --port COM5 flash App/MDK/Objects/2088.hex`（另有 `--ping` / `--reboot`）；HEX 基址必须是 `0x08002000`。应用在运行时也可先 `python tools/modbus_test.py --port COM5 [--baud 9600] --bootloader`（写 0x0022=0x5AA5）让设备自动复位进升级模式，不必按按键。DATA 收到 `ERR_STATE`（设备中途复位）时工具自动重新 BEGIN 并重试当前页。
 - **烧录注意**：Keil 保持 “Erase Sectors”；整片擦除会清掉 Bootloader/启动记录/参数。**改了应用后用 J-Link 直接下载新应用**：旧启动记录还在、CRC 不符 → 上电停在升级模式，用 `bl_flash.py` 刷一遍即可（`END` 重写记录），或在整片擦除后先烧 Bootloader 再烧应用。
-- **组成**：Bootloader 复用 `App/Source/common.c`（系统时钟）和 `App/Include/dps_board.h`（引脚）；不使用 RT-Thread/RTT。`bl_sys.c` 用 SysTick 1 ms 仅做时基（`SysTick_Handler` 覆盖 startup.s 弱定义），跳转前关闭。升级时段码屏不驱动（无显示）。`-O3` 下约 3.9 KB（`Code=3748 RO=256 RW=16 ZI=1560`）。
+- **组成**：Bootloader 复用 `App/Source/common.c`（系统时钟、IWDG）和 `App/Include/dps_board.h`（引脚）；不使用 RT-Thread/RTT。`bl_sys.c` 用 SysTick 1 ms 仅做时基（`SysTick_Handler` 覆盖 startup.s 弱定义），跳转前关闭。`main()` 最先 `iwdg_init()`（约 4.1 s），升级模式主循环每轮 `std_iwdg_refresh()`；跳转后应用再调 `iwdg_init()` 并由空闲线程喂狗。升级时段码屏不驱动（无显示）。`-O3` 下约 4.1 KB（`Code=3964 RO=256 RW=16 ZI=1560`）。
 - **EIDE**：Bootloader 只有 Keil 工程；应用新增源文件仍按下一节两处登记。
 
 ## 新增源文件的登记——最常见的链接错误

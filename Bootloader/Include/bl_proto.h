@@ -66,6 +66,7 @@ extern "C" {
 #endif
 
 /*------------------------------------------includes--------------------------------------------*/
+#include <stdbool.h>
 #include <stdint.h>
 
 /*-------------------------------------------defines--------------------------------------------*/
@@ -75,6 +76,10 @@ extern "C" {
 #define BL_FRAME_OVERHEAD               (8U)        /* SOF2 + CMD + SEQ + LEN2 + CRC2 */
 
 #define BL_PROTO_VERSION                (1U)        /* PING 应答里的协议版本 */
+
+/* 仅经 485 指令进入升级模式时：空闲超过此时长（ms，按“最近一次收到 CRC 正确的帧”计时）
+ * 且应用镜像仍有效（还没写过应用页）→ 自动复位回应用，防止误触发后设备停在这里。 */
+#define BL_IDLE_RETURN_MS               (60000UL)
 
 #define BL_CMD_PING                     (0x01U)
 #define BL_CMD_BEGIN                    (0x02U)
@@ -97,9 +102,11 @@ extern "C" {
 /*-------------------------------------------functions------------------------------------------*/
 /**
 * @brief  升级模式主循环：收帧 → 处理 → 应答，直到 END 提交成功或 REBOOT 后复位
+* @param  idle_return true=空闲超时且应用仍有效时自动复位回应用（仅 485 指令入口传 true）
 * @retval 不会返回
+* @note   主循环每轮刷新 IWDG。
 */
-void bl_proto_run(void);
+void bl_proto_run(bool idle_return);
 
 #ifdef __cplusplus
 }

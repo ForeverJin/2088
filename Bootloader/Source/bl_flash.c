@@ -344,6 +344,28 @@ bool bl_flash_commit(uint32_t length, uint32_t crc32)
 }
 
 /**
+* @brief  应用镜像是否完整有效（记录有效 + 向量表合理 + CRC32 相符）
+* @retval true=可启动
+* @note   只读校验，不写 Flash，不做“首次烧录采纳”。
+*/
+bool bl_flash_app_valid(void)
+{
+    bl_record_t rec;
+
+    memcpy(&rec, (const void *)BL_RECORD_BASE, sizeof(rec));
+    if (!bl_record_valid(&rec))
+    {
+        return false;
+    }
+    if (!bl_flash_app_vectors_ok())
+    {
+        return false;
+    }
+
+    return (bl_crc32((const uint8_t *)APP_BASE, rec.length) == rec.crc32);
+}
+
+/**
 * @brief  上电启动判定
 * @param  record 输出记录（可为 NULL）
 * @retval BL_APPLICATION_READY / BL_APPLICATION_NONE
@@ -367,12 +389,7 @@ bl_boot_state_t bl_boot_check(bl_record_t *record)
         return BL_APPLICATION_NONE;
     }
 
-    if (!bl_flash_app_vectors_ok())
-    {
-        return BL_APPLICATION_NONE;
-    }
-
-    if (bl_crc32((const uint8_t *)APP_BASE, rec.length) != rec.crc32)
+    if (!bl_flash_app_valid())
     {
         return BL_APPLICATION_NONE;
     }

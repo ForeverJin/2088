@@ -11,7 +11,7 @@
 | 物理参数 | 8N1，固定 115200（`Bootloader/Include/bl_uart.h` 的 `BL_UART_BAUD`） |
 | 协议 | 自定义帧（见下文），协议版本 `BL_PROTO_VERSION = 1` |
 | 上位机 | `tools/bl_flash.py`（Python 3 + pyserial） |
-| Bootloader 占用 | 约 3.9 KB（`Code=3748 RO=256 RW=16 ZI=1560`，`-O3`） |
+| Bootloader 占用 | 约 4.1 KB（`Code=3964 RO=256 RW=16 ZI=1560`，`-O3`） |
 | 依赖 | 无 RT-Thread / 无 RTT / 无显示输出；复用 `App/Source/common.c`（时钟）与 `App/Include/dps_board.h`（引脚） |
 
 ---
@@ -73,7 +73,7 @@ CRC32 口径：反射多项式 `0xEDB88320`，初值 `0xFFFFFFFF`，结果异或
 进入升级模式有三种方式：
 
 - **KEY2 + KEY3**：`dps_board.h` 的 `DPS_KEY2_*`（PF1）/`DPS_KEY3_*`（PF2）。配置为输入、不开内部上下拉（板上已有 10 k 上拉 + 100 nF，按下为低）。应用没跑、应用已损坏时也能用。
-- **应用经 485 指令请求**（应用正常运行、485 通着时）：主站写应用的 Modbus 动作寄存器 **`0x0022` = `0x5AA5`**（`app_modbus.c` 的 `MB_SRC_ACT_BOOTLOADER`）→ 应用先应答，再往 `BL_HANDSHAKE_ADDR`（`0x200017F8`）写 `{0x5AA5C0DE, ~0x5AA5C0DE}` → 约 20 ms 后 `NVIC_SystemReset()`。Bootloader 上电时见“复位原因为软件复位 + 两个握手字匹配”就直接进升级模式。上位机：`python tools/modbus_test.py --port COM5 --bootloader`（按应用当前的波特率/从站地址，默认 9600 / 1）。
+- **应用经 485 指令请求**（应用正常运行、485 通着时）：主站写应用的 Modbus 动作寄存器 **`0x0022` = `0x5AA5`**（`app_modbus.c` 的 `MB_SRC_ACT_BOOTLOADER`）→ 应用先应答，再往 `BL_HANDSHAKE_ADDR`（`0x200017F8`）写 `{0x5AA5C0DE, ~0x5AA5C0DE}` → 约 20 ms 后 `NVIC_SystemReset()`。Bootloader 上电时见“复位原因为软件复位 + 两个握手字匹配”就直接进升级模式。上位机：`python tools/modbus_test.py --port COM5 --bootloader`（按应用当前的波特率/从站地址，默认 9600 / 1）。这种入口有“后悔药”：若 60 s（`BL_IDLE_RETURN_MS`）内没有收到任何 CRC 正确的帧，且应用镜像仍然有效（还没写过应用页），Bootloader 自动软复位回应用；按键入口和镜像已失效时不做这个回退。
 - **镜像无效**：记录缺失 / CRC 不符 / 向量表不合理，自动留在升级模式。
 
 握手字说明：
@@ -88,6 +88,7 @@ CRC32 口径：反射多项式 `0xEDB88320`，初值 `0xFFFFFFFF`，结果异或
 - **向量表合理**：初始 SP 在 `0x20000000`~`0x20001800` 内且 4 字节对齐；复位向量在 `[APP_BASE + 8, APP_END)` 内且 bit0 = 1（Thumb）。
 - **首次烧录采纳**：面向“J-Link 直接烧 Bootloader + 应用两个 hex，记录页没写过”的场景；只认整页空白，记录页非空且无效时不会采纳（留在升级模式等重传）。
 - **跳转**：先清 WRP bit0（保护 8 KB），停 SysTick、清 NVIC 使能与挂起位，然后用嵌入式汇编完成：换 MSP → 写 `SCB->VTOR = 0x08002000` → `DSB/ISB` → 开中断 → `BX` 复位向量。应用的 `SystemInit()` 会再次设置 VTOR 并配置时钟。
+- **看门狗**：`main()` 最先调用 `iwdg_init()`（溢出约 4.1 s，与应用同周期），升级模式主循环每轮 `std_iwdg_refresh()`；初始化或协议处理卡死会复位回 Bootloader。跳转后应用会再调一次 `iwdg_init()`（写相同周期）并由空闲线程喂狗。485 指令入口的 60 s 空闲回退也在这个主循环里轮询。
 - 升级时段码屏不驱动、无日志输出，只有 RS485 应答。
 
 ---
@@ -219,6 +220,7 @@ python tools/bl_flash.py --port COM5 --reboot      # 放弃升级并复位
 
 - `flash` 流程：解析文件 → PING → BEGIN(len) → 逐页 DATA（页号 0 起）→ END(len, zlib.crc32)。
 - 超时与重发：PING 1 s × 3；BEGIN 1.5 s × 5；DATA 2 s × 5；END 5 s × 5。超时、`ERR_FLASH`、`ERR_VERIFY` 重发同一帧；其它非 OK 立即报错退出。
+- 会话恢复：DATA 收到 `ERR_STATE`（设备中途复位导致会话丢失）时，自动重新 BEGIN 并重试当前页；已写入的页留在 Flash 里，无需重刷前面的页。若设备在写第一页之前就复位回了应用，工具会报无应答，重新执行即可。
 - 文件支持：
   - `.hex`：Intel HEX，数据基址必须等于 `0x08002000`（否则报“应用工程 IROM 必须重定位到 0x08002000”）；记录间空隙按 `0xFF` 填充；长度范围 1 ~ `0xDC00`。
   - `.bin`：从应用区起始算，长度 1 ~ `0xDC00`。
@@ -263,7 +265,7 @@ python tools/bl_flash.py --port COM5 --reboot      # 放弃升级并复位
    cd App/MDK && "D:/Keil_v5/UV4/UV4.exe" -b 2088.uvprojx -j0 -o build_log.txt
    ```
 
-   产物：`Bootloader/MDK/Objects/2088BL.hex`（含 `0x08000000` 起 3.9 KB）与 `App/MDK/Objects/2088.hex`（含 `0x08002000` 起 35932 B）。
+   产物：`Bootloader/MDK/Objects/2088BL.hex`（含 `0x08000000` 起 4.1 KB）与 `App/MDK/Objects/2088.hex`（含 `0x08002000` 起 35932 B）。
 
 2. **首次烧录（或整片擦除后）**：J-Link/Keil 先下载 `2088BL.hex`，再下载 `2088.hex`（保持 “Erase Sectors”，不要整片擦除）。
    第一次上电记录页为空白，Bootloader 采纳应用区内容并写记录 → 启动应用。
@@ -316,8 +318,8 @@ Bootloader/
 
 ## 11. 已知限制
 
-- 升级模式下无显示、无日志；进入升级模式没有超时退出，需主机命令或断电复位。
-- 升级模式下不启用独立看门狗（IWDG）；应用启动后才由应用开启。
+- 升级模式下无显示、无日志；按键进入或镜像已失效时没有超时退出，需主机命令或断电复位；只有 485 指令进入（且镜像仍有效）才会在空闲 60 s 后自动回应用。
+- 看门狗：复位后由 Bootloader 先开 IWDG（约 4.1 s），升级模式主循环喂狗；应用启动后会再次 `iwdg_init()` 并由空闲线程继续喂狗。
 - 仅做 CRC32 完整性校验，没有签名/加密，不防恶意固件。
 - 单槽：升级失败停升级模式，不能回退旧版本。
 - “首次烧录采纳”只认整页空白的记录页；若 J-Link 下载应用被中途打断且向量表恰好合理，可能采纳不完整镜像（仅影响开发调试场景，量产用 Bootloader 流程刷写）。

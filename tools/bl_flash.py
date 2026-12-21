@@ -212,15 +212,23 @@ def cmd_flash(link: BootloaderLink, path: str):
 
     cmd_ping(link)
 
-    st, _ = link.request_retry(CMD_BEGIN, 0, struct.pack("<I", len(data)))
-    if st != 0:
-        raise RuntimeError(f"BEGIN 失败：{STATUS_TEXT.get(st, hex(st))}")
+    def begin():
+        st, _ = link.request_retry(CMD_BEGIN, 0, struct.pack("<I", len(data)))
+        if st != 0:
+            raise RuntimeError(f"BEGIN 失败：{STATUS_TEXT.get(st, hex(st))}")
+
+    begin()
 
     pages = (len(data) + PAGE_SIZE - 1) // PAGE_SIZE
     t0 = time.time()
     for idx in range(pages):
         chunk = data[idx * PAGE_SIZE:(idx + 1) * PAGE_SIZE]
         st, _ = link.request_retry(CMD_DATA, idx, chunk, timeout=2.0)
+        if st == 0x07:
+            # 会话丢失（设备中途复位过）：已写入的页还在 Flash 里，重新 BEGIN 后重试本页即可
+            print("  会话丢失，重新 BEGIN 后重试本页")
+            begin()
+            st, _ = link.request_retry(CMD_DATA, idx, chunk, timeout=2.0)
         if st != 0:
             raise RuntimeError(f"第 {idx} 页写入失败：{STATUS_TEXT.get(st, hex(st))}")
         if (idx + 1) % 10 == 0 or idx + 1 == pages:

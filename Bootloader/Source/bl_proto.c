@@ -343,23 +343,39 @@ static void bl_handle(uint8_t cmd, uint8_t seq, const uint8_t *payload, uint16_t
 
 /**
 * @brief  升级模式主循环
+* @param  idle_return true=空闲超时且应用仍有效时自动复位回应用（仅 485 指令入口传 true）
 * @retval 不会返回
+* @note   每轮刷新 IWDG（溢出约 4.1 s）：主循环卡死会复位回 Bootloader。
+*         空闲超时按“最近一次收到 CRC 正确的帧”计时；一旦写过应用页，镜像校验不再通过，
+*         就不会自动回应用，而是留在升级模式等重传。
 */
-void bl_proto_run(void)
+void bl_proto_run(bool idle_return)
 {
     uint8_t cmd;
     uint8_t seq;
     uint16_t len;
+    uint32_t last_activity;
 
     s_begun = false;
     s_total_len = 0U;
+    last_activity = bl_tick_ms();
 
     for (;;)
     {
+        std_iwdg_refresh();
+
         if (!bl_recv_frame(&cmd, &seq, &len))
         {
+            if (idle_return &&
+                ((uint32_t)(bl_tick_ms() - last_activity) >= BL_IDLE_RETURN_MS) &&
+                bl_flash_app_valid())
+            {
+                NVIC_SystemReset();                 /* 镜像仍有效：回到应用 */
+            }
             continue;
         }
+
+        last_activity = bl_tick_ms();
         bl_handle(cmd, seq, &s_frame[BL_HEADER_SIZE], len);
     }
 }
