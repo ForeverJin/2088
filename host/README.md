@@ -104,8 +104,12 @@ host/
 │   ├── flash.rs          握手 / 准备 / 写数据 / 提交会话与进度事件
 │   ├── modbus.rs         FC03 读寄存器、FC06 写寄存器、异常帧解析、站地址校验
 │   └── commands.rs       Tauri 命令层（连接状态机、串口互斥、重连重试、后台刷写线程）
-└── scripts/make_icon.py  生成图标源图（stdlib PNG 编码）
+└── scripts/make_icon.py  生成图标源图 app-icon.png（纯 stdlib SDF 抗锯齿绘制）
 ```
+
+应用图标源图为 `app-icon.png`（蓝渐变圆角底 + 白色芯片 + 上升箭头）。改动 `make_icon.py` 后在 `host/` 下依次执行
+`python scripts/make_icon.py app-icon.png` 与 `npx tauri icon app-icon.png` 即可重新生成 `src-tauri/icons/` 全套图标；
+重新编译 `tauri dev` / `tauri build` 后窗口、任务栏与安装包会使用新图标（界面左上角 Logo 同步使用同一矢量造型）。
 
 ## 常见问题
 

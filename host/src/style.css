@@ -163,10 +163,10 @@ svg.icon {
 }
 
 .logo-mark {
-  width: 36px;
-  height: 36px;
+  width: 38px;
+  height: 38px;
   flex-shrink: 0;
-  filter: drop-shadow(0 2px 5px rgba(24, 64, 120, 0.2));
+  filter: drop-shadow(0 2px 5px rgba(29, 100, 216, 0.24));
 }
 
 .brand-text h1 {

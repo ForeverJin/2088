@@ -635,12 +635,31 @@ function fmtElapsed(ms: number): string {
   >
     <header class="topbar">
       <div class="brand">
-        <svg class="logo-mark" viewBox="0 0 40 40" aria-hidden="true">
-          <rect x="1" y="1" width="38" height="38" rx="10" fill="#184078" />
-          <rect x="9.22" y="9.22" width="21.56" height="21.56" rx="4.4" fill="#F5F8FC" />
-          <rect x="12.8" y="14.6" width="14.4" height="2.1" fill="#184078" />
-          <rect x="12.8" y="18.95" width="14.4" height="2.1" fill="#184078" />
-          <rect x="12.8" y="23.3" width="14.4" height="2.1" fill="#184078" />
+        <svg class="logo-mark" viewBox="0 0 1024 1024" aria-hidden="true">
+          <defs>
+            <linearGradient id="logoBg" x1="0.1" y1="0" x2="0.85" y2="1">
+              <stop offset="0" stop-color="#3487f5" />
+              <stop offset="0.5" stop-color="#1f63d6" />
+              <stop offset="1" stop-color="#184078" />
+            </linearGradient>
+            <linearGradient id="logoGloss" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#ffffff" stop-opacity="0.15" />
+              <stop offset="0.5" stop-color="#ffffff" stop-opacity="0" />
+            </linearGradient>
+          </defs>
+          <rect x="72" y="72" width="880" height="880" rx="206" fill="url(#logoBg)" />
+          <rect x="72" y="72" width="880" height="880" rx="206" fill="url(#logoGloss)" />
+          <g fill="#ffffff">
+            <rect x="356" y="196" width="52" height="88" rx="26" /><rect x="486" y="196" width="52" height="88" rx="26" /><rect x="616" y="196" width="52" height="88" rx="26" />
+            <rect x="356" y="740" width="52" height="88" rx="26" /><rect x="486" y="740" width="52" height="88" rx="26" /><rect x="616" y="740" width="52" height="88" rx="26" />
+            <rect x="196" y="356" width="88" height="52" rx="26" /><rect x="196" y="486" width="88" height="52" rx="26" /><rect x="196" y="616" width="88" height="52" rx="26" />
+            <rect x="740" y="356" width="88" height="52" rx="26" /><rect x="740" y="486" width="88" height="52" rx="26" /><rect x="740" y="616" width="88" height="52" rx="26" />
+            <rect x="284" y="284" width="456" height="456" rx="104" />
+          </g>
+          <g fill="#184078">
+            <path d="M512 366 L654 506 H370 Z" stroke="#184078" stroke-width="28" stroke-linejoin="round" />
+            <rect x="464" y="480" width="96" height="176" rx="20" />
+          </g>
         </svg>
         <div class="brand-text">
           <h1>2088 上位机</h1>
