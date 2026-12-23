@@ -220,9 +220,13 @@ python tools/bl_flash.py --port COM5 flash App/MDK/Objects/2088.hex
 python tools/bl_flash.py --port COM5 --reboot      # 放弃升级并复位
 ```
 
-参数：`--port`（必填）、`--baud`（默认 115200，与 `BL_UART_BAUD` 一致）、`--key`（64 个十六进制字符的镜像密钥；缺省用内置密钥，须与 `chacha20.c` 的 `s_key` 一致）。
+参数：`--port`（必填）、`--baud`（默认 115200，与 `BL_UART_BAUD` 一致）、`--key`（64 个十六进制字符的镜像密钥，仅明文 .hex/.bin 需要；缺省用内置密钥，须与 `chacha20.c` 的 `s_key` 一致）。
 
 - `flash` 流程：解析文件 → PING → BEGIN(len) → 逐块 DATA（128 B 密文，块号 0 起，`SEQ` 取低 8 位滚动）→ END(len, 明文 zlib.crc32)。
+- 固件文件三种形态：
+  - **`.enc`（推荐，可外发）**：`build_release.py` 产出的预加密文件——16 B 头（`ENC1` | 格式 1 | 头长 16 | 总长 u32 | 明文 CRC32 u32，均小端）+ ChaCha20 密文流。工具**直传密文、不需要密钥**，END CRC32 用头里的明文 CRC32。
+  - `.hex`：Intel HEX，数据基址必须等于 `0x08002000`（否则报“应用工程 IROM 必须重定位到 0x08002000”）；记录间空隙按 0xFF 填充；长度 1 ~ `0xDC00`。**明文，发送时加密**（内部调试用）。
+  - `.bin`：从应用区起始算，长度 1 ~ `0xDC00`。明文，同上。
 - 超时与重发：PING 1 s × 3；BEGIN 1.5 s × 5；DATA 2 s × 5；END 5 s × 5。超时、`ERR_FLASH`、`ERR_VERIFY` 重发同一帧；其它非 OK 立即报错退出。
 - 会话恢复：DATA 收到 `ERR_STATE`/`ERR_RANGE`（设备中途复位导致会话或块序号丢失）时，自动重新 BEGIN 并从块 0 继续；已写块会被重写一遍相同内容（幂等），只是多花几秒。若设备在写第一块之前就复位回了应用，工具会报无应答，重新执行即可。
 - 文件支持：
@@ -279,7 +283,7 @@ python tools/bl_flash.py --port COM5 --reboot      # 放弃升级并复位
    - 断电 → 同时按住 **KEY2 + KEY3** 上电（应用不在跑或已损坏时也能用）；
    - 应用正常运行时直接发指令：`python tools/modbus_test.py --port COMx --baud <应用波特率> --addr <从站地址> --bootloader`（写 0x0022=0x5AA5，应用应答后自动软复位进升级模式；应用默认 9600 / 从站 1，Bootloader 的 115200 是进入之后才用）。
 
-   然后 `python tools/bl_flash.py --port COMx flash 新固件.hex` → 设备复位进入新固件。
+   然后 `python tools/bl_flash.py --port COMx flash 2088_app.enc`（推荐：发布脚本产出的预加密文件，直传密文；也可用明文 .hex/.bin，仅限内部）→ 设备复位进入新固件。
 
 4. **改了应用后用 J-Link 直接下载**：旧启动记录还在，CRC 对不上 → 上电停在升级模式；用 `bl_flash.py` 刷一次应用即可（END 会重写记录），或整片擦除后按第 2 步重烧。
 

@@ -12,7 +12,9 @@
 进入升级模式：断电，同时按住 KEY2 + KEY3 再上电（--ping 应有应答）；
 应用区无有效镜像时上电也会自动停在升级模式。
 默认 115200 8N1（与 Bootloader/Include/bl_uart.h 的 BL_UART_BAUD 一致）。
-支持 .hex（Intel HEX，基址必须是 0x08002000）和 .bin（从应用区起始算，长度不超过 APP_SIZE）。
+固件文件三种形态：
+  - .enc（推荐，可外发）：build_release.py 产出的预加密文件，工具直传密文、不含密钥；
+  - .hex（Intel HEX，基址必须等于 0x08002000）与 .bin：明文，发送时用内置密钥加密（内部调试用）。
 """
 
 import argparse
@@ -108,6 +110,29 @@ def xor_stream(key: bytes, nonce: bytes, offset: int, data: bytes) -> bytes:
         skip = 0
         blk += 1
     return bytes(out)
+
+
+ENC_MAGIC = b"ENC1"
+
+
+def load_enc(path: str):
+    """读取 .enc 预加密升级文件（16 B 头 + 密文流），返回 (密文, 总长, 明文CRC32)。
+
+    头（小端）：b"ENC1" | format=1 u16 | header_size=16 u16 | total_len u32 | crc32 u32。
+    由 tools/build_release.py 生成；上位机直传密文，不需要密钥。
+    """
+    with open(path, "rb") as f:
+        raw = f.read()
+    if len(raw) < 16 or raw[:4] != ENC_MAGIC:
+        raise RuntimeError(f"{path}：不是 .enc 预加密升级文件（缺少 ENC1 头）")
+    fmt_ver, hdr_size = struct.unpack("<HH", raw[4:8])
+    total_len, crc = struct.unpack("<II", raw[8:16])
+    if fmt_ver != 1 or hdr_size < 16:
+        raise RuntimeError(f"{path}：.enc 头版本不支持")
+    body = raw[hdr_size:]
+    if len(body) != total_len:
+        raise RuntimeError(f"{path}：密文长度 {len(body)} 与头声明的 {total_len} 不符")
+    return body, total_len, crc
 
 
 def build_frame(cmd: int, seq: int, payload: bytes = b"") -> bytes:
@@ -256,28 +281,37 @@ def cmd_ping(link: BootloaderLink) -> int:
 
 
 def cmd_flash(link: BootloaderLink, path: str, key: bytes, nonce: bytes):
-    data = load_image(path)
-    if len(data) == 0 or len(data) > APP_SIZE:
-        raise RuntimeError(f"镜像长度 {len(data)} 超出应用区（1..{APP_SIZE}）")
-    crc = zlib.crc32(data) & 0xFFFFFFFF
-    print(f"镜像 {path}：{len(data)} 字节，CRC32=0x{crc:08X}")
+    """path 为 .enc 时密文直传（key/nonce 不参与，工具可不含密钥）；.hex/.bin 发送时加密。"""
+    if str(path).lower().endswith(".enc"):
+        data, total_len, crc = load_enc(path)
+        pre_encrypted = True
+        print(f"镜像 {path}：{total_len} 字节（预加密，直传密文），明文 CRC32=0x{crc:08X}")
+    else:
+        data = load_image(path)
+        total_len = len(data)
+        pre_encrypted = False
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        print(f"镜像 {path}：{total_len} 字节，CRC32=0x{crc:08X}")
+    if total_len == 0 or total_len > APP_SIZE:
+        raise RuntimeError(f"镜像长度 {total_len} 超出应用区（1..{APP_SIZE}）")
 
     cmd_ping(link)
 
     def begin():
-        st, _ = link.request_retry(CMD_BEGIN, 0, struct.pack("<I", len(data)))
+        st, _ = link.request_retry(CMD_BEGIN, 0, struct.pack("<I", total_len))
         if st != 0:
             raise RuntimeError(f"BEGIN 失败：{STATUS_TEXT.get(st, hex(st))}")
 
     begin()
 
-    blocks = (len(data) + BLOCK_SIZE - 1) // BLOCK_SIZE
+    blocks = (total_len + BLOCK_SIZE - 1) // BLOCK_SIZE
     idx = 0
     restarts = 0
     t0 = time.time()
     while idx < blocks:
         chunk = data[idx * BLOCK_SIZE:(idx + 1) * BLOCK_SIZE]
-        chunk = xor_stream(key, nonce, idx * BLOCK_SIZE, chunk)   # 明文 → 密文（协议 v3）
+        if not pre_encrypted:
+            chunk = xor_stream(key, nonce, idx * BLOCK_SIZE, chunk)   # 明文 → 密文（协议 v3）
         st, _ = link.request_retry(CMD_DATA, idx, chunk, timeout=2.0)
         if st in (0x02, 0x03, 0x07) and restarts < 3:
             # 设备中途复位过（会话/块序号丢失）：重新 BEGIN 后从块 0 继续；
@@ -293,7 +327,7 @@ def cmd_flash(link: BootloaderLink, path: str, key: bytes, nonce: bytes):
         if idx % 64 == 0 or idx == blocks:
             print(f"  块 {idx}/{blocks}  ({time.time() - t0:.1f} s)")
 
-    st, _ = link.request_retry(CMD_END, 0, struct.pack("<II", len(data), crc), timeout=5.0)
+    st, _ = link.request_retry(CMD_END, 0, struct.pack("<II", total_len, crc), timeout=5.0)
     if st != 0:
         raise RuntimeError(f"END 提交失败：{STATUS_TEXT.get(st, hex(st))}")
     print("升级完成，设备复位后启动新固件。")
@@ -314,7 +348,7 @@ def main() -> int:
     parser.add_argument("--reboot", action="store_true", help="让设备复位（放弃升级）")
     parser.add_argument("--key", help="镜像流加密密钥，64 个十六进制字符；缺省用内置密钥")
     parser.add_argument("action", nargs="?", choices=["flash"], help="flash = 刷写固件")
-    parser.add_argument("file", nargs="?", help="固件文件 .hex 或 .bin")
+    parser.add_argument("file", nargs="?", help="固件文件：.enc（预加密，可外发）或 .hex / .bin（明文）")
     args = parser.parse_args()
 
     if not args.port:

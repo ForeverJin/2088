@@ -1,0 +1,5 @@
+// 诊断：停核看 PC/LR/SP，判断卡在哪
+connect
+h
+regs
+qc

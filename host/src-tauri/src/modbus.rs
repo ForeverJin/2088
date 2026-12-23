@@ -9,6 +9,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
 pub const REG_BOOT_CMD: u16 = 0x0022;
+/// 软复位（固件 ≥ 0x0023 版本支持）：应用应答后复位，走正常启动流程回应用
+pub const REG_RESET_CMD: u16 = 0x0023;
 pub const ACTION_MAGIC: u16 = 0x5A_A5;
 
 /// 与 tools/modbus_test.py 的 Modbus(timeout=0.3) 一致

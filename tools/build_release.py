@@ -30,6 +30,9 @@ import time
 import zlib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bl_flash import DEFAULT_UPDATE_KEY, DEFAULT_UPDATE_NONCE, xor_stream  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_UV4 = r"D:\Keil_v5\UV4\UV4.exe"
 PROJECTS = {
@@ -197,7 +200,11 @@ def main() -> int:
             raise SystemExit("合并镜像覆盖了保护区 0x%08X~0x%08X，拒绝输出" % (lo, hi))
     write_ihex(out / "2088_full.hex", merged)
 
+    # 协议 v3 预加密升级文件：给客户的唯一分发物（上位机直传密文，不含密钥）
     app_crc = zlib.crc32(app_bytes) & 0xFFFFFFFF
+    ciphertext = xor_stream(DEFAULT_UPDATE_KEY, DEFAULT_UPDATE_NONCE, 0, app_bytes)
+    enc_header = struct.pack("<4sHHII", b"ENC1", 1, 16, len(ciphertext), app_crc)
+    (out / "2088_app.enc").write_bytes(enc_header + ciphertext)
     script = "\r\n".join([
         "device CIU32F032x8",
         "si SWD",
@@ -211,6 +218,7 @@ def main() -> int:
     ]) + "\r\n"
     (out / "flash_production.jlink").write_bytes(script.encode("ascii"))
 
+    enc_note = "（唯一对外分发的升级文件：密文；上位机直传，不含密钥）"
     manifest = "\r\n".join([
         "2088 固件发布包",
         "=" * 40,
@@ -220,9 +228,10 @@ def main() -> int:
         "分区: BL 0x08000000(7.5KB) | 启动记录 0x08001E00 | 应用 0x08002000(55KB) | 参数 0x0800FC00",
         "",
         "文件清单:",
+        "  2088_app.enc    升级固件（ChaCha20 密文，%d B 明文）%s" % (len(app_bytes), enc_note),
         "  2088BL.hex      Bootloader，%d B（J-Link 烧录；内部保留，不随升级文件分发）" % len(bl_bytes),
-        "  2088_app.hex    应用（Intel HEX，%d B）——485 升级 / host 工具 / J-Link 都用这个" % len(app_bytes),
-        "  2088_app.bin    应用纯二进制（同上）",
+        "  2088_app.hex    应用（Intel HEX，明文，%d B）——内部调试 / J-Link 用" % len(app_bytes),
+        "  2088_app.bin    应用纯二进制（明文，内部用）",
         "  2088_full.hex   Bootloader+应用 合并镜像（产线一次性 J-Link 烧录；不含记录页/参数页）",
         "  flash_production.jlink  J-Link Commander 产线烧录脚本（内含生成时的绝对路径）",
         "",

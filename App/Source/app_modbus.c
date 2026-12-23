@@ -106,6 +106,7 @@ typedef enum
     MB_SRC_ACT_ZERO,                    /**< 动作：零点清零 */
     MB_SRC_ACT_FACTORY,                 /**< 动作：恢复出厂 */
     MB_SRC_ACT_BOOTLOADER,              /**< 动作：写 RAM 握手字并软复位，进 Bootloader 升级模式 */
+    MB_SRC_ACT_RESET,                   /**< 动作：软复位，走正常启动流程回应用 */
     MB_SRC_CAL_M,
     MB_SRC_CAL_N,
     MB_SRC_CAL_TI,
@@ -174,6 +175,7 @@ static const mb_reg_t s_regs[] =
     { 0x0020U, MB_ACC_W,  MB_SRC_ACT_ZERO,         0U, 0, 0, 0U },
     { 0x0021U, MB_ACC_W,  MB_SRC_ACT_FACTORY,      0U, 0, 0, 0U },
     { 0x0022U, MB_ACC_W,  MB_SRC_ACT_BOOTLOADER,   0U, 0, 0, 0U },
+    { 0x0023U, MB_ACC_W,  MB_SRC_ACT_RESET,        0U, 0, 0, 0U },
 
     /* 485 标定（设备自采） */
     { 0x0200U, MB_ACC_W,  MB_SRC_CAL_CONTROL,      0U, 0, 0, 0U },
@@ -201,6 +203,7 @@ static uint8_t  s_slave_addr = 0U;                      /* 0 = 未同步，init 
 static uint32_t s_baud = 0U;
 static uint8_t  s_gap_ticks = 5U;
 static bool     s_bootloader_pending = false;           /* 已应答“进入 Bootloader”，等应答发完再复位 */
+static bool     s_reset_pending = false;                /* 已应答“软复位”，等应答发完再复位 */
 
 /* 485 标定前端状态 */
 static uint8_t  s_cal_m = 5U;
@@ -483,6 +486,7 @@ static bool modbus_value_ok(const mb_reg_t *reg, uint16_t value)
     case MB_SRC_ACT_ZERO:
     case MB_SRC_ACT_FACTORY:
     case MB_SRC_ACT_BOOTLOADER:
+    case MB_SRC_ACT_RESET:
         return (value == MODBUS_ACTION_MAGIC);
 
     case MB_SRC_CAL_CONTROL:
@@ -579,6 +583,12 @@ static uint8_t modbus_exec_action(const mb_reg_t *reg, uint16_t value)
             rt_kprintf("rs485: enter bootloader\r\n");
             return 0U;
         }
+
+    case MB_SRC_ACT_RESET:
+        /* 不写握手字：Bootloader 见软复位但无魔数，校验启动记录通过后直接回应用 */
+        s_reset_pending = true;
+        rt_kprintf("rs485: soft reset\r\n");
+        return 0U;
 
     case MB_SRC_CAL_CONTROL:
         if ((int32_t)(int16_t)value == MODBUS_CAL_CTRL_BEGIN)
@@ -740,7 +750,7 @@ static void modbus_store(const mb_reg_t *reg, uint16_t value)
 static bool modbus_is_action(const mb_reg_t *reg)
 {
     return ((reg->source == MB_SRC_ACT_ZERO) || (reg->source == MB_SRC_ACT_FACTORY) ||
-            (reg->source == MB_SRC_ACT_BOOTLOADER) ||
+            (reg->source == MB_SRC_ACT_BOOTLOADER) || (reg->source == MB_SRC_ACT_RESET) ||
             (reg->source == MB_SRC_CAL_CONTROL) || (reg->source == MB_SRC_CAL_ACTION) ||
             (reg->source == MB_SRC_CAL_PRESSURE));
 }
@@ -1177,6 +1187,13 @@ static void modbus_thread_entry(void *parameter)
             rt_thread_mdelay(20);               /* 应答帧已发完（TC），再给主机一点接收余量 */
             __DSB();
             NVIC_SystemReset();                 /* Bootloader 识别握手字 → 升级模式 */
+        }
+        else if (s_reset_pending)
+        {
+            s_reset_pending = false;
+            rt_thread_mdelay(20);               /* 应答帧已发完（TC），再给主机一点接收余量 */
+            __DSB();
+            NVIC_SystemReset();                 /* 无握手字：Bootloader 校验记录 → 回应用 */
         }
     }
 }

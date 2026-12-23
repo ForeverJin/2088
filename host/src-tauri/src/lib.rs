@@ -11,20 +11,23 @@ pub mod proto;
 
 use commands::AppState;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
             cancel: Arc::new(AtomicBool::new(false)),
             busy: Arc::new(AtomicBool::new(false)),
+            device: Arc::new(Mutex::new(None)),
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_ports,
-            commands::check_connection,
-            commands::ping_bootloader,
+            commands::connect_device,
+            commands::disconnect_device,
+            commands::device_status,
             commands::enter_bootloader,
-            commands::reboot_device,
+            commands::reset_device,
+            commands::reboot_bootloader,
             commands::flash_firmware,
             commands::cancel_flash,
         ])

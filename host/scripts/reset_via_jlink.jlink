@@ -1,0 +1,5 @@
+// 诊断 + 复位 2088 设备：J-Link SWD
+r
+sleep 200
+g
+qc

@@ -1,4 +1,6 @@
 //! 升级会话：PING → BEGIN → 逐块 DATA（128 B 密文，SEQ 取块数低 8 位滚动）→ END。
+//! 镜像来源两种：明文 .hex/.bin（发送时用工具内密钥逐块加密）或预加密 .enc 分发文件
+//! （直传密文，工具不含密钥，见 image::load_enc）。
 //! 超时/重发/会话恢复与 tools/bl_flash.py 一致：
 //! PING 1 s × 3；BEGIN 1.5 s × 5；DATA 2 s × 5；END 5 s × 5；
 //! DATA 收到 ERR_LEN/ERR_RANGE/ERR_STATE（设备中途复位）时重新 BEGIN 从块 0 继续（最多 3 次）。
@@ -43,10 +45,19 @@ fn cancelled(cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::Relaxed)
 }
 
-/// PING：确认设备在升级模式并取协议版本、应用区页数
+/// PING：确认设备在升级模式并取协议版本、应用区页数（3 次重试）
 pub fn ping(link: &mut Link) -> Result<PingInfo, String> {
+    ping_retry(link, PING_ATTEMPTS)
+}
+
+/// 探测用轻量 PING：单次尝试（连接检测/保活用，不拖 3 s）
+pub fn ping_probe(link: &mut Link) -> Result<PingInfo, String> {
+    ping_retry(link, 1)
+}
+
+fn ping_retry(link: &mut Link, attempts: u32) -> Result<PingInfo, String> {
     let (st, extra) = link
-        .request_retry(proto::CMD_PING, 0, &[], PING_TIMEOUT, PING_ATTEMPTS, None)
+        .request_retry(proto::CMD_PING, 0, &[], PING_TIMEOUT, attempts, None)
         .map_err(|e| e.to_string())?;
     if st != proto::ST_OK {
         return Err(format!("PING 失败：{}", status_text(st)));
@@ -61,19 +72,22 @@ pub fn ping(link: &mut Link) -> Result<PingInfo, String> {
 }
 
 /// BEGIN + 逐块 DATA + END（不含 PING，见 ping()）。
-/// data 为明文镜像；emit 每块推一次 Progress 事件。
+/// data 为明文镜像（key/nonce 均为 Some，发送时逐块加密），或预加密密文
+/// （key/nonce 均为 None，即 .enc 分发文件，直传；END CRC32 由 end_crc 传入）；
+/// emit 每块推一次 Progress 事件。
 pub fn write_image(
     link: &mut Link,
     data: &[u8],
-    key: &[u8; 32],
-    nonce: &[u8; 12],
+    key: Option<&[u8; 32]>,
+    nonce: Option<&[u8; 12]>,
+    end_crc: Option<u32>,
     cancel: &AtomicBool,
     emit: &dyn Fn(FlashEvent),
 ) -> Result<(), String> {
     if data.is_empty() || data.len() > APP_SIZE {
         return Err(format!("镜像长度 {} 超出应用区（1..{:#x}）", data.len(), APP_SIZE));
     }
-    let crc = crc32fast::hash(data);
+    let crc = end_crc.unwrap_or_else(|| crc32fast::hash(data));
 
     let begin = |link: &mut Link| -> Result<(), String> {
         let (st, _) = link
@@ -106,7 +120,9 @@ pub fn write_image(
         let start = idx * BLOCK_SIZE;
         let end = ((idx + 1) * BLOCK_SIZE).min(data.len());
         let mut chunk = data[start..end].to_vec();
-        xor_stream(key, nonce, start, &mut chunk); // 明文 → 密文（协议 v3）
+        if let (Some(k), Some(n)) = (key, nonce) {
+            xor_stream(k, n, start, &mut chunk); // 明文 → 密文（协议 v3）；两者均为 None = 已是密文，直传
+        }
 
         let (st, _) = link
             .request_retry(
@@ -157,9 +173,29 @@ pub fn write_image(
     Ok(())
 }
 
-/// 便捷封装：默认密钥/nonce 的写镜像
+/// 便捷封装：默认密钥/nonce 的写镜像（明文 .hex/.bin）
 pub fn write_image_default(link: &mut Link, data: &[u8], cancel: &AtomicBool, emit: &dyn Fn(FlashEvent)) -> Result<(), String> {
-    write_image(link, data, &DEFAULT_UPDATE_KEY, &DEFAULT_UPDATE_NONCE, cancel, emit)
+    write_image(
+        link,
+        data,
+        Some(&DEFAULT_UPDATE_KEY),
+        Some(&DEFAULT_UPDATE_NONCE),
+        None,
+        cancel,
+        emit,
+    )
+}
+
+/// 便捷封装：预加密镜像（.enc 解出的密文）直传——工具侧不含密钥，
+/// END CRC32 用 .enc 文件头里保存的明文 CRC32
+pub fn write_image_enc(
+    link: &mut Link,
+    ciphertext: &[u8],
+    end_crc: u32,
+    cancel: &AtomicBool,
+    emit: &dyn Fn(FlashEvent),
+) -> Result<(), String> {
+    write_image(link, ciphertext, None, None, Some(end_crc), cancel, emit)
 }
 
 #[cfg(test)]
