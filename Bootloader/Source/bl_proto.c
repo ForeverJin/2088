@@ -17,6 +17,7 @@
 #include "bl_flash.h"
 #include "bl_sys.h"
 #include "bl_layout.h"
+#include "bl_crypto.h"
 #include "std.h"
 
 /*-------------------------------------------defines--------------------------------------------*/
@@ -30,6 +31,9 @@
 static uint8_t s_frame[BL_HEADER_SIZE + BL_FRAME_MAX_PAYLOAD];   /* 帧头 + 负载 */
 static uint8_t s_reply[BL_REPLY_MAX];
 static uint32_t s_total_len = 0U;                                /* BEGIN 给的镜像字节数 */
+static uint32_t s_next_offset = 0U;                              /* 下一块的偏移（协议 v2 顺序块） */
+static uint32_t s_blocks = 0U;                                   /* 已写块数（SEQ=块数低 8 位，mod 256） */
+static uint16_t s_last_len = 0U;                                 /* 刚写成功块的字节数（重发用） */
 static bool s_begun = false;                                     /* 已收到 BEGIN */
 
 /*-------------------------------------------functions------------------------------------------*/
@@ -198,11 +202,11 @@ static bool bl_recv_frame(uint8_t *cmd, uint8_t *seq, uint16_t *len)
 * @param  len     负载长度
 * @retval 无（END 提交成功或 REBOOT 后复位，不返回）
 */
-static void bl_handle(uint8_t cmd, uint8_t seq, const uint8_t *payload, uint16_t len)
+static void bl_handle(uint8_t cmd, uint8_t seq, uint8_t *payload, uint16_t len)
 {
     uint8_t extra[3];
     uint32_t total_len;
-    uint32_t offset;
+    uint32_t block_offset;
     uint32_t expected;
     uint32_t crc_rx;
     uint32_t crc_act;
@@ -236,6 +240,9 @@ static void bl_handle(uint8_t cmd, uint8_t seq, const uint8_t *payload, uint16_t
         }
         s_total_len = total_len;
         s_begun = true;
+        s_next_offset = 0U;                                 /* 重新 BEGIN 从头开始会话 */
+        s_blocks = 0U;
+        s_last_len = 0U;
         bl_send_reply(cmd, seq, BL_ST_OK, (const uint8_t *)0, 0U);
         break;
 
@@ -245,43 +252,74 @@ static void bl_handle(uint8_t cmd, uint8_t seq, const uint8_t *payload, uint16_t
             bl_send_reply(cmd, seq, BL_ST_ERR_STATE, (const uint8_t *)0, 0U);
             break;
         }
-        if ((len == 0U) || (len > BL_FLASH_PAGE_SIZE))
+        if ((len == 0U) || (len > BL_FRAME_MAX_PAYLOAD))
         {
             bl_send_reply(cmd, seq, BL_ST_ERR_LEN, (const uint8_t *)0, 0U);
             break;
         }
-        offset = (uint32_t)seq * BL_FLASH_PAGE_SIZE;
-        if (offset >= s_total_len)
+
+        /* 协议 v2：块必须按顺序发送。SEQ 只承载块数的低 8 位（mod 256 滚动，块数可以超过
+         * 255），真实位置由 s_next_offset 跟踪；允许重发“刚写成功的那一块”（同数据重编程，
+         * 幂等），其它序号一律拒绝，防止把旧块写进新位置。 */
+        if ((seq == (uint8_t)s_blocks) ||
+            ((s_blocks != 0U) && (seq == (uint8_t)(s_blocks - 1U))))
         {
-            bl_send_reply(cmd, seq, BL_ST_ERR_RANGE, (const uint8_t *)0, 0U);
-            break;
-        }
-        expected = s_total_len - offset;
-        if (expected > BL_FLASH_PAGE_SIZE)
-        {
-            expected = BL_FLASH_PAGE_SIZE;
-        }
-        if ((uint32_t)len != expected)
-        {
-            bl_send_reply(cmd, seq, BL_ST_ERR_LEN, (const uint8_t *)0, 0U);
-            break;
-        }
-        ferr = bl_flash_write_page(APP_BASE + offset, payload, len);
-        if (ferr == BL_FLASH_OK)
-        {
-            bl_send_reply(cmd, seq, BL_ST_OK, (const uint8_t *)0, 0U);
-        }
-        else if (ferr == BL_FLASH_ERR_PARAM)
-        {
-            bl_send_reply(cmd, seq, BL_ST_ERR_RANGE, (const uint8_t *)0, 0U);
-        }
-        else if (ferr == BL_FLASH_ERR_VERIFY)
-        {
-            bl_send_reply(cmd, seq, BL_ST_ERR_VERIFY, (const uint8_t *)0, 0U);
+            bool erase_first;
+            bool retransmit = (seq != (uint8_t)s_blocks);
+
+            if (!retransmit)
+            {
+                if (s_next_offset >= s_total_len)
+                {
+                    bl_send_reply(cmd, seq, BL_ST_ERR_RANGE, (const uint8_t *)0, 0U);
+                    break;
+                }
+                expected = s_total_len - s_next_offset;
+                if (expected > BL_FRAME_MAX_PAYLOAD)
+                {
+                    expected = BL_FRAME_MAX_PAYLOAD;
+                }
+                if ((uint32_t)len != expected)
+                {
+                    bl_send_reply(cmd, seq, BL_ST_ERR_LEN, (const uint8_t *)0, 0U);
+                    break;
+                }
+            }
+            else
+            {
+                len = s_last_len;                           /* 重发：同位置同数据同长度 */
+            }
+
+            block_offset = s_next_offset - (retransmit ? s_last_len : 0U);
+            erase_first = ((block_offset % BL_FLASH_PAGE_SIZE) == 0U) && !retransmit;
+            bl_crypto_xor_stream(block_offset, payload, (uint32_t)len);   /* 密文 → 明文（协议 v3） */
+            ferr = bl_flash_write_block(APP_BASE + block_offset, payload, len, erase_first);
+            if (ferr == BL_FLASH_OK)
+            {
+                if (!retransmit)
+                {
+                    s_last_len = len;
+                    s_next_offset += len;
+                    s_blocks++;
+                }
+                bl_send_reply(cmd, seq, BL_ST_OK, (const uint8_t *)0, 0U);
+            }
+            else if (ferr == BL_FLASH_ERR_PARAM)
+            {
+                bl_send_reply(cmd, seq, BL_ST_ERR_RANGE, (const uint8_t *)0, 0U);
+            }
+            else if (ferr == BL_FLASH_ERR_VERIFY)
+            {
+                bl_send_reply(cmd, seq, BL_ST_ERR_VERIFY, (const uint8_t *)0, 0U);
+            }
+            else
+            {
+                bl_send_reply(cmd, seq, BL_ST_ERR_FLASH, (const uint8_t *)0, 0U);
+            }
         }
         else
         {
-            bl_send_reply(cmd, seq, BL_ST_ERR_FLASH, (const uint8_t *)0, 0U);
+            bl_send_reply(cmd, seq, BL_ST_ERR_RANGE, (const uint8_t *)0, 0U);
         }
         break;
 
@@ -358,6 +396,9 @@ void bl_proto_run(bool idle_return)
 
     s_begun = false;
     s_total_len = 0U;
+    s_next_offset = 0U;
+    s_blocks = 0U;
+    s_last_len = 0U;
     last_activity = bl_tick_ms();
 
     for (;;)

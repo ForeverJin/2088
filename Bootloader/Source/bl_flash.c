@@ -104,15 +104,17 @@ static void bl_flash_close(uint32_t wrp_backup)
 }
 
 /**
-* @brief  擦除并写入一页内的数据
-* @param  address 页起始地址
-* @param  data    数据
-* @param  len     字节数
+* @brief  写一个数据块（可选先擦除所在 Flash 页）
+* @param  address     块起始地址
+* @param  data        数据
+* @param  len         字节数
+* @param  erase_first true=先擦除块所在的 512 B Flash 页
 * @retval BL_FLASH_OK / ERR_PARAM / ERR_ERASE / ERR_PROG / ERR_VERIFY
 */
-bl_flash_err_t bl_flash_write_page(uint32_t address, const uint8_t *data, uint16_t len)
+bl_flash_err_t bl_flash_write_block(uint32_t address, const uint8_t *data, uint16_t len, bool erase_first)
 {
     uint32_t wrp_backup;
+    uint32_t page;
     uint32_t offset;
     uint32_t b;
     uint32_t word;
@@ -120,7 +122,7 @@ bl_flash_err_t bl_flash_write_page(uint32_t address, const uint8_t *data, uint16
 
     if ((data == (const uint8_t *)0) || (len == 0U) || (len > BL_FLASH_PAGE_SIZE) ||
         (address < APP_BASE) || (address >= APP_END) ||
-        ((address & (BL_FLASH_PAGE_SIZE - 1U)) != 0U) ||
+        ((address & 0x3UL) != 0UL) ||
         ((uint32_t)len > (APP_END - address)))
     {
         return BL_FLASH_ERR_PARAM;
@@ -131,10 +133,14 @@ bl_flash_err_t bl_flash_write_page(uint32_t address, const uint8_t *data, uint16
         return BL_FLASH_ERR_ERASE;
     }
 
-    if (std_flash_page_erase(address) != STD_OK)
+    if (erase_first)
     {
-        bl_flash_close(wrp_backup);
-        return BL_FLASH_ERR_ERASE;
+        page = address & (~(BL_FLASH_PAGE_SIZE - 1UL));
+        if (std_flash_page_erase(page) != STD_OK)
+        {
+            bl_flash_close(wrp_backup);
+            return BL_FLASH_ERR_ERASE;
+        }
     }
 
     for (offset = 0U; (offset < (uint32_t)len) && (err == BL_FLASH_OK); offset += 4U)

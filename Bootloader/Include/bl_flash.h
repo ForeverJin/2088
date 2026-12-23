@@ -87,14 +87,16 @@ typedef enum
 uint32_t bl_crc32(const uint8_t *data, uint32_t len);
 
 /**
-* @brief  擦除并写入一页内的数据（应用区）
-* @param  address 页起始地址（必须页对齐且在应用区内）
-* @param  data    数据
-* @param  len     字节数（1..512；不足 4 字节的尾巴用 0xFF 补齐编程）
+* @brief  写一个数据块到应用区（协议 v2：≤128 B/块）
+* @param  address     块起始地址（必须 4 字节对齐且在应用区内）
+* @param  data        数据
+* @param  len         字节数（1..128；非 4 倍数的尾巴按 0xFF 补齐编程）
+* @param  erase_first true=先擦除块所在的 512 B Flash 页（每页的第一块传 true）
 * @retval BL_FLASH_OK / ERR_PARAM / ERR_ERASE / ERR_PROG / ERR_VERIFY
-* @note   写前解锁并临时放开所在 WRP 区，写后回读校验（只比 len 字节）。
+* @note   擦除粒度是 512 B 页：一页的第一块擦页，同页后续块只编程（顺序块协议保证
+*         同页先擦后写）；写前解锁并临时放开所在 WRP 区，写后回读校验（只比 len 字节）。
 */
-bl_flash_err_t bl_flash_write_page(uint32_t address, const uint8_t *data, uint16_t len);
+bl_flash_err_t bl_flash_write_block(uint32_t address, const uint8_t *data, uint16_t len, bool erase_first);
 
 /**
 * @brief  检查应用区向量表是否合理（初始 SP 在 RAM 内、复位向量在应用区内且为 Thumb）

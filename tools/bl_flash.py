@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """2088 Bootloader 有线升级上位机（自定义帧协议，帧格式与命令见 Bootloader/Include/bl_proto.h）。
 
+协议 v3：DATA 负载为 ChaCha20 密文（密钥/nonce 见 DEFAULT_UPDATE_KEY/DEFAULT_UPDATE_NONCE，
+须与 Bootloader/Source/chacha20.c 一致；--key 可换密钥），END 的 CRC32 是解密后明文的 CRC32。
+
 用法示例：
     python tools/bl_flash.py --port COM5 --ping
     python tools/bl_flash.py --port COM5 flash App/MDK/Objects/2088.hex
@@ -32,8 +35,15 @@ CMD_REBOOT = 0x05
 RSP_FLAG = 0x80
 
 PAGE_SIZE = 512
+BLOCK_SIZE = 128     # 协议 v2：DATA 负载上限 128 B（CH340 对 264 B 以上长帧会插杂散字节）
 APP_BASE = 0x08002000
 APP_SIZE = 0xDC00
+
+# 协议 v3 镜像流加密密钥/nonce（与 Bootloader/Source/chacha20.c 的 s_key/s_nonce 一致；
+# 换钥要两端同步并重烧 Bootloader）
+DEFAULT_UPDATE_KEY = bytes.fromhex(
+    "9f740c24269421afd5d38a016db42f61d5b4a339dd365ac305b9d6012b3ae137")
+DEFAULT_UPDATE_NONCE = bytes.fromhex("19242e5444c92863f44adec6")
 
 STATUS_TEXT = {
     0x00: "OK",
@@ -56,6 +66,48 @@ def crc16(data: bytes) -> int:
         for _ in range(8):
             crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
     return crc & 0xFFFF
+
+
+def chacha20_block(key: bytes, counter: int, nonce: bytes) -> bytes:
+    """RFC 8439 ChaCha20 块函数：返回 64 字节密钥流。"""
+    mask = 0xFFFFFFFF
+
+    def rotl(v: int, c: int) -> int:
+        return ((v << c) | (v >> (32 - c))) & mask
+
+    st = [0x61707865, 0x3320646E, 0x79622D32, 0x6B206574]
+    st += list(struct.unpack("<8I", key))
+    st += [counter] + list(struct.unpack("<3I", nonce))
+    x = st[:]
+
+    def qr(a: int, b: int, c: int, d: int):
+        x[a] = (x[a] + x[b]) & mask; x[d] = rotl(x[d] ^ x[a], 16)
+        x[c] = (x[c] + x[d]) & mask; x[b] = rotl(x[b] ^ x[c], 12)
+        x[a] = (x[a] + x[b]) & mask; x[d] = rotl(x[d] ^ x[a], 8)
+        x[c] = (x[c] + x[d]) & mask; x[b] = rotl(x[b] ^ x[c], 7)
+
+    for _ in range(10):
+        qr(0, 4, 8, 12); qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15)
+        qr(0, 5, 10, 15); qr(1, 6, 11, 12); qr(2, 7, 8, 13); qr(3, 4, 9, 14)
+
+    return struct.pack("<16I", *[(x[i] + st[i]) & mask for i in range(16)])
+
+
+def xor_stream(key: bytes, nonce: bytes, offset: int, data: bytes) -> bytes:
+    """镜像密文流：ChaCha 块计数 = 偏移 // 64；加密/解密同一函数，与 BL 的 bl_crypto_xor_stream 一致。"""
+    out = bytearray(data)
+    blk = offset // 64
+    skip = offset % 64
+    i = 0
+    while i < len(out):
+        ks = chacha20_block(key, blk, nonce)
+        while skip < 64 and i < len(out):
+            out[i] ^= ks[skip]
+            i += 1
+            skip += 1
+        skip = 0
+        blk += 1
+    return bytes(out)
 
 
 def build_frame(cmd: int, seq: int, payload: bytes = b"") -> bytes:
@@ -203,7 +255,7 @@ def cmd_ping(link: BootloaderLink) -> int:
     return pages
 
 
-def cmd_flash(link: BootloaderLink, path: str):
+def cmd_flash(link: BootloaderLink, path: str, key: bytes, nonce: bytes):
     data = load_image(path)
     if len(data) == 0 or len(data) > APP_SIZE:
         raise RuntimeError(f"镜像长度 {len(data)} 超出应用区（1..{APP_SIZE}）")
@@ -219,20 +271,27 @@ def cmd_flash(link: BootloaderLink, path: str):
 
     begin()
 
-    pages = (len(data) + PAGE_SIZE - 1) // PAGE_SIZE
+    blocks = (len(data) + BLOCK_SIZE - 1) // BLOCK_SIZE
+    idx = 0
+    restarts = 0
     t0 = time.time()
-    for idx in range(pages):
-        chunk = data[idx * PAGE_SIZE:(idx + 1) * PAGE_SIZE]
+    while idx < blocks:
+        chunk = data[idx * BLOCK_SIZE:(idx + 1) * BLOCK_SIZE]
+        chunk = xor_stream(key, nonce, idx * BLOCK_SIZE, chunk)   # 明文 → 密文（协议 v3）
         st, _ = link.request_retry(CMD_DATA, idx, chunk, timeout=2.0)
-        if st == 0x07:
-            # 会话丢失（设备中途复位过）：已写入的页还在 Flash 里，重新 BEGIN 后重试本页即可
-            print("  会话丢失，重新 BEGIN 后重试本页")
+        if st in (0x02, 0x03, 0x07) and restarts < 3:
+            # 设备中途复位过（会话/块序号丢失）：重新 BEGIN 后从块 0 继续；
+            # 已写块会被重写一遍相同内容（幂等），只是多花几秒
+            restarts += 1
+            print("  会话丢失，重新 BEGIN 后从块 0 继续")
             begin()
-            st, _ = link.request_retry(CMD_DATA, idx, chunk, timeout=2.0)
+            idx = 0
+            continue
         if st != 0:
-            raise RuntimeError(f"第 {idx} 页写入失败：{STATUS_TEXT.get(st, hex(st))}")
-        if (idx + 1) % 10 == 0 or idx + 1 == pages:
-            print(f"  页 {idx + 1}/{pages}  ({time.time() - t0:.1f} s)")
+            raise RuntimeError(f"块 {idx} 写入失败：{STATUS_TEXT.get(st, hex(st))}")
+        idx += 1
+        if idx % 64 == 0 or idx == blocks:
+            print(f"  块 {idx}/{blocks}  ({time.time() - t0:.1f} s)")
 
     st, _ = link.request_retry(CMD_END, 0, struct.pack("<II", len(data), crc), timeout=5.0)
     if st != 0:
@@ -253,6 +312,7 @@ def main() -> int:
     parser.add_argument("--baud", type=int, default=115200, help="默认 115200（BL_UART_BAUD）")
     parser.add_argument("--ping", action="store_true", help="只发 PING 确认设备在升级模式")
     parser.add_argument("--reboot", action="store_true", help="让设备复位（放弃升级）")
+    parser.add_argument("--key", help="镜像流加密密钥，64 个十六进制字符；缺省用内置密钥")
     parser.add_argument("action", nargs="?", choices=["flash"], help="flash = 刷写固件")
     parser.add_argument("file", nargs="?", help="固件文件 .hex 或 .bin")
     args = parser.parse_args()
@@ -263,6 +323,18 @@ def main() -> int:
     if serial is None:
         print("需要 pyserial：pip install pyserial", file=sys.stderr)
         return 2
+
+    key = DEFAULT_UPDATE_KEY
+    if args.key:
+        try:
+            key = bytes.fromhex(args.key.replace(" ", ""))
+        except ValueError:
+            print("--key 格式错误：需要 64 个十六进制字符", file=sys.stderr)
+            return 2
+        if len(key) != 32:
+            print("--key 需要 32 字节（64 个十六进制字符）", file=sys.stderr)
+            return 2
+
     if args.action == "flash" and not args.file:
         print("flash 需要固件文件路径", file=sys.stderr)
         return 2
@@ -277,7 +349,7 @@ def main() -> int:
         elif args.reboot:
             cmd_reboot(link)
         elif args.action == "flash":
-            cmd_flash(link, args.file)
+            cmd_flash(link, args.file, key, DEFAULT_UPDATE_NONCE)
     except (RuntimeError, ValueError, OSError) as e:
         print("失败：", e, file=sys.stderr)
         print("提示：确认设备已进入升级模式（断电，同时按住 KEY2 + KEY3 再上电），"
