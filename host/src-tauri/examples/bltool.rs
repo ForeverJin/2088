@@ -1,0 +1,85 @@
+//! 真机验证工具：直接调用与界面相同的 Rust 协议实现（不经 Tauri 前端）。
+//!
+//! 用法（在 host/src-tauri 下）：
+//!   cargo run --example bltool -- COM6 ping
+//!   cargo run --example bltool -- COM6 flash D:\UGit\2088\App\MDK\Objects\2088.hex
+//!
+//! 供开发期硬件联调用；日常刷写请用界面或 tools/bl_flash.py。
+
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 3 {
+        eprintln!("用法: bltool <port> ping | flash <镜像路径>");
+        std::process::exit(2);
+    }
+    let port = &args[1];
+    let action = args[2].as_str();
+
+    if action == "ports" {
+        for p in serialport::available_ports().expect("枚举失败") {
+            println!("{} | {:?}", p.port_name, p.port_type);
+        }
+        return;
+    }
+
+    let mut link = match host_lib::link::Link::open(port, 115200) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("失败：{e}");
+            std::process::exit(1);
+        }
+    };
+
+    match action {
+        "ping" => match host_lib::flash::ping(&mut link) {
+            Ok(info) => println!(
+                "Bootloader 已应答：协议 v{}，应用区 {} 页（{} 字节）",
+                info.proto_ver,
+                info.slot_pages,
+                info.slot_pages as usize * 512
+            ),
+            Err(e) => {
+                eprintln!("失败：{e}");
+                std::process::exit(1);
+            }
+        },
+        "flash" => {
+            let path = args.get(3).expect("flash 需要镜像路径");
+            let raw = std::fs::read(path).expect("读取镜像失败");
+            let data = host_lib::image::load_image(path, &raw).expect("解析镜像失败");
+            println!(
+                "镜像 {path}：{} 字节，CRC32=0x{:08X}",
+                data.len(),
+                crc32fast::hash(&data)
+            );
+            let cancel = AtomicBool::new(false);
+            let t0 = Instant::now();
+            let emit = |ev: host_lib::flash::FlashEvent| match ev {
+                host_lib::flash::FlashEvent::Progress { block, total, elapsed_ms } => {
+                    if block % 32 == 0 || block == total {
+                        println!("  块 {block}/{total} ({:.1} s)", elapsed_ms as f64 / 1000.0);
+                    }
+                }
+                host_lib::flash::FlashEvent::Log { message } => println!("  {message}"),
+                _ => {}
+            };
+            match host_lib::flash::write_image_default(&mut link, &data, &cancel, &emit) {
+                Ok(()) => println!(
+                    "升级完成，设备复位后启动新固件（{:.1} s）",
+                    t0.elapsed().as_secs_f64()
+                ),
+                Err(e) => {
+                    eprintln!("失败：{e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => {
+            eprintln!("未知动作：{action}");
+            std::process::exit(2);
+        }
+    }
+}
