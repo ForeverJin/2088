@@ -1,0 +1,4 @@
+// 读 s_baud@200000d8
+connect
+mem 200000d8, 4
+qc

@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **2088** 的固件工程，目标器件 **CIU32F032x8**（CEC 华大，Cortex-M0+，无 FPU，64 KB Flash / 6 KB SRAM），内核 **RT-Thread Nano v4.1.1**，控制台为 **SEGGER RTT**。
 
-当前已实现：RT-Thread Nano 移植（时钟/IWDG/SysTick/RTT/HardFault）、板级 I/O、分层显示（菜单状态机 → 页面模型 → 显示服务 → 屏幕后端；后端由 `DPS_DISPLAY_PANEL` 条件编译选择，现有 LCM59020 段码屏（HT1620）后端并预留 ST7567 128×64 点阵屏后端，菜单逻辑与主值显示逻辑不随屏变化）、压力 ADC 采集与传感器抽象（JHM1400F 硬件 SPI1；曲面模型换算，内部压力单位 kPa）、GX1832 单总线温度采集、标定接口层 `app_cal`（会话、校验、稳定采集、拟合、提交；按键菜单与 485 共用）与生产菜单里的 P96 温度补偿标定、P97 单温度多点拟合、**按《BS-9Y 按键调试说明书》重做的菜单**（5 位 PIN 进入普通/高级/生产三级菜单，3 字符提示、End=SAVE/NSAVE、60 s 超时、测量态长按 SET 5 s PV 清零；生产菜单含 LIn/AdL~AdH 校正点与 P96/P97 厂级项）、参数工作副本与 End=SAVE 统一提交（`PARAM_VERSION=11`，含 11 种单位/0~4 位小数/COE/oFS/FIL/ZrO/dAL/SHO/PGA），测量处理（COE/oFS → FIL → ZrO → dAL → SHO 百分比 → Unt/dot 显示换算；重量换算已删除）、日志服务（并入菜单线程）、**RS485 / Modbus RTU 从站（UART2 + 独立 485 线程；寄存器表为草案 v0，含 485 标定前端、8 档波特率与校验位）**。各层职责与关键约定见下文对应章节。**报警逻辑（E.3～E.5）、指示灯驱动、继电器输出与两路光耦输入（原 E.1/E.2 防挤压）均已按项目需求删除；重量换算逻辑也已删除，P96/P97 保留为厂级配置项。**
+当前已实现：RT-Thread Nano 移植（时钟/IWDG/SysTick/RTT/HardFault）、板级 I/O、分层显示（菜单状态机 → 页面模型 → 显示服务 → 屏幕后端；后端由 `DPS_DISPLAY_PANEL` 条件编译选择，现有 LCM59020 段码屏（HT1620）后端并预留 ST7567 128×64 点阵屏后端，菜单逻辑与主值显示逻辑不随屏变化）、压力 ADC 采集与传感器抽象（JHM1400F 硬件 SPI1；曲面模型换算，内部压力单位 kPa）、GX1832 单总线温度采集、标定接口层 `app_cal`（会话、校验、稳定采集、拟合、提交；按键菜单与 485 共用）与生产菜单里的 P96 温度补偿标定、P97 单温度多点拟合、**按《BS-9Y 按键调试说明书》重做的菜单**（5 位 PIN 进入普通/高级/生产三级菜单，3 字符提示、End=SAVE/NSAVE、60 s 超时、测量态长按 SET 5 s PV 清零；生产菜单含 LIn/AdL~AdH 校正点与 P96/P97 厂级项）、参数工作副本与 End=SAVE 统一提交（`PARAM_VERSION=11`，含 11 种单位/0~4 位小数/COE/oFS/FIL/ZrO/dAL/SHO/PGA），测量处理（COE/oFS → FIL → ZrO → dAL → SHO 百分比 → Unt/dot 显示换算；重量换算已删除）、日志服务（并入菜单线程）、**RS485 / Modbus RTU 从站（UART2 + 独立 485 线程；寄存器表为草案 v0，含 485 标定前端、8 档波特率与校验位）**、**RS485 Bootloader（`Bootloader/`，应用搬到 `0x08002000`，Modbus 0x0022 或 KEY2+KEY3 进入升级模式）与 Tauri 2 上位机升级工具（`host/`）**。各层职责与关键约定见下文对应章节。**报警逻辑（E.3～E.5）、指示灯驱动、继电器输出与两路光耦输入（原 E.1/E.2 防挤压）均已按项目需求删除；重量换算逻辑也已删除，P96/P97 保留为厂级配置项。**
 
 **尚未实现**：正式 Modbus 寄存器表（协议文档未定，当前为草案 v0，见 `../DOC/Modbus寄存器表_2088_草案.md`）。
 
@@ -48,6 +48,7 @@ CIU32F032 的外设命名（LPUART、IRTIM、COMP）与 STM32/GD32 不同，不�
 |---|---|---|
 | Keil MDK（AC5 + MicroLib，C99，`--split_sections`） | `App/MDK/2088.uvprojx`（段码屏） | `App/MDK/Objects/2088.axf\|hex` |
 | Keil 点阵屏工程（可选，需放回 u8g2 源码） | `App/MDK/2088_ST7567.uvprojx` | `App/MDK/Objects_ST7567/2088_ST7567.axf\|hex` |
+| Keil Bootloader（独立镜像，入口 `0x08000000`，仅 Keil 工程） | `Bootloader/MDK/2088BL.uvprojx` | `Bootloader/MDK/Objects/2088BL.axf\|hex` |
 | EIDE（VS Code） | `eide/.eide/eide.yml` 或 `App/MDK/.eide/eide.yml` | 对应 `eide/build/2088/` 或 `App/MDK/build/2088/` 下的 `2088.axf\|hex` |
 
 **Keil 命令行构建**
@@ -55,6 +56,13 @@ CIU32F032 的外设命名（LPUART、IRTIM、COMP）与 STM32/GD32 不同，不�
 ```bash
 cd "App/MDK"
 "D:/keil_stm32/UV4/UV4.exe" -b 2088.uvprojx -j0 -o build_log.txt
+```
+
+**Bootloader 命令行构建**（分区/协议/上位机见下文“Bootloader 与上位机”一节）
+
+```bash
+cd "Bootloader/MDK"
+"D:/keil_stm32/UV4/UV4.exe" -b 2088BL.uvprojx -j0 -o build_log.txt
 ```
 
 点阵屏使用单独的 `2088_ST7567.uvprojx`，不是同一工程的另一个 Target。仓库默认只带段码屏工程所需的源码；使用点阵屏时先把 u8g2 源码放回 `App/u8g2/`，再构建该工程。
@@ -83,6 +91,7 @@ cd "App/MDK"
 - 板端：`DPS_USING_SENSOR_FIT=1`、`DPS_USING_CAL_SELFTEST=1`、`DPS_USING_LOG=0`（6 KB SRAM 限制；`sensor_cal.c` 对 `SELFTEST=1 && LOG=1` 有 `#error` 保护），启动后 RTT 应输出 `cal selftest: PASS ...`、`cal single: PASS ...`、`cal temp grid: PASS ...`、`cal api: PASS ...` 和 `cal bench ...`。自检构建的 main 栈是 896 B（调用链实测 788 B，512 B 不够）；
 - 段码表：`python -I tools/lcd_map_check.py`（把 `display_lcm59020.c` 的映射与 `../DOC/LCM59020_段码排布说明.md` 逐格比对，当前全部接线的 111 个单元一致：8 位数码管 × 7 段 + 55 个符号）。
 - 485/Modbus：板端 `DPS_MODBUS_SELFTEST=1` + `DPS_USING_LOG=0`（自检构建的 main 栈 640 B，避免与日志服务争 SRAM，`app_modbus.c` 有 `#error` 保护），启动输出 `modbus selftest: PASS`（不接主站也能跑）；联调用 USB-RS485 适配器执行 `python tools/modbus_test.py --port COMx`（冒烟：读实时/参数、写 dot 回读、越界异常），`--scan` 扫描地址与 8 档波特率，`--cal` 走一遍 485 标定（设备自采）。寄存器与示例帧（CRC 已复核）见 `../DOC/Modbus寄存器表_2088_草案.md`。
+- Bootloader / 发布：`Bootloader/MDK/2088BL.uvprojx` 构建 0 Error 且 ROM ≤ `0x1E00`；应用的 Load Region 从 `0x08002000` 起且不越过 `0x0800FC00`（看 `App/MDK/Listings/2088.map`）。`python -I -m py_compile tools/bl_flash.py tools/build_release.py tools/modbus_test.py`；`python tools/build_release.py --skip-build --out <临时目录>` 不接板即可验证发布包/加密升级包生成（未构建上位机安装包时会提示缺少安装包）。上位机 `host/` 需 Node.js + Rust：`cd host && npm install && npm run tauri build`，Rust 协议单元测试 `cd host/src-tauri && cargo test`（不接设备）。
 - 显示上板：把 `rtconfig.h` 的 `DPS_DISPLAY_SELFTEST` 设为 1，通用自检图应在 D1~D5 显示 `12345`、MPa 单位、全部语义图标和半量程刻度；需要逐段核对时再调用 `lcm59020_test_pattern()`（D1~D8 显示 `12345678`，点亮全部 X/S 符号，含 S22~S24）。
 - 显示分层（两块屏）：`app_menu.c`、`app_menu_view.c`、`display.c`、`main.c` 必须与屏无关，改动显示相关代码后做一次语法检查——在仓库根 `Template/` 执行 `arm-none-eabi-gcc -fsyntax-only -mcpu=cortex-m0plus -mthumb -DCIU32F032 -DDPS_DISPLAY_PANEL=1 -IDrivers/CMSIS/Core -IDrivers/CMSIS/Device -IApp/BSP/STDLib/Include -IApp/Include -IApp/User -IApp/BSP -IApp/Middle/rtthread-nano/rt-thread/include -IApp/Middle/segger-rtt/RTT -IApp/Middle/segger-rtt/Config App/User/app_menu.c App/User/app_menu_view.c App/User/display.c App/User/main.c`（`arm-none-eabi-gcc` 若不在 PATH，用 EIDE 自带的 GCC，位于 `C:\Users\jy\.eide\tools\gcc_arm\bin`），四个文件应零错误；`-DDPS_DISPLAY_PANEL=2` 应触发 `display.h` 的 `#error`。
 
@@ -90,7 +99,8 @@ cd "App/MDK"
 
 | 配置 | Code | RO | RW | ZI | RAM 余量 |
 |---|---|---|---|---|---|
-| 默认构建（RTT=1、LOG=1、FIT=1、RS485=1，屏幕 A，`-O3`，当前配置；2026-12-23 目录/线程重组后） | 41576 | 3468 | 376 | 5328 | 440 |
+| 默认构建（RTT=1、LOG=1、FIT=1、RS485=1，屏幕 A，`-O3`，当前配置；2026-12-23 合并 Bootloader/上位机后） | 41812 | 3492 | 376 | 5328 | 432 |
+| Bootloader（`Bootloader/MDK/2088BL.uvprojx`，`-O3`，2026-12-23） | 4948 | 300 | 24 | 1176 | IROM 上限 `0x1E00`（ROM 5272 B） |
 | 参考：菜单重做后（2026-12-22，`-O3`） | 37854 | 3354 | 360 | 5328 | 456 |
 | 参考：菜单重做前默认构建（2026-12-08，`-O3`） | 33900 | 1856 | 320 | 4768 | 1056 |
 | EIDE Target `2088_ST7567`（菜单重做前，屏幕 B，引脚为占位值，`-O3`） | 39588 | 4144 | 344 | 5016 | 784 |
@@ -101,11 +111,11 @@ cd "App/MDK"
 | `DPS_USING_RTT=0`（`-O0` 旧基线） | 43016 | 2056 | 348 | 4564 | 1232 |
 | `DPS_USING_SENSOR_FIT=0` + `DPS_USING_RS485=0`（`-O0` 旧基线） | 28164 | 1408 | 296 | 3400 | 2448 |
 
-默认行为 2026-12-07 精简后重测：删除旧参数布局迁移、三点标定兼容路径与 Modbus 调试快照，默认构建 ROM 49344→45080（−4264 B，剩余 19432 B / 30%）；**其余三行为同日旧基线，只作量级参考**。2026-12-08 显示分层重构（段码排版从视图层下沉到段码后端）后默认构建 Code 42970→42798、ZI 4780→4772，ROM 44928 B（剩余 19584 B）。2026-12-22 按 BS-9Y 说明书重做菜单/参数/测量后（`PARAM_VERSION=11`，删除重量，增加 PGA/标定采点/前台显示层），默认构建 Code 37854、RO 3354、RW 360、ZI 5328：**RAM 余量降到 456 B（7%）**，新增的开销主要是 `s_work` 工作副本（176 B）、菜单临时表与新的参数/视图/显示逻辑；进一步裁剪可考虑把菜单工作副本改为按需临时结构或合并与 `s_param` 互斥的缓冲区，但当前编译与线程栈仍通过。2026-12-23 P0/P1 修复后默认构建 Code 41670、RO 3466、RW 376、ZI 5328（ROM 45512 B，RAM 余量 440 B）：新增事务式参数提交/暂存区复用 `s_record`、485 写入校验与动作原子性、会话互斥标志、动态 dot 限制与显示上下限；未新增参数布局字段（`PARAM_VERSION` 仍为 11）。目录拆分为 `App/User`/`App/BSP` 并把线程入口集中到 `main.c` 后，Code 41670→41700、RO 3466→3468、RW/ZI 不变，增量来自 service 包装和统一的线程启动代码；随后合并重复的线程启动代码，Code 降到 41576。
+默认行为 2026-12-07 精简后重测：删除旧参数布局迁移、三点标定兼容路径与 Modbus 调试快照，默认构建 ROM 49344→45080（−4264 B，剩余 19432 B / 30%）；**其余三行为同日旧基线，只作量级参考**。2026-12-08 显示分层重构（段码排版从视图层下沉到段码后端）后默认构建 Code 42970→42798、ZI 4780→4772，ROM 44928 B（剩余 19584 B）。2026-12-22 按 BS-9Y 说明书重做菜单/参数/测量后（`PARAM_VERSION=11`，删除重量，增加 PGA/标定采点/前台显示层），默认构建 Code 37854、RO 3354、RW 360、ZI 5328：**RAM 余量降到 456 B（7%）**，新增的开销主要是 `s_work` 工作副本（176 B）、菜单临时表与新的参数/视图/显示逻辑；进一步裁剪可考虑把菜单工作副本改为按需临时结构或合并与 `s_param` 互斥的缓冲区，但当前编译与线程栈仍通过。2026-12-23 P0/P1 修复后默认构建 Code 41670、RO 3466、RW 376、ZI 5328（ROM 45512 B，RAM 余量 440 B）：新增事务式参数提交/暂存区复用 `s_record`、485 写入校验与动作原子性、会话互斥标志、动态 dot 限制与显示上下限；未新增参数布局字段（`PARAM_VERSION` 仍为 11）。目录拆分为 `App/User`/`App/BSP` 并把线程入口集中到 `main.c` 后，Code 41670→41700、RO 3466→3468、RW/ZI 不变，增量来自 service 包装和统一的线程启动代码；随后合并重复的线程启动代码，Code 降到 41576。2026-12-23 合并 Bootloader/上位机（应用 IROM 搬到 `0x08002000`/`0xDC00`、IRAM 缩到 `0x17F8` 留握手区，`app_modbus.c` 增加 0x0022/0x0023 动作并引用 `Bootloader/Include/bl_layout.h`）后默认构建 Code 41812、RO 3492、RW 376、ZI 5328（ROM 45380 B，RAM 余量 432 B）。
 
 > ROM 一列取 map 里的 `Total ROM Size (Code + RO Data + RW Data)`，它比 `Code+RO+RW` 少 260~290 B（不含不可加载段）；RAM 一列 = RW + ZI。**优化等级三处统一为 `-O3`**（Keil `<Optim>4`、两份 EIDE 工程 `level-3`；`<Optim>4` 的产物与 `armcc -O3` 逐字节等大，已验证）。改到 `-O3` 后：屏幕 A ROM 44928→35828（−9100，剩余 28684 B），屏幕 B ROM 55036→43804（−11232，剩余 20708 B）；`-O3` 相对 `-O1` 对屏幕 B 只再省 2484 B（`-O2` 与 `-O3` 几乎相同，`app_menu.o` 5916 vs 5908）。
 
-RAM = RW + ZI，总共 6144 B。默认构建（`-O3`）剩 **440 B（7%）**（2026-12-23 P0/P1 修复后）；屏幕 B 上次测量剩 784 B（菜单重做前，未重测）。2026-12-07 的内存裁剪（默认构建 RAM 6064→5152、Flash 48388→47272）：日志线程并入菜单线程（−568 B）、`RT_THREAD_PRIORITY_MAX` 32→8（−192 B）、关闭未用 IPC（信号量/邮箱/消息队列，−48 B）、idle 栈 192→128（−64 B）、RTT 下行 32→16（−16 B）、FIT=1 时条件编译剔除 P99 标定链（−24 B）。还可按需使用：`DPS_USING_RS485=0`（省 485 线程栈/TCB/缓冲约 700 B）；`SENSOR_CAL_T_POINTS_MAX` 7→4、`P_POINTS_MAX` 8→6（网格约 −148 B，需同步 PC 脚本与 `APP_CAL_N_MAX`）；线程栈按实测水位收紧（最多约 270 B，须先上板测水位）；`param_save()` 直接以 `s_param` 为源写 Flash（可省 `s_record` 136 B，改动掉电安全路径，风险最高）。发布版关掉日志服务和 RTT 现在只省约 0.35 KB（日志线程栈已经不存在）。已做过的小裁剪：RTT 上行缓冲 256→128、下行 64→16、关闭 `RT_USING_EVENT`（每 TCB 省 8 B）、测量栈 512→448。
+RAM = RW + ZI，可用 6136 B（`0x20000000`~`0x200017F7`；最后 8 B `0x200017F8` 留给 Bootloader 握手区，工程 IRAM 为 `0x17F8`）。默认构建（`-O3`）剩 **432 B（7%）**（2026-12-23 合并 Bootloader/上位机后）；屏幕 B 上次测量剩 784 B（菜单重做前，未重测）。2026-12-07 的内存裁剪（默认构建 RAM 6064→5152、Flash 48388→47272）：日志线程并入菜单线程（−568 B）、`RT_THREAD_PRIORITY_MAX` 32→8（−192 B）、关闭未用 IPC（信号量/邮箱/消息队列，−48 B）、idle 栈 192→128（−64 B）、RTT 下行 32→16（−16 B）、FIT=1 时条件编译剔除 P99 标定链（−24 B）。还可按需使用：`DPS_USING_RS485=0`（省 485 线程栈/TCB/缓冲约 700 B）；`SENSOR_CAL_T_POINTS_MAX` 7→4、`P_POINTS_MAX` 8→6（网格约 −148 B，需同步 PC 脚本与 `APP_CAL_N_MAX`）；线程栈按实测水位收紧（最多约 270 B，须先上板测水位）；`param_save()` 直接以 `s_param` 为源写 Flash（可省 `s_record` 136 B，改动掉电安全路径，风险最高）。发布版关掉日志服务和 RTT 现在只省约 0.35 KB（日志线程栈已经不存在）。已做过的小裁剪：RTT 上行缓冲 256→128、下行 64→16、关闭 `RT_USING_EVENT`（每 TCB 省 8 B）、测量栈 512→448。
 
 **线程栈**：预算规则是 Keil `--callgraph` 的最大调用链深度 **+ 64 B**（中断栈帧 32 B 压在线程自己的 PSP 栈上，PendSV 再保存 r4-r11 的 32 B）+ 余量。**优化等级会改变每个函数的栈帧（可升可降），换等级必须重跑本节**。2026-12-22 菜单重做后实测（`-O3` 为当前配置，默认屏幕 A）：
 
@@ -136,6 +146,8 @@ RAM = RW + ZI，总共 6144 B。默认构建（`-O3`）剩 **440 B（7%）**（2
 显示后端有两个文件：`display_lcm59020.c`（屏幕 A，当前硬件）与 `display_st7567.c`（屏幕 B，已登记，未选中时被 `#if DPS_DISPLAY_ST7567` 整体剔除）。`display_st7567.c` 使用的 u8g2 源码不在仓库默认文件中，只登记在 `2088_ST7567.uvprojx` 和两份 EIDE 工程的 `2088_ST7567` Target；段码屏工程不登记、不编译也不包含它们。要启用点阵屏，先把 u8g2 源码放回 `App/u8g2/`，再切换工程或 Target。`tm1622b.c`、`cs1237.c`、`sensor_cs1237.c` 保留在磁盘但**不登记到工程**（`tm1622b.c` 是上一版 TM1622B 显示板驱动）；新增文件（如 `ht1620.c`、`gx1832.c`、`bsp_rs485.c`、`app_modbus.c`）必须同时登记 `2088.uvprojx` 和两份 `eide.yml`。Keil 的 C 编译器 MiscControls 为 `--split_sections --diag_suppress=1`（后者用于压掉 u8g2 源文件“末行无换行”的 `#1-D` 警告，EIDE 工程里对应 `--diag_suppress=1 --diag_suppress=1295`），未引用的函数由链接器丢弃。
 
 EIDE 的坑：从外部编辑 `eide.yml` 后，构建前必须 **Reload Window**（或重新打开工程），否则 EIDE 会用内存里的旧工程覆盖 YAML，把外部加的条目丢掉。通过 EIDE 界面添加最稳妥。
+
+Bootloader 的源文件只需登记 `Bootloader/MDK/2088BL.uvprojx`（它没有 EIDE 工程）；`host/`、`tools/` 不参与固件构建。
 
 ## 运行时架构
 
@@ -203,10 +215,11 @@ startup.s  →  SystemInit (Drivers/CMSIS/Device/system.c)  →  rtthread_startu
 
 ## 参数持久化（`param.c` / `param.h`）
 
-产品参数（文档三级菜单字段 + 零点 + 标定曲面模型）存放在 Flash 最后两页，应用 IROM 已收缩到 `0xFC00`：
+产品参数（文档三级菜单字段 + 零点 + 标定曲面模型）存放在 Flash 最后两页，分区表见 `Bootloader/Include/bl_layout.h`：
 
 ```
-0x08000000 ~ 0x0800FBFF   应用代码（uvprojx 与 eide.yml 的 IROM 均为 0xFC00）
+0x08000000 ~ 0x08001FFF   Bootloader + 启动记录（8 KB，见“Bootloader 与上位机”一节）
+0x08002000 ~ 0x0800FBFF   应用代码（uvprojx 与 eide.yml 的 IROM 均为 0x08002000 / 0xDC00）
 0x0800FC00 ~ 0x0800FDFF   参数槽 A（512 B 页）
 0x0800FE00 ~ 0x0800FFFF   参数槽 B（512 B 页）
 ```
@@ -227,7 +240,7 @@ startup.s  →  SystemInit (Drivers/CMSIS/Device/system.c)  →  rtthread_startu
 - 字段顺序/类型变化会改变掉电存储格式，必须同时递增 `param.c` 的 `PARAM_VERSION`；记录大小必须保持 4 字节整数倍（有编译期断言）。
 - `param_save()` 同步阻塞约 3–5 ms，不可在中断中调用；**菜单线程与 485 线程两个写者**通过 `param.c` 内部静态互斥量串行化（`param_init()` 里 `rt_mutex_init`；`param_commit*`/`param_stage_*`/`param_save`/`param_factory_reset` 内取放）。取 `param_stage_lock()` 后同一线程不得再调用任何会取该锁的 param 接口（会自锁），暂存修改完成必须 `param_stage_commit()` 或 `param_stage_cancel()`。
 - 默认值在 `param.c` 的 `s_defaults`：Adr=1、bot=3(9600)、Pty=0、Unt=MPa、dot=2、SHO=PV、dAL=0、oFS=0、COE=10000、FIL=1(中)、LAg=0、dAt=0、工厂 Unt=MPa / dot=2、dPL=0 / dPH=99990、PGA=80（当前 AFE 总增益近似值）、LIn=3（压力点按量程均分）、bSL=0 / bSH=99990、ZrO=0、零点 0、模型全 0。**修改参数范围只改 `app_menu.c` 的 `s_normal_items[]`/`s_advanced_items[]`/`s_production_items[]`，改默认值只改 `s_defaults`，改 485 范围改 `app_modbus.c` 的 `s_regs[]`**。
-- 改 IROM 大小必须在 `uvprojx` 的 `IROM`/`OCR_RVCT4` 与 `eide.yml` 的 `mem.size` 两处同步；如果恢复成 `0x10000`，链接出的代码可能覆盖参数页。
+- 改 IROM 起始/大小必须在 `uvprojx` 的 `<Cpu>`/`IROM`/`OCR_RVCT4` 与两份 `eide.yml` 的 `startAddr`/`mem.size` 同步（当前含 `2088.uvprojx` 和 `2088_ST7567.uvprojx` 两个 Keil 工程），并与 `Bootloader/Include/bl_layout.h` 的自检一致；如果越过 `0x0800FC00`，链接出的代码可能覆盖参数页。
 
 ## 板级 I/O（`dps_board.h` 是引脚的唯一来源）
 
@@ -406,34 +419,54 @@ L <秒>s P=<压力> r=<原始值> c=<标定有效> s=<饱和> T=<温度>
 - 资源：不占线程栈/TCB；只有 16 B 命令缓冲 + 4 B 节拍 + 开关变量。状态行链最深 332 B（`app_log_report → rt_snprintf`），小于菜单线程的最深调用链（当前 652 B），菜单栈不需要加大。合入前日志线程的 448 B 栈 + 120 B TCB 已省掉（约 568 B）。
 - 已验证的宏组合：`(RTT,LOG)` = (1,1) 默认、`(1,0)`、`(0,1)` 均可编译；`FIT=0 + RS485=0` 组合也验证过。
 
+## Bootloader 与上位机（`Bootloader/`、`host/`，RS485 有线升级）
+
+单槽方案：Flash 只存一套应用镜像，Bootloader 只负责 RS485 有线刷固件；分区表唯一来源 `Bootloader/Include/bl_layout.h`（带编译期自检），完整协议/流程/示例帧见 `Bootloader/README.md`：
+
+| 区域 | 地址 | 大小 | 说明 |
+|---|---|---|---|
+| Bootloader 代码 | `0x08000000`–`0x08001DFF` | 7.5 KB | `Bootloader/MDK/2088BL.uvprojx`，IROM `0x1E00` |
+| 启动记录 | `0x08001E00`–`0x08001FFF` | 512 B | `bl_record_t`：magic / length / crc32 / check |
+| 应用 | `0x08002000`–`0x0800FBFF` | 55 KB | IROM 起始 `0x08002000`、大小 `0xDC00`（`2088.uvprojx`/`2088_ST7567.uvprojx` 的 `<Cpu>`/`IROM`/`OCR_RVCT4` 与两份 `eide.yml`） |
+| 参数 A/B | `0x0800FC00`–`0x0800FFFF` | 1 KB | `param.c`，地址不变 |
+
+- **入口**（`Bootloader/Source/main.c`）：① 上电同时按住 **KEY2 + KEY3**；② 应用运行时写 Modbus 动作寄存器 **0x0022**（值 `0x5AA5`，`App/User/app_modbus.c` 的 `MB_SRC_ACT_BOOTLOADER`）：应用往 RAM 握手字 `0x200017F8` 写 `BL_HANDSHAKE_MAGIC`（`0x5AA5C0DE`）+反码，等本帧应答发完后 `NVIC_SystemReset()`；Bootloader 见“软件复位标志 + 魔数”进入升级模式（读后总是清零）；③ 都没有时 `bl_boot_check()` 校验启动记录（CRC32 + 向量表），通过则跳转 `APP_BASE`，否则留在升级模式。跳转前把 WRP bit0 清 0（保护 `0x08000000` 起 8 KB）。应用工程 IRAM 已缩到 `0x17F8`，把 6 KB RAM 最后 8 字节留给握手区。仅经 485 指令进入时：60 s 内没有非 PING 的 CRC 正确帧且镜像仍有效 → 自动软复位回应用；按键入口与镜像失效时不回退。
+- **提交点**：升级过程（BEGIN/DATA）不改记录；END 重算整片 CRC32 并检查向量表，全部通过才写启动记录。提交前掉电 → 上电校验失败停在升级模式。启动记录页整页空白且向量表合理时做“首次烧录采纳”（按应用区最后非空页写记录）。
+- **协议**：自定义帧 `AA 55 | CMD | SEQ | LEN(2) | PAYLOAD | CRC16(2)`（小端，CRC16 覆盖 CMD..PAYLOAD），协议 v3（DATA 128 B 密文/块、ChaCha20、必须按序；CH340 适配器长帧会插字节所以限 128）；命令 PING=1 / BEGIN=2 / DATA=3 / END=4 / REBOOT=5；RS485 8N1、固定 115200（`BL_UART_BAUD`）。
+- **上位机**：`host/`（Tauri 2 + Vue 3，`host/README.md`；`npm install && npm run tauri build`，Rust 侧 `cargo test`），只接受 `.enc` 升级包；命令行 `python tools/bl_flash.py --port COM5 flash <固件>`（`.enc` 直传，`.hex`/`.bin` 明文需基址 `0x08002000`），另有 `--ping` / `--reboot` / `--key`；`python tools/modbus_test.py --port COM5 [--baud 9600] --bootloader` 写 0x0022=0x5AA5 让设备复位进入升级模式（`--reset` 写 0x0023 软复位）。一键发布：`python tools/build_release.py` 或双击 `build_release.bat`（`--uv4` 或环境变量 `UV4EXE` 指定 UV4.exe，默认 `D:\Keil_v5\UV4\UV4.exe`）。
+- **烧录注意**：Keil 保持 “Erase Sectors”；整片擦除会清掉 Bootloader/启动记录/参数。改了应用后用 J-Link 直接下载新应用：旧启动记录 CRC 不符 → 上电停在升级模式，用 `bl_flash.py` 刷一遍即可（`END` 重写记录），或整片擦除后先烧 Bootloader 再烧应用。新板首次烧录顺序：先用 J-Link 烧 `2088BL.hex`，再烧 `2088.hex`。
+- **组成**：Bootloader 复用 `App/BSP/common.c`（系统时钟、IWDG）和 `App/Include/dps_board.h`（引脚）；不使用 RT-Thread/RTT，`bl_sys.c` 用 SysTick 1 ms 做时基（`SysTick_Handler` 覆盖 startup.s 弱定义），跳转前关闭；升级时段码屏不驱动（无显示），`main()` 最先前 `iwdg_init()`，升级模式主循环每轮喂狗。STDLib 只登记 `std.c`/`std_flash.c`/`std_gpio.c`/`std_rcc.c`/`std_uart.c` 与 `std_pmu.c`（`std_pmu.c` 仅用于满足 `common.c` 里本地新增的 `pvd_init()` 的链接符号；`--split_sections` 会把未引用的 `pvd_init`/`std_pmu_*` 全部移除）。`-O3` 下 Code=4948、RO=300、RW=24、ZI=1176（ROM 5272 B，IROM 上限 `0x1E00`）。Bootloader 只有 Keil 工程 `Bootloader/MDK/2088BL.uvprojx`，没有 EIDE 工程；新增源文件只登记该工程。
+
 ## RS485 / Modbus RTU 从站（`bsp_rs485.c` / `app_modbus.c`）
 
 - **物理层**：UART2（PA9=TX / PA10=RX，AF2，APB1，PCLK 48 MHz），PA8 控制 U5 的 DE 与 /RE（高=发送）。两个模块分工明确：`bsp_rs485.c` 只搬字节 + 管方向/波特率/校验位（`bsp_rs485_set_baud()`、`bsp_rs485_set_parity()`），`app_modbus.c` 判帧、CRC、功能码、寄存器表、参数落盘与 485 标定前端。`bsp_rs485_set_parity()` 关 UE 后同时改 CR1 校验位与字长：无校验用 8 位字长，EVEN/ODD 用 9 位字长（按常见兼容 USART `WL` 含校验位口径，8 数据位+校验位 = 9 位）；CIU32 资料无寄存器级 WL 说明，**需上板用真实 8E1/8O1 主站实测确认**。
 - **接收**：`UART2_IRQHandler`（`interrupts.c`）→ `bsp_rs485_rx_isr()`：读 DR 压入 64 B 环形缓冲、记录 `rt_tick_get()`、清 ORE/FE/NOISE/PE 并计数。**ISR 不调用任何 RT-Thread API**（没有信号量、没有 `rt_interrupt_enter`），线程自己 1~5 ms 轮询。
 - **判帧**：485 线程看到缓冲里有字节后，等“最后一个字节后静默 ≥3.5 字符”再取帧：`s_gap_ticks = ceil(3500 × 字符位数 / 波特率)`（无校验 10 位、EVEN/ODD 11 位；9600 下约 4/5 ms，115200 下 1 ms）。帧长上限 64 B，超长/溢出只丢帧并限流打日志。
 - **发送**：`bsp_rs485_send()`：清 TC → 先清接收环 → DE 高 → 逐字节等 TXE → 全部写完**等 TC** → DE 拉低。不能等 TXE 就拉低，否则最后一个字节被截断。发送阻塞约等于帧传输时间（9600 下 10 字节约 10 ms），只在 485 线程里调用。
-- **协议**（沿用 MiGan 从站的做法）：FC03/04 读、FC06 写单个、FC16 写多个；坏 CRC 与地址不符静默丢弃；广播只写不应答；读未映射填 0、写未映射异常 02、数量/值越界异常 03、设备侧失败（未标定/采样过期/落盘失败/标定忙）异常 04。**参数写入事务式**：FC06 在 `param_stage_lock/commit` 中校验（`modbus_param_finalize` → `param_normalize` + `param_validate`）并落盘成功才生效；FC16 全部参数整帧提交一次（一帧只落盘一次），任一失败整帧不生效；**FC16 含动作寄存器（0x0020/0x0021/0x0200/0x0203/0x0209）整帧异常 03**，动作只允许 FC06。校验新增：显式 dot 超过动态上限、dPL=dPH、bSL=bSH 等异常 03；标定进行中写标定相关参数返回异常 04。`dPL/dPH` 同帧未显式写 `bSL/bSH` 时自动跟随；写 `LIn/dPL/dPH` 自动 `param_recalc_cal_points()`。
-- **寄存器表是草案 v0**：地址/语义集中在 `app_modbus.c` 的 `s_regs[]`，文档在 `../DOC/Modbus寄存器表_2088_草案.md`（正式协议到了只改表 + 文档，引擎不动）。实时信息 0x0000~0x0007（压力/原始码/温度/模型；0x0003 重量与 0x0008 报警事件已删除未映射）；普通/高级参数 0x0015~0x001F（Adr/bot/Pty/FIL/零点/Unt/dot/SHO/dAL/COE/LAg）；生产参数 0x0030~0x0039（oFS/dPL/dPH/bSL/bSH/PGA/LIn/ZrO/工厂 Unt/dot；LIn 只接受 2/3/5）；动作 0x0020 零点清零、0x0021 恢复出厂（确认值 0x5AA5）；485 标定块 0x0200~0x0209。**协议单位保持 0.01 MPa，固件内部是 kPa：** 0x0002 压力、0x0019 零点、0x0030~0x0034 压力类参数、0x0209 标定压力都在读写边界用 `modbus_kpa_to_centi_mpa()` / `modbus_centi_mpa_to_kpa()` 换算（×10 / ÷10，四舍五入）；Unt/dot 只影响面板显示，0x0002 实时压力仍固定 0.01 MPa。
+- **协议**（沿用 MiGan 从站的做法）：FC03/04 读、FC06 写单个、FC16 写多个；坏 CRC 与地址不符静默丢弃；广播只写不应答；读未映射填 0、写未映射异常 02、数量/值越界异常 03、设备侧失败（未标定/采样过期/落盘失败/标定忙）异常 04。**参数写入事务式**：FC06 在 `param_stage_lock/commit` 中校验（`modbus_param_finalize` → `param_normalize` + `param_validate`）并落盘成功才生效；FC16 全部参数整帧提交一次（一帧只落盘一次），任一失败整帧不生效；**FC16 含动作寄存器（0x0020/0x0021/0x0022/0x0023/0x0200/0x0203/0x0209）整帧异常 03**，动作只允许 FC06。校验新增：显式 dot 超过动态上限、dPL=dPH、bSL=bSH 等异常 03；标定进行中写标定相关参数返回异常 04。`dPL/dPH` 同帧未显式写 `bSL/bSH` 时自动跟随；写 `LIn/dPL/dPH` 自动 `param_recalc_cal_points()`。
+- **寄存器表是草案 v0**：地址/语义集中在 `app_modbus.c` 的 `s_regs[]`，文档在 `../DOC/Modbus寄存器表_2088_草案.md`（正式协议到了只改表 + 文档，引擎不动）。实时信息 0x0000~0x0007（压力/原始码/温度/模型；0x0003 重量与 0x0008 报警事件已删除未映射）；普通/高级参数 0x0015~0x001F（Adr/bot/Pty/FIL/零点/Unt/dot/SHO/dAL/COE/LAg）；生产参数 0x0030~0x0039（oFS/dPL/dPH/bSL/bSH/PGA/LIn/ZrO/工厂 Unt/dot；LIn 只接受 2/3/5）；动作 0x0020 零点清零、0x0021 恢复出厂、0x0022 进入 Bootloader（写 RAM 握手字后软复位）、0x0023 软复位（确认值 0x5AA5）；485 标定块 0x0200~0x0209。**协议单位保持 0.01 MPa，固件内部是 kPa：** 0x0002 压力、0x0019 零点、0x0030~0x0034 压力类参数、0x0209 标定压力都在读写边界用 `modbus_kpa_to_centi_mpa()` / `modbus_centi_mpa_to_kpa()` 换算（×10 / ÷10，四舍五入）；Unt/dot 只影响面板显示，0x0002 实时压力仍固定 0.01 MPa。
 - **从站地址/波特率/校验复用 Adr/bot/Pty**：`slave_addr` 1~247，`baud_code` 0=1200 / 1=2400 / 2=4800 / 3=9600 / 4=19200 / 5=38400 / 6=57600 / 7=115200，`parity` 0=NONE / 1=EVEN / 2=ODD（8 数据位 + 1 停止位）。非法值回落 1 / 9600 / 无校验。写这三项的应答**先用旧配置发完**，下一轮循环再由 `modbus_sync_config()` 切换（换波特率/校验时主站要自行换挡）。
 - **LAg 字节序**：`endianness=1` 时只对实时/测量寄存器 0x0002/0x0004/0x0005/0x0006 的 16 位读值做字节交换；参数与标定寄存器保持大端。
 - **并发**：菜单线程与 485 线程都写参数，`param.c` 内部 `s_param_lock` 串行化；485 写/动作与 `app_cal_commit()` 都通过暂存区事务提交，失败不改 RAM；菜单 `End=SAVE` 用 `param_commit_checked()` 序号校验，编辑期间 485/标定改过参数则冲突不覆盖。`485` 写 `Adr/bot/Pty` 应答仍用旧配置发完再切换。
 - **485 标定前端（设备自采）**：用 `APP_CAL_OWNER_HOST`。写 0x0200 开/关会话，0x0209 设压力点，0x0203=10/11 启温度点/压力点采集（设备自己等稳定后录入），0x0203=12 拟合、=13 提交；进度读 0x0206~0x0208。**拟合不在 485 线程执行**：`app_cal_fit_request()` 置请求，菜单线程每轮调 `app_cal_service()` 跑 `app_cal_fit()`（深度约 600 B，485 线程栈放不下），485 线程轮询 `app_cal_fit_result()`；提交（`app_cal_commit()`，含落盘）在 485 线程完成。会话互斥：面板 P96/485 同时开始标定时另一侧 `app_cal_begin()` 返回 `ERR_BUSY`（异常 04）。
 - **零点清零**用 `sensor_get_last_pressure()`（测量线程维护的“未减零点压力”快照），在 `param_stage_lock()` 暂存区备份旧零点到 `zero_offset_backup` 并置 `zero_backup_valid=1`，再提交 `zero_offset`（失败 RAM 不变），成功后 `app_measure_reset()`；485 线程不跑曲面反解的浮点链；重量快照已删除。标定进行中（`app_cal_is_busy()`）0x0020 返回异常 04。恢复出厂 0x0021：485 标定会话活动时先 `app_cal_abort(OWNER_HOST)`；面板标定占用时拒绝（04）；成功后 `app_measure_reset()`。
 - **开关/自检**：`rtconfig.h` 的 `DPS_USING_RS485`（默认 1；为 0 时模块编译为空、不建线程，但仍要求 `DPS_USING_SENSOR_FIT=1`，否则 `app_modbus.c` 用 `#error` 拦截）。`DPS_MODBUS_SELFTEST=1` 时启动向 `app_modbus_handle()` 灌合成帧（读版本、未映射填 0、越界写、广播、FC16 整段拒绝、FC16 含动作拒绝、坏 CRC、地址不符、标定 begin/abort/未录满拟合），输出 `modbus selftest: PASS/FAIL`（当前越界写用例在 0x001B dot 写 5）。
-- **PC 工具**：`python tools/modbus_test.py --port COMx [--parity N|E|O] [--scan|--cal]`，另有 `--crc "01 03 00 00 00 01"` 补 CRC；冒烟测试读实时/参数并回读 `dot`，扫描覆盖 8 档波特率（`--parity` 也传给扫描）。
+- **PC 工具**：`python tools/modbus_test.py --port COMx [--parity N|E|O] [--scan|--cal|--bootloader|--reset]`，另有 `--crc "01 03 00 00 00 01"` 补 CRC；冒烟测试读实时/参数并回读 `dot`，扫描覆盖 8 档波特率（`--parity` 也传给扫描）。`--bootloader` 写 0x0022=0x5AA5（应答后应用软复位进 Bootloader），`--reset` 写 0x0023=0x5AA5（软复位回应用）。
 
 ## 源码布局与职责
 
 - `App/User/` —— 应用层与具体芯片无关的业务逻辑：`main.c`（入口、复位原因、初始化顺序；测量/菜单/485 三个线程的入口、栈、TCB、优先级和启动都在这里）、`app_modbus.c`（Modbus RTU 从站：CRC、功能码、寄存器表、485 标定前端；线程调度在 `main.c`）、`display.c`（显示服务/ops 分发）、`sensor.c`（传感器抽象层、曲面模型换算、零点减法、PGA 变化下发、最近原始值/未减零点压力快照）、`sensor_temp.c`（GX1832 非阻塞采集与 IIR）、`sensor_cal.c`（多点/温度补偿：两阶段最小二乘、在线牛顿反解、单调性/精度校验、合成数据自检）、`app_cal.c`（标定接口层 + 延迟拟合三件套 + 独立采集取消）、`param.c`（参数默认值、Flash 持久化 192 B 记录、落盘互斥量）、`app_menu.c`（BS-9Y 三级菜单服务 + 工作副本 + AdL~AdH/P96/P97 前端）、`app_menu_view.c`（页面模型：菜单状态 → 屏幕无关的 `display_screen_t`）、`app_measure.c`（COE/oFS/FIL/ZrO/dAL/SHO 与 Unt/dot 显示换算）、`app_log.c`（日志服务与编译期/运行期开关，运行在菜单线程）；接口头文件与对应实现放在同一目录。
-- `App/BSP/` —— 板级支持、具体器件驱动与厂商标准库：`board.c`（RT-Thread 板级移植：SysTick、`rt_hw_board_init`、`rt_hw_us_delay`、控制台输出）、`common.c`（系统时钟、IWDG）、`interrupts.c`（NMI/SVC、`UART2_IRQHandler`、强定义的 HardFault）、`bsp_key.c`（KEY1~KEY3 消抖）、`bsp_rs485.c`（RS485：UART2 初始化/波特率/校验位、DE 方向时序、接收环形缓冲与 ISR、半双工发送）、`ht1620.c`（HT1620 四线位操作与显示 RAM 写入）、`display_lcm59020.c`（屏幕 A 段码后端：段表 + 段码排版，D1~D8/通用 D1~D5、提示区 D6~D8）、`display_st7567.c`（屏幕 B 点阵后端，已登记、未启用）、`gx1832.c`（GX1832 单总线时序/CRC）、`jhm1400.c`（JHM1400F 硬件 SPI1：命令帧、状态轮询、0xAD/0xAC 读数、运行期 PGA 写 AFE_CFG1）、`sensor_jhm1400.c`（JHM1400F 后端适配）；头文件与实现同目录。`display_st7567.c` 已登记，仅在 `DPS_DISPLAY_PANEL=1` 时参与编译。
+- `App/BSP/` —— 板级支持、具体器件驱动与厂商标准库：`board.c`（RT-Thread 板级移植：SysTick、`rt_hw_board_init`、`rt_hw_us_delay`、控制台输出）、`common.c`（系统时钟、IWDG、PVD 初始化）、`interrupts.c`（NMI/SVC、`UART2_IRQHandler`、强定义的 HardFault）、`bsp_key.c`（KEY1~KEY3 消抖）、`bsp_rs485.c`（RS485：UART2 初始化/波特率/校验位、DE 方向时序、接收环形缓冲与 ISR、半双工发送）、`ht1620.c`（HT1620 四线位操作与显示 RAM 写入）、`display_lcm59020.c`（屏幕 A 段码后端：段表 + 段码排版，D1~D8/通用 D1~D5、提示区 D6~D8）、`display_st7567.c`（屏幕 B 点阵后端，已登记、未启用）、`gx1832.c`（GX1832 单总线时序/CRC）、`jhm1400.c`（JHM1400F 硬件 SPI1：命令帧、状态轮询、0xAD/0xAC 读数、运行期 PGA 写 AFE_CFG1）、`sensor_jhm1400.c`（JHM1400F 后端适配）；头文件与实现同目录。`display_st7567.c` 已登记，仅在 `DPS_DISPLAY_PANEL=1` 时参与编译。
 - `App/Include/` —— 跨层配置：`rtconfig.h`（内核配置与项目功能开关）、`dps_board.h`（引脚唯一来源）、`dps_rtt.h`（RTT 封装）。
 - `App/Legacy/` —— 已不参与构建的历史文件 `tm1622b.*`、`cs1237.*`、`sensor_cs1237.*`，不登记到工程。
 - `App/BSP/STDLib/` —— 厂商 STD 库（16 个 `std_*.c` 加 `std.c`，共 17 个源文件全部编入，链接器丢弃未引用函数），含 `Include/` 与 `Source/`；是 `../CIU32F032_STDLib_V1.0.1/Drivers/Lib/` 的副本，升级时从上游同步并保持工程登记一致
 - `App/Middle/rtthread-nano/` —— RT-Thread Nano 源码子集；**只有工程文件里列出的文件会被编译**（不是整棵树）
 - `App/Middle/segger-rtt/` —— SEGGER RTT v6.73b
 - `Drivers/CMSIS/` —— CMSIS 内核与器件文件，以及 `system.c`；是 `../CIU32F032_STDLib_V1.0.1/Drivers/CMSIS/` 的副本
+- `Bootloader/` —— RS485 有线升级 Bootloader（独立 Keil 工程 `Bootloader/MDK/2088BL.uvprojx`，无 RT-Thread）：`Include/bl_layout.h`（分区与握手字唯一来源）、`bl_flash.c`（页擦写/CRC32/启动记录/首次烧录采纳/WRP）、`bl_proto.c`（帧协议 v3 与升级状态机）、`bl_uart.c`（RS485 轮询收发）、`bl_sys.c`（SysTick 1 ms）、`chacha20.c`（镜像加密）、`main.c`（入口判定与跳转）、`README.md`（完整协议/流程/示例帧）；复用 `App/BSP/common.c` 与 `App/Include/dps_board.h`
+- `host/` —— Tauri 2 + Vue 3 上位机升级工具（RS485 固件升级，仅接受 `.enc` 升级包；`host/README.md`），与 `tools/bl_flash.py` 实现同一套协议；不参与固件构建
 - `eide/` —— 仓库跟踪的 EIDE 工程、随仓库携带的器件包（`.pack/`、`.cmsis/`）、VS Code 工作区与任务；`App/MDK/` 下另有一份同构的 EIDE 工程（`App/MDK/.eide/eide.yml`，已随仓库跟踪，产物 `App/MDK/build/`，见“构建与烧录”）
-- `tools/` —— PC 端参考/校验脚本：`cal_surface_ref.py`（曲面标定合成数据自检 / CSV 拟合，可读板端 `cal: p,t,u` 行）、`lcd_map_check.py`（`display_lcm59020.c` 段码表与排布说明逐格比对）、`modbus_test.py`（485 冒烟测试 / 地址波特率扫描 / 485 标定流程 / 补 CRC；寄存器地址已更新到新表，扫描覆盖 8 档波特率）、`ui_design/`（屏幕 B 的 128×64 版面 mockup 与生成脚本 `render_mockups.py`，需 Pillow）；不参与固件构建
+- `tools/` —— PC 端工具与参考/校验脚本：`bl_flash.py`（Bootloader 命令行刷写 / 自检 / 协议实现，Python 3 + pyserial）、`build_release.py`（一键全量编译 BL+应用并生成 `release/` 发布包，含 `.enc` 加密升级包；`build_release.bat` 为其 Windows 包装）、`cal_surface_ref.py`（曲面标定合成数据自检 / CSV 拟合，可读板端 `cal: p,t,u` 行）、`lcd_map_check.py`（`display_lcm59020.c` 段码表与排布说明逐格比对）、`modbus_test.py`（485 冒烟测试 / 地址波特率扫描 / 485 标定流程 / `--bootloader` 进升级模式 / `--reset` 软复位 / 补 CRC；寄存器地址已更新到新表，扫描覆盖 8 档波特率）、`ui_design/`（屏幕 B 的 128×64 版面 mockup 与生成脚本 `render_mockups.py`，需 Pillow）；不参与固件构建
 - `App/MDK/startup.s` —— 两套构建系统共用；`Stack_Size = 0x200`（512 B，MSP，仅供中断/异常使用），`Heap_Size = 0`
 
 ## 扩展固件时的约定

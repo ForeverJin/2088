@@ -6,6 +6,8 @@ The 2088 firmware runs on a CIU32F032x8 with RT-Thread Nano. Start at `App/User/
 
 `Drivers/`, `App/Middle/rtthread-nano/`, and `App/Middle/segger-rtt/` supply platform code. `App/u8g2/` is an optional external dependency for the ST7567 backend and is not part of the current LCM59020 build; restore its sources before building `2088_ST7567.uvprojx` or the `2088_ST7567` EIDE target. Python checks live in `tools/`, alongside display mockups in `tools/ui_design/mockups/`.
 
+`Bootloader/` holds the standalone RS485 bootloader (Keil project `Bootloader/MDK/2088BL.uvprojx`, links at `0x08000000`, app runs from `0x08002000`; see `Bootloader/README.md` and `Bootloader/Include/bl_layout.h`). `host/` is the Tauri 2 desktop updater for encrypted `.enc` packages (see `host/README.md`).
+
 ## Build and Run
 
 Run these PowerShell commands from the Git root (`Template/`). Adjust the Keil path for your installation.
@@ -17,6 +19,8 @@ Pop-Location
 ```
 
 Check `App/MDK/build_log.txt` for `0 Error(s)`. Alternatively, open `eide/2088.code-workspace` in VS Code, select `2088`, and run the EIDE `build` task. Use `flash` to run firmware on the current LCM59020 board.
+
+The bootloader is a separate image built from `Bootloader/MDK/2088BL.uvprojx` (`Push-Location Bootloader/MDK; & 'D:/keil_stm32/UV4/UV4.exe' -b 2088BL.uvprojx -j0 -o build_log.txt; Pop-Location`). The application is linked at `0x08002000`; see `Bootloader/README.md` for first-flash order (bootloader hex then app hex) and the 485 update flow.
 
 **Do not flash `2088_ST7567` to the current board.** Its placeholder pins conflict with existing wiring. The LCM59020 project (`2088.uvprojx` and EIDE target `2088`) excludes all u8g2 sources; keep it buildable without `App/u8g2/`. When changing shared display code and u8g2 is available, build both `2088` and `2088_ST7567` variants.
 

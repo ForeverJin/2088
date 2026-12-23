@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.vite/
+*.log
+
+src-tauri/target/
+src-tauri/gen/
+# 桌面工具用不到移动端图标；需要时 `npm run tauri -- icon app-icon.png` 重新生成
+src-tauri/icons/android/
+src-tauri/icons/ios/
