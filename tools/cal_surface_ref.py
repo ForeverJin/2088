@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-多点标定 / 温度补偿曲面拟合的参考实现（与 App/Source/sensor_cal.c 同口径）。
+多点标定 / 温度补偿曲面拟合的参考实现（与 App/User/sensor_cal.c 同口径）。
 
 用途：
   1. --synthetic：用已知系数生成合成网格，验证两阶段最小二乘和反解；

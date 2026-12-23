@@ -29,8 +29,8 @@ extern "C" {
 #include "rtconfig.h"
 
 #if DPS_USING_RTT
-/* 本头文件位于 App/Include/，RTT源码在工程根 segger-rtt/ 下 */
-#include "../../segger-rtt/RTT/SEGGER_RTT.h"
+/* 本头文件位于 App/Include/，RTT 源码在 App/Middle/segger-rtt/ 下 */
+#include "../Middle/segger-rtt/RTT/SEGGER_RTT.h"
 #endif
 
 #ifdef __cplusplus

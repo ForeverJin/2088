@@ -35,7 +35,7 @@ except AttributeError:
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_DOC = os.path.join(ROOT, os.pardir, "DOC", "LCM59020_段码排布说明.md")
-DEFAULT_C = os.path.join(ROOT, "App", "Source", "display_lcm59020.c")
+DEFAULT_C = os.path.join(ROOT, "App", "BSP", "display_lcm59020.c")
 
 DIGIT_COUNT = 8
 

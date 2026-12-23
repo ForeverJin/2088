@@ -10,32 +10,32 @@ virtualFolder:
   folders:
     - name: User
       files:
-        - path: ../App/Source/main.c
+        - path: ../App/User/main.c
+        - path: ../App/User/app_cal.c
+        - path: ../App/User/app_log.c
+        - path: ../App/User/app_measure.c
+        - path: ../App/User/app_menu.c
+        - path: ../App/User/app_menu_view.c
+        - path: ../App/User/app_modbus.c
+        - path: ../App/User/param.c
+        - path: ../App/User/sensor.c
+        - path: ../App/User/sensor_cal.c
+        - path: ../App/User/sensor_temp.c
+        - path: ../App/User/display.c
       folders: []
     - name: BSP
       files:
-        - path: ../App/Source/common.c
-        - path: ../App/Source/board.c
-        - path: ../App/Source/interrupts.c
-        - path: ../App/Source/bsp_key.c
-        - path: ../App/Source/ht1620.c
-        - path: ../App/Source/gx1832.c
-        - path: ../App/Source/bsp_rs485.c
-        - path: ../App/Source/display_lcm59020.c
-        - path: ../App/Source/display_st7567.c
-        - path: ../App/Source/display.c
-        - path: ../App/Source/sensor.c
-        - path: ../App/Source/jhm1400.c
-        - path: ../App/Source/sensor_jhm1400.c
-        - path: ../App/Source/sensor_cal.c
-        - path: ../App/Source/sensor_temp.c
-        - path: ../App/Source/param.c
-        - path: ../App/Source/app_menu.c
-        - path: ../App/Source/app_menu_view.c
-        - path: ../App/Source/app_measure.c
-        - path: ../App/Source/app_log.c
-        - path: ../App/Source/app_cal.c
-        - path: ../App/Source/app_modbus.c
+        - path: ../App/BSP/board.c
+        - path: ../App/BSP/common.c
+        - path: ../App/BSP/interrupts.c
+        - path: ../App/BSP/bsp_key.c
+        - path: ../App/BSP/bsp_rs485.c
+        - path: ../App/BSP/ht1620.c
+        - path: ../App/BSP/gx1832.c
+        - path: ../App/BSP/jhm1400.c
+        - path: ../App/BSP/sensor_jhm1400.c
+        - path: ../App/BSP/display_lcm59020.c
+        - path: ../App/BSP/display_st7567.c
       folders: []
     - name: u8g2
       files:
@@ -61,23 +61,23 @@ virtualFolder:
       folders: []
     - name: STDLib
       files:
-        - path: ../Drivers/Lib/Source/std.c
-        - path: ../Drivers/Lib/Source/std_adc.c
-        - path: ../Drivers/Lib/Source/std_comp.c
-        - path: ../Drivers/Lib/Source/std_crc.c
-        - path: ../Drivers/Lib/Source/std_dma.c
-        - path: ../Drivers/Lib/Source/std_exti.c
-        - path: ../Drivers/Lib/Source/std_flash.c
-        - path: ../Drivers/Lib/Source/std_gpio.c
-        - path: ../Drivers/Lib/Source/std_i2c.c
-        - path: ../Drivers/Lib/Source/std_lptim.c
-        - path: ../Drivers/Lib/Source/std_lpuart.c
-        - path: ../Drivers/Lib/Source/std_pmu.c
-        - path: ../Drivers/Lib/Source/std_rcc.c
-        - path: ../Drivers/Lib/Source/std_rtc.c
-        - path: ../Drivers/Lib/Source/std_spi.c
-        - path: ../Drivers/Lib/Source/std_tim.c
-        - path: ../Drivers/Lib/Source/std_uart.c
+        - path: ../App/BSP/STDLib/Source/std.c
+        - path: ../App/BSP/STDLib/Source/std_adc.c
+        - path: ../App/BSP/STDLib/Source/std_comp.c
+        - path: ../App/BSP/STDLib/Source/std_crc.c
+        - path: ../App/BSP/STDLib/Source/std_dma.c
+        - path: ../App/BSP/STDLib/Source/std_exti.c
+        - path: ../App/BSP/STDLib/Source/std_flash.c
+        - path: ../App/BSP/STDLib/Source/std_gpio.c
+        - path: ../App/BSP/STDLib/Source/std_i2c.c
+        - path: ../App/BSP/STDLib/Source/std_lptim.c
+        - path: ../App/BSP/STDLib/Source/std_lpuart.c
+        - path: ../App/BSP/STDLib/Source/std_pmu.c
+        - path: ../App/BSP/STDLib/Source/std_rcc.c
+        - path: ../App/BSP/STDLib/Source/std_rtc.c
+        - path: ../App/BSP/STDLib/Source/std_spi.c
+        - path: ../App/BSP/STDLib/Source/std_tim.c
+        - path: ../App/BSP/STDLib/Source/std_uart.c
       folders: []
     - name: CMSIS
       files:
@@ -85,21 +85,21 @@ virtualFolder:
       folders: []
     - name: RT-Thread
       files:
-        - path: ../rtthread-nano/rt-thread/src/clock.c
-        - path: ../rtthread-nano/rt-thread/src/components.c
-        - path: ../rtthread-nano/rt-thread/src/idle.c
-        - path: ../rtthread-nano/rt-thread/src/ipc.c
-        - path: ../rtthread-nano/rt-thread/src/irq.c
-        - path: ../rtthread-nano/rt-thread/src/kservice.c
-        - path: ../rtthread-nano/rt-thread/src/object.c
-        - path: ../rtthread-nano/rt-thread/src/scheduler.c
-        - path: ../rtthread-nano/rt-thread/src/thread.c
-        - path: ../rtthread-nano/rt-thread/src/timer.c
+        - path: ../App/Middle/rtthread-nano/rt-thread/src/clock.c
+        - path: ../App/Middle/rtthread-nano/rt-thread/src/components.c
+        - path: ../App/Middle/rtthread-nano/rt-thread/src/idle.c
+        - path: ../App/Middle/rtthread-nano/rt-thread/src/ipc.c
+        - path: ../App/Middle/rtthread-nano/rt-thread/src/irq.c
+        - path: ../App/Middle/rtthread-nano/rt-thread/src/kservice.c
+        - path: ../App/Middle/rtthread-nano/rt-thread/src/object.c
+        - path: ../App/Middle/rtthread-nano/rt-thread/src/scheduler.c
+        - path: ../App/Middle/rtthread-nano/rt-thread/src/thread.c
+        - path: ../App/Middle/rtthread-nano/rt-thread/src/timer.c
       folders:
         - name: port
           files:
-            - path: ../rtthread-nano/rt-thread/libcpu/arm/cortex-m0/cpuport.c
-            - path: ../rtthread-nano/rt-thread/libcpu/arm/cortex-m0/context_rvds.S
+            - path: ../App/Middle/rtthread-nano/rt-thread/libcpu/arm/cortex-m0/cpuport.c
+            - path: ../App/Middle/rtthread-nano/rt-thread/libcpu/arm/cortex-m0/context_rvds.S
           folders: []
     - name: Startup
       files:
@@ -107,8 +107,8 @@ virtualFolder:
       folders: []
     - name: SEGGER RTT
       files:
-        - path: ../segger-rtt/RTT/SEGGER_RTT.c
-        - path: ../segger-rtt/RTT/SEGGER_RTT_printf.c
+        - path: ../App/Middle/segger-rtt/RTT/SEGGER_RTT.c
+        - path: ../App/Middle/segger-rtt/RTT/SEGGER_RTT_printf.c
       folders: []
 dependenceList: []
 outDir: build
@@ -122,15 +122,19 @@ targets:
         - DPS_DISPLAY_PANEL=0
       incList:
         - .
-        - ../Drivers/Lib/Include
+        - ../App/BSP/STDLib/Include
         - ../Drivers/CMSIS/Core
         - ../Drivers/CMSIS/Device
         - ../App/Include
-        - ../rtthread-nano/rt-thread/include
+        - ../App/User
+        - ../App/BSP
+        - ../App/Middle/rtthread-nano/rt-thread/include
         - .cmsis/include
         - ../App/MDK/RTE/_2088
       libList: []
-    excludeList: []
+    excludeList:
+      - ../App/u8g2
+      - ../App/BSP/display_st7567.c
     settings:
       debugger: cortex-debug
     toolchain: AC5
@@ -255,12 +259,14 @@ targets:
         - DPS_DISPLAY_PANEL=1
       incList:
         - .
-        - ../Drivers/Lib/Include
+        - ../App/BSP/STDLib/Include
         - ../Drivers/CMSIS/Core
         - ../Drivers/CMSIS/Device
         - ../App/Include
+        - ../App/User
+        - ../App/BSP
         - ../App/u8g2
-        - ../rtthread-nano/rt-thread/include
+        - ../App/Middle/rtthread-nano/rt-thread/include
         - .cmsis/include
         - ../App/MDK/RTE/_2088
       libList: []

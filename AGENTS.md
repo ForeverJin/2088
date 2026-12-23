@@ -2,9 +2,9 @@
 
 ## Project Structure
 
-The 2088 firmware runs on a CIU32F032x8 with RT-Thread Nano. Start at `App/Source/main.c`. Application logic lives in `app_*.c`, board interfaces in `bsp_*.c`, and display backends in `display_*.c`. Matching headers live in `App/Include/`. Keep pin assignments in `dps_board.h` and feature switches in `rtconfig.h`.
+The 2088 firmware runs on a CIU32F032x8 with RT-Thread Nano. Start at `App/User/main.c`. Application logic and its public headers live in `App/User/`; board interfaces, hardware drivers, display backends and their headers live in `App/BSP/`. All application task entries, stacks and thread creation are in `main.c`; modules expose non-blocking init/service functions. Cross-layer configuration lives in `App/Include/` (`dps_board.h` for pin assignments and `rtconfig.h` for feature switches). Unbuilt historical drivers are kept in `App/Legacy/`.
 
-`Drivers/`, `rtthread-nano/`, `segger-rtt/`, and `App/u8g2/` supply platform and graphics code. Python checks live in `tools/`, alongside display mockups in `tools/ui_design/mockups/`.
+`Drivers/`, `App/Middle/rtthread-nano/`, and `App/Middle/segger-rtt/` supply platform code. `App/u8g2/` is an optional external dependency for the ST7567 backend and is not part of the current LCM59020 build; restore its sources before building `2088_ST7567.uvprojx` or the `2088_ST7567` EIDE target. Python checks live in `tools/`, alongside display mockups in `tools/ui_design/mockups/`.
 
 ## Build and Run
 
@@ -18,7 +18,7 @@ Pop-Location
 
 Check `App/MDK/build_log.txt` for `0 Error(s)`. Alternatively, open `eide/2088.code-workspace` in VS Code, select `2088`, and run the EIDE `build` task. Use `flash` to run firmware on the current LCM59020 board.
 
-**Do not flash `2088_ST7567` to the current board.** Its placeholder pins conflict with existing wiring. Build both targets when changing shared display code.
+**Do not flash `2088_ST7567` to the current board.** Its placeholder pins conflict with existing wiring. The LCM59020 project (`2088.uvprojx` and EIDE target `2088`) excludes all u8g2 sources; keep it buildable without `App/u8g2/`. When changing shared display code and u8g2 is available, build both `2088` and `2088_ST7567` variants.
 
 Register new C files in `App/MDK/2088.uvprojx` and both EIDE manifests, `eide/.eide/eide.yml` and `App/MDK/.eide/eide.yml`.
 

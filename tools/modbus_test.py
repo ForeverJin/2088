@@ -3,12 +3,13 @@
 
 用法示例：
     python tools/modbus_test.py --port COM5                 # 冒烟测试（读实时/参数/快照）
+    python tools/modbus_test.py --port COM5 --parity E      # 8E1（Pty=1）
     python tools/modbus_test.py --port COM5 --scan          # 扫描从站地址与波特率
     python tools/modbus_test.py --port COM5 --cal           # 交互式跑一遍 485 标定（设备自采）
     python tools/modbus_test.py --crc "01 03 00 00 00 01"   # 只补 CRC，不连设备
 
 寄存器表见 ../DOC/Modbus寄存器表_2088_草案.md。
-注意：写参数会立即落盘（约 3~5 ms），脚本只改 dot 并恢复原值。
+注意：写参数为事务式校验并落盘（约 3~5 ms），脚本只改 dot 并恢复原值。
 """
 
 import argparse
@@ -23,6 +24,13 @@ except ImportError:  # pragma: no cover
 
 BAUD_CODES = {0: 1200, 1: 2400, 2: 4800, 3: 9600,
               4: 19200, 5: 38400, 6: 57600, 7: 115200}
+
+# 单位换算系数 (mul, div)，与固件 app_measure.c 的 s_unit_factors 一致
+UNIT_FACTORS = [
+    (1, 1000), (1, 1), (1000, 1), (1, 100), (10, 1),
+    (1450377, 10000000), (1019716, 10000000), (1019716, 10000),
+    (1019716, 100000000), (1019716, 10000000), (1019716, 10000),
+]
 
 REG_VERSION = 0x0000
 REG_STATUS = 0x0001
@@ -87,10 +95,27 @@ def s16(value: int) -> int:
     return value - 0x10000 if value >= 0x8000 else value
 
 
+def dot_limit(unit: int, range_low_kpa: int, range_high_kpa: int) -> int:
+    """与固件 app_measure_dot_limit 同口径：当前单位/量程允许的最大 dot。"""
+    if not (0 <= unit < len(UNIT_FACTORS)):
+        unit = 0
+    mul, div = UNIT_FACTORS[unit]
+    max_p = max(abs(range_low_kpa), abs(range_high_kpa))
+    for d in (4, 3, 2, 1):
+        scaled = (max_p * mul * (10 ** d) + div // 2) // div
+        if scaled <= 99999:
+            return d
+    return 0
+
+
 class Modbus:
-    def __init__(self, port: str, baud: int, addr: int, timeout: float = 0.3):
+    def __init__(self, port: str, baud: int, addr: int, timeout: float = 0.3,
+                 parity: str = "N"):
         self.addr = addr
-        self.port = serial.Serial(port, baudrate=baud, bytesize=8, parity="N",
+        parity = parity.upper()
+        if parity not in ("N", "E", "O"):
+            raise ValueError("parity 必须是 N/E/O")
+        self.port = serial.Serial(port, baudrate=baud, bytesize=8, parity=parity,
                                   stopbits=1, timeout=timeout)
         time.sleep(0.05)
 
@@ -187,16 +212,21 @@ def smoke(modbus: Modbus):
           f"COE={params[9]}x0.0001 LAg={params[10]} FIL={params[3]} "
           f"zero={s16(params[4]) / 100:.2f} MPa")
 
-    # 写 dot = 1 再恢复：同时验证写参数 + 落盘 + 回读
+    # 写 dot 再恢复：同时验证写参数 + 落盘 + 回读（按当前单位/量程选合法值）
+    range_kpa = modbus.read(REG_RANGE_LOW, 2)
+    limit = dot_limit(params[5], s16(range_kpa[0]) * 10, s16(range_kpa[1]) * 10)
     dot = s16(params[6])
-    target = 1 if dot != 1 else 0
+    if limit >= 1:
+        target = 1 if dot != 1 else 0
+    else:
+        target = 0
     modbus.write(REG_USER_DOT, target)
     if s16(modbus.read(REG_USER_DOT, 1)[0]) != target:
         raise RuntimeError("dot 写入后回读不一致")
     modbus.write(REG_USER_DOT, dot)
     if s16(modbus.read(REG_USER_DOT, 1)[0]) != dot:
         raise RuntimeError("dot 恢复失败")
-    print(f"写参数回读   : OK（dot 写入 {target} 再恢复原值 {dot}）")
+    print(f"写参数回读   : OK（dot 写入 {target} 再恢复原值 {dot}，当前上限 {limit}）")
 
     # 越界写应回异常 03（dot 范围 0~4）
     try:
@@ -207,12 +237,21 @@ def smoke(modbus: Modbus):
             raise
     print("越界写       : OK（异常 03）")
 
+    # FC16 含动作寄存器应整帧异常 03（动作只允许 FC06）
+    try:
+        modbus.write_many(REG_ZERO_CMD, [ACTION_MAGIC])
+        raise RuntimeError("FC16 动作写没有返回异常")
+    except RuntimeError as exc:
+        if "异常码 3" not in str(exc):
+            raise
+    print("FC16 动作拒绝: OK（异常 03）")
 
-def scan(port: str):
-    print("扫描从站地址 1~247（每档波特率 0.08 s 超时）...")
+
+def scan(port: str, parity: str = "N"):
+    print(f"扫描从站地址 1~247（校验 {parity}，每档波特率 0.08 s 超时）...")
     for baud in sorted(set(BAUD_CODES.values())):
         try:
-            dev = Modbus(port, baud, 1, timeout=0.08)
+            dev = Modbus(port, baud, 1, timeout=0.08, parity=parity)
         except Exception as exc:
             print(f"  波特率 {baud} 打不开串口: {exc}")
             continue
@@ -227,7 +266,7 @@ def scan(port: str):
                     pass
         finally:
             dev.close()
-    print("  未找到设备（检查接线/DE 方向/供电）")
+    print("  未找到设备（检查接线/DE 方向/供电/校验位）")
 
 
 def wait_state(modbus: Modbus, target: int, timeout: float = 40.0) -> int:
@@ -296,6 +335,8 @@ def main() -> int:
     parser.add_argument("--port", help="串口，如 COM5 / /dev/ttyUSB0")
     parser.add_argument("--baud", type=int, default=9600)
     parser.add_argument("--addr", type=int, default=1)
+    parser.add_argument("--parity", choices=("N", "E", "O"), default="N",
+                        help="校验位：N=无校验 / E=偶校验 / O=奇校验")
     parser.add_argument("--scan", action="store_true", help="扫描地址与波特率")
     parser.add_argument("--cal", action="store_true", help="交互式 485 标定（设备自采）")
     parser.add_argument("--crc", help="给十六进制帧补 CRC，例如 \"01 03 00 00 00 01\"")
@@ -313,10 +354,10 @@ def main() -> int:
         parser.error("--port 必填（或用 --crc/--scan）")
 
     if args.scan:
-        scan(args.port)
+        scan(args.port, args.parity)
         return 0
 
-    modbus = Modbus(args.port, args.baud, args.addr)
+    modbus = Modbus(args.port, args.baud, args.addr, parity=args.parity)
     try:
         if args.cal:
             calibration(modbus)

@@ -10,32 +10,32 @@ virtualFolder:
   folders:
     - name: User
       files:
-        - path: ../Source/main.c
+        - path: ../User/main.c
+        - path: ../User/app_cal.c
+        - path: ../User/app_log.c
+        - path: ../User/app_measure.c
+        - path: ../User/app_menu.c
+        - path: ../User/app_menu_view.c
+        - path: ../User/app_modbus.c
+        - path: ../User/param.c
+        - path: ../User/sensor.c
+        - path: ../User/sensor_cal.c
+        - path: ../User/sensor_temp.c
+        - path: ../User/display.c
       folders: []
     - name: BSP
       files:
-        - path: ../Source/common.c
-        - path: ../Source/board.c
-        - path: ../Source/interrupts.c
-        - path: ../Source/bsp_key.c
-        - path: ../Source/ht1620.c
-        - path: ../Source/gx1832.c
-        - path: ../Source/bsp_rs485.c
-        - path: ../Source/display_lcm59020.c
-        - path: ../Source/display_st7567.c
-        - path: ../Source/display.c
-        - path: ../Source/sensor.c
-        - path: ../Source/jhm1400.c
-        - path: ../Source/sensor_jhm1400.c
-        - path: ../Source/sensor_cal.c
-        - path: ../Source/sensor_temp.c
-        - path: ../Source/param.c
-        - path: ../Source/app_menu.c
-        - path: ../Source/app_menu_view.c
-        - path: ../Source/app_measure.c
-        - path: ../Source/app_log.c
-        - path: ../Source/app_cal.c
-        - path: ../Source/app_modbus.c
+        - path: ../BSP/board.c
+        - path: ../BSP/common.c
+        - path: ../BSP/interrupts.c
+        - path: ../BSP/bsp_key.c
+        - path: ../BSP/bsp_rs485.c
+        - path: ../BSP/ht1620.c
+        - path: ../BSP/gx1832.c
+        - path: ../BSP/jhm1400.c
+        - path: ../BSP/sensor_jhm1400.c
+        - path: ../BSP/display_lcm59020.c
+        - path: ../BSP/display_st7567.c
       folders: []
     - name: u8g2
       files:
@@ -61,23 +61,23 @@ virtualFolder:
       folders: []
     - name: STDLib
       files:
-        - path: ../../Drivers/Lib/Source/std.c
-        - path: ../../Drivers/Lib/Source/std_adc.c
-        - path: ../../Drivers/Lib/Source/std_comp.c
-        - path: ../../Drivers/Lib/Source/std_crc.c
-        - path: ../../Drivers/Lib/Source/std_dma.c
-        - path: ../../Drivers/Lib/Source/std_exti.c
-        - path: ../../Drivers/Lib/Source/std_flash.c
-        - path: ../../Drivers/Lib/Source/std_gpio.c
-        - path: ../../Drivers/Lib/Source/std_i2c.c
-        - path: ../../Drivers/Lib/Source/std_lptim.c
-        - path: ../../Drivers/Lib/Source/std_lpuart.c
-        - path: ../../Drivers/Lib/Source/std_pmu.c
-        - path: ../../Drivers/Lib/Source/std_rcc.c
-        - path: ../../Drivers/Lib/Source/std_rtc.c
-        - path: ../../Drivers/Lib/Source/std_spi.c
-        - path: ../../Drivers/Lib/Source/std_tim.c
-        - path: ../../Drivers/Lib/Source/std_uart.c
+        - path: ../BSP/STDLib/Source/std.c
+        - path: ../BSP/STDLib/Source/std_adc.c
+        - path: ../BSP/STDLib/Source/std_comp.c
+        - path: ../BSP/STDLib/Source/std_crc.c
+        - path: ../BSP/STDLib/Source/std_dma.c
+        - path: ../BSP/STDLib/Source/std_exti.c
+        - path: ../BSP/STDLib/Source/std_flash.c
+        - path: ../BSP/STDLib/Source/std_gpio.c
+        - path: ../BSP/STDLib/Source/std_i2c.c
+        - path: ../BSP/STDLib/Source/std_lptim.c
+        - path: ../BSP/STDLib/Source/std_lpuart.c
+        - path: ../BSP/STDLib/Source/std_pmu.c
+        - path: ../BSP/STDLib/Source/std_rcc.c
+        - path: ../BSP/STDLib/Source/std_rtc.c
+        - path: ../BSP/STDLib/Source/std_spi.c
+        - path: ../BSP/STDLib/Source/std_tim.c
+        - path: ../BSP/STDLib/Source/std_uart.c
       folders: []
     - name: CMSIS
       files:
@@ -85,21 +85,21 @@ virtualFolder:
       folders: []
     - name: RT-Thread
       files:
-        - path: ../../rtthread-nano/rt-thread/src/clock.c
-        - path: ../../rtthread-nano/rt-thread/src/components.c
-        - path: ../../rtthread-nano/rt-thread/src/idle.c
-        - path: ../../rtthread-nano/rt-thread/src/ipc.c
-        - path: ../../rtthread-nano/rt-thread/src/irq.c
-        - path: ../../rtthread-nano/rt-thread/src/kservice.c
-        - path: ../../rtthread-nano/rt-thread/src/object.c
-        - path: ../../rtthread-nano/rt-thread/src/scheduler.c
-        - path: ../../rtthread-nano/rt-thread/src/thread.c
-        - path: ../../rtthread-nano/rt-thread/src/timer.c
+        - path: ../Middle/rtthread-nano/rt-thread/src/clock.c
+        - path: ../Middle/rtthread-nano/rt-thread/src/components.c
+        - path: ../Middle/rtthread-nano/rt-thread/src/idle.c
+        - path: ../Middle/rtthread-nano/rt-thread/src/ipc.c
+        - path: ../Middle/rtthread-nano/rt-thread/src/irq.c
+        - path: ../Middle/rtthread-nano/rt-thread/src/kservice.c
+        - path: ../Middle/rtthread-nano/rt-thread/src/object.c
+        - path: ../Middle/rtthread-nano/rt-thread/src/scheduler.c
+        - path: ../Middle/rtthread-nano/rt-thread/src/thread.c
+        - path: ../Middle/rtthread-nano/rt-thread/src/timer.c
       folders:
         - name: port
           files:
-            - path: ../../rtthread-nano/rt-thread/libcpu/arm/cortex-m0/cpuport.c
-            - path: ../../rtthread-nano/rt-thread/libcpu/arm/cortex-m0/context_rvds.S
+            - path: ../Middle/rtthread-nano/rt-thread/libcpu/arm/cortex-m0/cpuport.c
+            - path: ../Middle/rtthread-nano/rt-thread/libcpu/arm/cortex-m0/context_rvds.S
           folders: []
     - name: Startup
       files:
@@ -107,8 +107,8 @@ virtualFolder:
       folders: []
     - name: SEGGER RTT
       files:
-        - path: ../../segger-rtt/RTT/SEGGER_RTT.c
-        - path: ../../segger-rtt/RTT/SEGGER_RTT_printf.c
+        - path: ../Middle/segger-rtt/RTT/SEGGER_RTT.c
+        - path: ../Middle/segger-rtt/RTT/SEGGER_RTT_printf.c
       folders: []
 dependenceList: []
 outDir: build
@@ -120,17 +120,21 @@ targets:
       defineList:
         - DPS_DISPLAY_PANEL=0
       incList:
-        - ../../Drivers/Lib/Include
+        - ../BSP/STDLib/Include
         - ../../Drivers/CMSIS/Core
         - ../../Drivers/CMSIS/Device
         - ../Include
-        - ../../rtthread-nano/rt-thread/include
-        - ../../segger-rtt/RTT
-        - ../../segger-rtt/Config
+        - ../User
+        - ../BSP
+        - ../Middle/rtthread-nano/rt-thread/include
+        - ../Middle/segger-rtt/RTT
+        - ../Middle/segger-rtt/Config
         - .cmsis/include
         - RTE/_2088
       libList: []
-    excludeList: []
+    excludeList:
+      - ../u8g2
+      - ../BSP/display_st7567.c
     settings:
       debugger: cortex-debug
     toolchain: AC5
@@ -253,14 +257,16 @@ targets:
       defineList:
         - DPS_DISPLAY_PANEL=1
       incList:
-        - ../../Drivers/Lib/Include
+        - ../BSP/STDLib/Include
         - ../../Drivers/CMSIS/Core
         - ../../Drivers/CMSIS/Device
         - ../Include
+        - ../User
+        - ../BSP
         - ../u8g2
-        - ../../rtthread-nano/rt-thread/include
-        - ../../segger-rtt/RTT
-        - ../../segger-rtt/Config
+        - ../Middle/rtthread-nano/rt-thread/include
+        - ../Middle/segger-rtt/RTT
+        - ../Middle/segger-rtt/Config
         - .cmsis/include
         - RTE/_2088
       libList: []
