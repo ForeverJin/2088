@@ -21,6 +21,9 @@ App/MDK/2088.uvprojx
 # 本地工具缓存
 tools/__pycache__/
 
+# 发布包输出
+release/
+
 # App/MDK/ 下残留的 rtconfig.h 副本，不参与编译（配置以 App/Include/rtconfig.h 为准）
 App/MDK/rtconfig.h
 
@@ -34,3 +37,9 @@ Bootloader/MDK/EventRecorderStub.scvd
 Bootloader/MDK/*.uvguix.*
 Bootloader/MDK/2088BL.uvoptx
 
+
+# 发布脚本日志 / 本地代理会话配置
+App/MDK/build_release_*.log
+Bootloader/MDK/build_release_*.log
+App/MDK/rebuild_check.log
+.zcode/
