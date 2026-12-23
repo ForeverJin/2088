@@ -56,22 +56,27 @@ extern "C" {
 /*-----------------------------------------type define------------------------------------------*/
 /**
 * @brief  单位（同一时刻只显示一种；DISPLAY_UNIT_NONE 关闭所有单位）
-* @note   段码屏没有 "t"（吨）图标，DPS 的 LCM59020 后端会忽略 DISPLAY_UNIT_T。
+* @note   顺序与文档 Unt 的 11 种单位一致；LCM59020 只为其中一部分单位提供图标，
+*         没有图标的单位由页面模型在 prompt 字段给出短代码。
 */
 typedef enum
 {
     DISPLAY_UNIT_NONE = 0,
     DISPLAY_UNIT_MPA,               /* MPa */
-    DISPLAY_UNIT_T,                 /* t（吨） */
-    DISPLAY_UNIT_C,                 /* ℃ */
     DISPLAY_UNIT_KPA,               /* kPa */
+    DISPLAY_UNIT_PA,                /* Pa */
+    DISPLAY_UNIT_BAR,               /* bar */
+    DISPLAY_UNIT_MBAR,              /* mbar */
+    DISPLAY_UNIT_PSI,               /* psi */
+    DISPLAY_UNIT_MH2O,              /* mH2O */
+    DISPLAY_UNIT_MMH2O,             /* mmH2O */
+    DISPLAY_UNIT_KGF_CM2,           /* kgf/cm² */
+    DISPLAY_UNIT_M,                 /* m */
+    DISPLAY_UNIT_MM,                /* mm */
+    DISPLAY_UNIT_C,                 /* ℃ */
     DISPLAY_UNIT_MA,                /* mA */
     DISPLAY_UNIT_PERCENT,           /* % */
-    DISPLAY_UNIT_KGF_CM2,           /* kgf/cm² */
-    DISPLAY_UNIT_MMH2O,             /* mmH2O */
-    DISPLAY_UNIT_PSI,               /* psi */
-    DISPLAY_UNIT_BAR,               /* bar */
-    DISPLAY_UNIT_MMHG,              /* mmHg */
+    DISPLAY_UNIT_MMHG,              /* mmHg（面板图标，不在文档 11 单位菜单内） */
     DISPLAY_UNIT_NUM
 } display_unit_t;
 
@@ -106,11 +111,16 @@ typedef enum
     DISPLAY_SCREEN_COUNT,           /**< 标定选点数：大数字 + 范围 */
     DISPLAY_SCREEN_POINT,           /**< 标定逐点：大数字 + 进度点或网格进度 */
     DISPLAY_SCREEN_TEMP,            /**< 温度点：大数字温度 + 进度点 */
+    DISPLAY_SCREEN_PIN,             /**< 密码输入：5 位数字 + 当前位闪烁 */
+    DISPLAY_SCREEN_ITEM,            /**< 菜单项浏览：3 字母提示 + 当前值 */
+    DISPLAY_SCREEN_CHOICE,          /**< 二选一/三选一：提示 + 选项文本 */
     DISPLAY_SCREEN_NUM
 } display_screen_kind_t;
 
 /** progress 字段取该值时表示不画进度条/刻度 */
 #define DISPLAY_PROGRESS_NONE           (0xFFFFU)
+/** cursor_pos 取该值表示不闪烁某一位 */
+#define DISPLAY_CURSOR_NONE             (0xFFU)
 
 /**
 * @brief  一屏完整界面（屏幕无关的页面模型）
@@ -132,6 +142,9 @@ typedef struct
     const char *label;              /**< 主标签：SELECT 为 P 号（大号），其余为参数名/提示 */
     const char *sub_label;          /**< SELECT 的参数名（label 下方一行） */
     const char *value;              /**< 主值文本（已格式化，可含 '.' / '-'） */
+    const char *prompt;             /**< 3 字符提示（文档菜单项/PIN/单位短码），可为 RT_NULL */
+    uint8_t     cursor_pos;         /**< 闪烁位（从左起 0 起，DISPLAY_CURSOR_NONE=不闪） */
+    bool        blink_hide;         /**< true=闪烁的隐藏相位（隐藏 cursor_pos 位或整个值） */
     display_unit_t unit;            /**< 主值单位 */
 
     const char *meta_left;          /**< 信息行左（如 "T 26.4~C"） */
@@ -176,6 +189,9 @@ typedef struct display_ops
     void     (*set_scale)(uint16_t permille);       /**< 弧形刻度，0~1000 */
     void     (*set_backlight)(bool on);             /**< 背光（未接线时可为空实现） */
     void     (*show_screen)(const display_screen_t *screen); /**< 整屏界面（内部刷屏） */
+    void     (*power_off)(void);                    /**< 掉电紧急关闭输出（PVD 中断里调用，可为空） */
+    void     (*power_on)(void);                     /**< 电压恢复后恢复显示（PVD 中断里调用，可为空） */
+    void     (*service)(void);                      /**< 周期服务（延时开屏等非阻塞步骤，菜单线程调用，可为空） */
 } display_ops_t;
 
 /*-------------------------------------------variables------------------------------------------*/
@@ -280,6 +296,26 @@ void display_set_scale(uint16_t permille);
 * @param  on true=点亮
 */
 void display_set_backlight(bool on);
+
+/**
+* @brief  掉电紧急关闭显示输出（关 LCD 偏压/背光）
+* @note   在 PVD 欠压中断里调用，后端实现必须不依赖线程/阻塞接口。
+*         后端未实现时为空操作。
+*/
+void display_power_off(void);
+
+/**
+* @brief  供电恢复后恢复显示输出（重写显存并重新打开 LCD 偏压/背光）
+* @note   在 PVD 恢复中断里调用，后端实现必须不依赖线程/阻塞接口。
+*         后端未实现时为空操作。
+*/
+void display_power_on(void);
+
+/**
+* @brief  显示周期服务（非阻塞延时开屏等）
+* @note   由菜单线程周期调用（10 ms）；后端未实现时为空操作。
+*/
+void display_service(void);
 
 /**
 * @brief  通用上板自检图：按后端 digit_count 显示 1..N，点亮全部图标、MPa 单位和半量程刻度

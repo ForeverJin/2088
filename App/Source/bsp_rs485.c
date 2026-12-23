@@ -179,6 +179,38 @@ bool bsp_rs485_set_baud(uint32_t baudrate)
 }
 
 /**
+* @brief  重新配置 UART2 校验位
+* @param  parity 0=NONE、1=EVEN、2=ODD
+* @retval true=成功
+* @note   关 UE 改 CR1 再开；两帧之间调用。
+*/
+bool bsp_rs485_set_parity(uint8_t parity)
+{
+    uint32_t hw_parity;
+
+    if (!s_uart_ready)
+    {
+        return false;
+    }
+
+    switch (parity)
+    {
+    case 1U: hw_parity = UART_PARITY_EVEN; break;
+    case 2U: hw_parity = UART_PARITY_ODD; break;
+    case 0U:
+    default:
+        hw_parity = UART_PARITY_NONE;
+        break;
+    }
+
+    std_uart_disable(DPS_RS485_UART);
+    std_uart_set_parity(DPS_RS485_UART, hw_parity);
+    std_uart_enable(DPS_RS485_UART);
+
+    return true;
+}
+
+/**
 * @brief  半双工发送一帧
 * @param  buf 数据
 * @param  len 字节数

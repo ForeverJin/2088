@@ -2,7 +2,7 @@
 /**
 * @file               param.c
 * @author             2088 Project
-* @brief              产品参数（P1、P2、P9～P15、P17）默认值与 Flash 持久化实现。
+* @brief              产品参数（文档三级菜单字段 + 零点 + 曲面模型）默认值与 Flash 持久化实现。
 *                     A/B 双槽轮换 + 递增序号 + CRC32，保证擦写过程中掉电仍能恢复到上一版参数。
 *
 **************************************************************************************************
@@ -32,15 +32,16 @@
 #include <rtthread.h>
 #include <string.h>
 #include "param.h"
+#include "sensor.h"                                     /* SENSOR_PRESSURE_MAX（默认量程） */
 
 /*-------------------------------------------defines--------------------------------------------*/
 #define PARAM_MAGIC                     (0x44505331UL)   /* "DPS1"：D-P-S + 布局版本1 */
-#define PARAM_VERSION                   (0x000AU)        /* 参数布局版本，字段/单位变化必须递增 */
+#define PARAM_VERSION                   (0x000BU)        /* 参数布局版本，字段/单位变化必须递增 */
 #define PARAM_SLOT_NONE                 (0x00000000UL)  /* 尚未从 Flash 加载到记录 */
 
 /*-----------------------------------------type define------------------------------------------*/
 /**
-* @brief  Flash 参数记录：16 B 头 + 128 B 数据，共 144 B（4 字节对齐）
+* @brief  Flash 参数记录：16 B 头 + 参数数据，共 192 B（4 字节对齐）
 * @note   CRC32 覆盖整条记录，计算时把 crc 字段本身按 0 处理。
 */
 typedef struct
@@ -64,18 +65,38 @@ typedef char param_record_word_check[(sizeof(param_record_t) % sizeof(uint32_t))
 */
 static const dps_param_t s_defaults =
 {
-    0,                                                  /* P1  压力单位：0=MPa */
-    2,                                                  /* P2  面板小数位：默认 2（PARAM_DECIMAL_DEFAULT） */
-    0,                                                  /* P9  显示选择：说明书未给出；0=压力 MPa */
-    0,                                                  /* P10 活塞直径：说明书未给出，待产品确认 */
-    0,                                                  /* P11 液压缸数量：说明书未给出，待产品确认 */
-    0,                                                  /* P12 加速比：说明书未给出，待产品确认 */
-    0,                                                  /* P13 平台自重：说明书未给出，待产品确认 */
-    0,                                                  /* P14 系统保留 */
-    0,                                                  /* P15 系统保留 */
-    0,                                                  /* P17 滤波积分时间：说明书未给出，待产品确认 */
+    /* 普通用户菜单 */
+    1,                                                  /* Adr 从站地址：1 */
+    PARAM_BAUD_DEFAULT_CODE,                            /* bot 波特率：9600 */
+    PARAM_PARITY_NONE,                                  /* Pty 无校验 */
+    PARAM_UNIT_MPA,                                     /* Unt 用户单位：MPa */
+    PARAM_DECIMAL_DEFAULT,                              /* dot 用户小数位：2 */
+    PARAM_SHO_PV,                                       /* SHO 显示 PV */
 
-    0,                                                  /* P98 零点（DIFF）：默认 0，标定后按需清零 */
+    /* 高级用户菜单 */
+    0,                                                  /* dAL 超量程报警关闭 */
+    0,                                                  /* oFS 显示偏移 0 kPa */
+    PARAM_COEFF_X10000_ONE,                             /* COE 1.0000 */
+    PARAM_FILTER_MID,                                   /* FIL 中 */
+    PARAM_ENDIAN_BIG,                                   /* LAg 大端 */
+
+    /* 生产调试菜单 */
+    0,                                                  /* dAt 生产编号 0 */
+    PARAM_UNIT_MPA,                                     /* 工厂单位 MPa */
+    PARAM_DECIMAL_DEFAULT,                              /* 工厂小数位 2 */
+    0,                                                  /* dPL 标定下限 0 kPa */
+    SENSOR_PRESSURE_MAX,                                /* dPH 标定上限 99990 kPa */
+    80,                                                 /* PGA 默认对应当前 AFE 总增益 13.3×5×1.2≈80 */
+    3,                                                  /* LIn 默认 3 点 */
+    { 0, SENSOR_PRESSURE_MAX / 2, SENSOR_PRESSURE_MAX, 0, 0 }, /* 标定点压力按量程均分 */
+    0,                                                  /* bSL 变送器量程下限 */
+    SENSOR_PRESSURE_MAX,                                /* bSH 变送器量程上限 */
+    0,                                                  /* ZrO 零满屏蔽关闭 */
+
+    /* 零点 / PV 清零 */
+    0,                                                  /* zero_offset */
+    0,                                                  /* zero_offset_backup */
+    0,                                                  /* zero_backup_valid */
 
     /* 多点/温度补偿曲面模型：阶数全 0 → 模型无效，设备呈“未标定”状态。 */
     0,                                                  /* cal_model_m */
@@ -418,7 +439,7 @@ static param_status_t param_save_locked(void)
 }
 
 /**
-* @brief  保存当前 RAM 参数（对应 P8=1 保存全部参数）
+* @brief  保存当前 RAM 参数（菜单 End=SAVE、485 写参数/动作共用）
 * @retval PARAM_OK / PARAM_ERR_FLASH / PARAM_ERR_VERIFY
 * @note   每次写入非活动槽；只有写入并回读成功才切换到新槽。
 *         菜单线程与 485 线程共用 s_record，落盘全程由互斥量串行化。

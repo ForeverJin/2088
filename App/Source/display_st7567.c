@@ -337,15 +337,19 @@ static const char *st7567_unit_text(display_unit_t unit)
     switch (unit)
     {
     case DISPLAY_UNIT_MPA:      return "MPa";
-    case DISPLAY_UNIT_T:        return "t";
-    case DISPLAY_UNIT_C:        return "C";
     case DISPLAY_UNIT_KPA:      return "kPa";
+    case DISPLAY_UNIT_PA:       return "Pa";
+    case DISPLAY_UNIT_BAR:      return "bar";
+    case DISPLAY_UNIT_MBAR:     return "mbar";
+    case DISPLAY_UNIT_PSI:      return "psi";
+    case DISPLAY_UNIT_MH2O:     return "mH2O";
+    case DISPLAY_UNIT_MMH2O:    return "mmH2O";
+    case DISPLAY_UNIT_KGF_CM2:  return "kgf/cm2";
+    case DISPLAY_UNIT_M:        return "m";
+    case DISPLAY_UNIT_MM:       return "mm";
+    case DISPLAY_UNIT_C:        return "C";
     case DISPLAY_UNIT_MA:       return "mA";
     case DISPLAY_UNIT_PERCENT:  return "%";
-    case DISPLAY_UNIT_KGF_CM2:  return "kgf/cm2";
-    case DISPLAY_UNIT_MMH2O:    return "mmH2O";
-    case DISPLAY_UNIT_PSI:      return "psi";
-    case DISPLAY_UNIT_BAR:      return "bar";
     case DISPLAY_UNIT_MMHG:     return "mmHg";
     case DISPLAY_UNIT_NONE:
     default:                    return "";
@@ -996,6 +1000,14 @@ static void st7567_draw_screen(u8g2_t *u8g2, const display_screen_t *screen)
         st7567_draw_hero(u8g2, screen, 21U);
         st7567_draw_dots(u8g2, screen->dots_total, screen->dots_done,
                          screen->dots_current, 45U);
+        st7567_draw_footer(u8g2, screen);
+        break;
+
+    case DISPLAY_SCREEN_PIN:
+    case DISPLAY_SCREEN_ITEM:
+    case DISPLAY_SCREEN_CHOICE:
+        st7567_small_center(u8g2, 12U, screen->prompt);
+        st7567_draw_hero(u8g2, screen, 21U);
         st7567_draw_footer(u8g2, screen);
         break;
 

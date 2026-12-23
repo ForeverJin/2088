@@ -9,7 +9,7 @@
 * 帧与寄存器约定见 app_modbus.h。寄存器表是草案 v0，正式协议文档到位后只改 s_regs[]。
 *
 * 线程模型：485 线程（优先级 21，栈 448 B）每 1~5 ms 轮询：
-*   1. modbus_sync_config()   —— P14/P15 变化时切换从站地址/波特率（应答发完之后）；
+*   1. modbus_sync_config()   —— Adr/bot/Pty 变化时切换从站地址/波特率/校验（应答发完之后）；
 *   2. modbus_step_calibration() —— 推进 app_cal 的设备自采 / 延迟拟合；
 *   3. 收到字节且最后一个字节后静默 ≥3.5 字符 → 取帧 → app_modbus_handle() → 发送。
 * 接收由 UART2 中断压环（bsp_rs485.c），ISR 不调用内核 API。
@@ -95,13 +95,13 @@ typedef enum
     MB_SRC_VERSION = 0,
     MB_SRC_STATUS,
     MB_SRC_PRESSURE,
-    MB_SRC_WEIGHT,
     MB_SRC_RAW_LO,
     MB_SRC_RAW_HI,
     MB_SRC_TEMP,
     MB_SRC_MODEL,
     MB_SRC_PARAM,                       /**< 参数工作副本字段（offset 为字段偏移） */
-    MB_SRC_ZERO_OFFSET,                 /**< P3 零点补偿：内部 kPa，协议 0.01 MPa */
+    MB_SRC_ZERO_OFFSET,                 /**< 零点补偿：内部 kPa，协议 0.01 MPa */
+    MB_SRC_PRESSURE_PARAM,              /**< 压力类参数（oFS/dPL/dPH/bSL/bSH）：kPa ↔ 0.01 MPa */
     MB_SRC_ACT_ZERO,                    /**< 动作：零点清零 */
     MB_SRC_ACT_FACTORY,                 /**< 动作：恢复出厂 */
     MB_SRC_CAL_M,
@@ -135,7 +135,7 @@ typedef struct
 #define MB_ACC_W                       (0x02U)
 #define MB_ACC_RW                      (MB_ACC_R | MB_ACC_W)
 #define MB_F_SAVE                      (0x01U)   /* 写后 param_save() */
-#define MB_F_SERIAL                    (0x02U)   /* 影响 P14/P15 */
+#define MB_F_SERIAL                    (0x02U)   /* 影响 Adr/bot/Pty */
 
 /*-------------------------------------------variables------------------------------------------*/
 /**
@@ -149,24 +149,34 @@ static const mb_reg_t s_regs[] =
     { 0x0000U, MB_ACC_R,  MB_SRC_VERSION,          0U, 0, 0, 0U },
     { 0x0001U, MB_ACC_R,  MB_SRC_STATUS,           0U, 0, 0, 0U },
     { 0x0002U, MB_ACC_R,  MB_SRC_PRESSURE,         0U, 0, 0, 0U },
-    { 0x0003U, MB_ACC_R,  MB_SRC_WEIGHT,           0U, 0, 0, 0U },
     { 0x0004U, MB_ACC_R,  MB_SRC_RAW_LO,           0U, 0, 0, 0U },
     { 0x0005U, MB_ACC_R,  MB_SRC_RAW_HI,           0U, 0, 0, 0U },
     { 0x0006U, MB_ACC_R,  MB_SRC_TEMP,             0U, 0, 0, 0U },
     { 0x0007U, MB_ACC_R,  MB_SRC_MODEL,            0U, 0, 0, 0U },
 
-    /* 参数（P1/P2、P9~P15、P17、P98 零点）：写后立即落盘 */
-    { 0x0010U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, display_mode),          0,    1,    MB_F_SAVE },
-    { 0x0011U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, cylinder_diameter_mm), 0,    999,  MB_F_SAVE },
-    { 0x0012U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, cylinder_count),       0,    99,   MB_F_SAVE },
-    { 0x0013U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, elevator_accel_ratio), 0,    2000, MB_F_SAVE },
-    { 0x0014U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, platform_weight),      0,    9999, MB_F_SAVE },
-    { 0x0015U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, reserved_p14),         1,    247,  MB_F_SAVE | MB_F_SERIAL },
-    { 0x0016U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, reserved_p15),         0,    3,    MB_F_SAVE | MB_F_SERIAL },
-    { 0x0018U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, filter_time),          0,    999,  MB_F_SAVE },
+    /* 参数（文档菜单项）：写后立即落盘 */
+    { 0x0015U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, slave_addr),         1,    247,  MB_F_SAVE | MB_F_SERIAL },
+    { 0x0016U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, baud_code),          0,    7,    MB_F_SAVE | MB_F_SERIAL },
+    { 0x0017U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, parity),             0,    2,    MB_F_SAVE | MB_F_SERIAL },
+    { 0x0018U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, filter_level),       0,    2,    MB_F_SAVE },
     { 0x0019U, MB_ACC_RW, MB_SRC_ZERO_OFFSET,  0U, -9999, 9999, MB_F_SAVE },
-    { 0x001AU, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, pressure_unit),        0,    (int32_t)(PARAM_UNIT_COUNT - 1U), MB_F_SAVE },
-    { 0x001BU, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, decimal_point),         0,    PARAM_DECIMAL_MAX, MB_F_SAVE },
+    { 0x001AU, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, user_unit),          0,    (int32_t)(PARAM_UNIT_COUNT - 1U), MB_F_SAVE },
+    { 0x001BU, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, user_dot),           0,    PARAM_DECIMAL_MAX, MB_F_SAVE },
+    { 0x001CU, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, display_sho),        0,    2,    MB_F_SAVE },
+    { 0x001DU, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, alarm_enable),       0,    1,    MB_F_SAVE },
+    { 0x001EU, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, coeff_x10000),       1,    19999, MB_F_SAVE },
+    { 0x001FU, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, endianness),         0,    1,    MB_F_SAVE },
+
+    { 0x0030U, MB_ACC_RW, MB_SRC_PRESSURE_PARAM, (uint16_t)offsetof(dps_param_t, offset),        -9999, 9999, MB_F_SAVE },
+    { 0x0031U, MB_ACC_RW, MB_SRC_PRESSURE_PARAM, (uint16_t)offsetof(dps_param_t, range_low),     -9999, 9999, MB_F_SAVE },
+    { 0x0032U, MB_ACC_RW, MB_SRC_PRESSURE_PARAM, (uint16_t)offsetof(dps_param_t, range_high),    -9999, 9999, MB_F_SAVE },
+    { 0x0033U, MB_ACC_RW, MB_SRC_PRESSURE_PARAM, (uint16_t)offsetof(dps_param_t, range_out_low), -9999, 9999, MB_F_SAVE },
+    { 0x0034U, MB_ACC_RW, MB_SRC_PRESSURE_PARAM, (uint16_t)offsetof(dps_param_t, range_out_high),-9999, 9999, MB_F_SAVE },
+    { 0x0035U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, pga),                1,    128,  MB_F_SAVE },
+    { 0x0036U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, cal_point_count),    2,    5,    MB_F_SAVE },
+    { 0x0037U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, zero_suppress),      0,    100,  MB_F_SAVE },
+    { 0x0038U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, factory_unit),       0,    10,   MB_F_SAVE },
+    { 0x0039U, MB_ACC_RW, MB_SRC_PARAM, (uint16_t)offsetof(dps_param_t, factory_dot),        0,    4,    MB_F_SAVE },
 
     /* 动作命令 */
     { 0x0020U, MB_ACC_W,  MB_SRC_ACT_ZERO,         0U, 0, 0, 0U },
@@ -187,7 +197,10 @@ static const mb_reg_t s_regs[] =
 
 #define MODBUS_REG_COUNT               ((uint16_t)(sizeof(s_regs) / sizeof(s_regs[0])))
 
-static const uint32_t s_baud_table[] = { 9600U, 19200U, 38400U, 115200U };
+static const uint32_t s_baud_table[PARAM_BAUD_COUNT] =
+{
+    1200U, 2400U, 4800U, 9600U, 19200U, 38400U, 57600U, 115200U
+};
 
 static struct rt_thread s_modbus_thread;
 static rt_uint8_t       s_modbus_stack[MODBUS_THREAD_STACK_SIZE];
@@ -196,6 +209,7 @@ static uint8_t          s_resp[APP_MODBUS_MAX_RESPONSE];
 
 static uint8_t  s_slave_addr = 0U;                      /* 0 = 未同步，init 时强制同步一次 */
 static uint32_t s_baud = 0U;
+static uint8_t  s_parity = 0xFFU;                       /* 0xFF = 未同步 */
 static uint8_t  s_gap_ticks = 5U;
 
 /* 485 标定前端状态 */
@@ -402,9 +416,6 @@ static uint16_t modbus_read_value(uint16_t addr)
         app_measure_snapshot(&measure);
         return (uint16_t)modbus_kpa_to_centi_mpa(measure.pressure);
 
-    case MB_SRC_WEIGHT:
-        return (uint16_t)app_measure_last_weight();
-
     case MB_SRC_RAW_LO:
         app_measure_snapshot(&measure);
         return (uint16_t)((uint32_t)measure.raw & 0xFFFFU);
@@ -424,6 +435,9 @@ static uint16_t modbus_read_value(uint16_t addr)
 
     case MB_SRC_ZERO_OFFSET:
         return (uint16_t)modbus_kpa_to_centi_mpa(param->zero_offset);
+
+    case MB_SRC_PRESSURE_PARAM:
+        return (uint16_t)modbus_kpa_to_centi_mpa(*(const int32_t *)((const uint8_t *)param + reg->offset));
 
     case MB_SRC_CAL_M:
         return s_cal_m;
@@ -487,7 +501,14 @@ static bool modbus_value_ok(const mb_reg_t *reg, uint16_t value)
         return ((v >= MODBUS_CAL_ACT_TEMP) && (v <= MODBUS_CAL_ACT_COMMIT));
 
     case MB_SRC_PARAM:
+        if (reg->offset == (uint16_t)offsetof(dps_param_t, cal_point_count))
+        {
+            return ((v == 2) || (v == 3) || (v == 5));
+        }
+        return ((v >= reg->min_value) && (v <= reg->max_value));
+
     case MB_SRC_ZERO_OFFSET:
+    case MB_SRC_PRESSURE_PARAM:
     case MB_SRC_CAL_M:
     case MB_SRC_CAL_N:
     case MB_SRC_CAL_TI:
@@ -543,6 +564,8 @@ static uint8_t modbus_exec_action(const mb_reg_t *reg, uint16_t value)
         {
             return MODBUS_EXC_DEVICE_FAILURE;
         }
+        param_get()->zero_offset_backup = param_get()->zero_offset;
+        param_get()->zero_backup_valid = 1;
         param_get()->zero_offset = pressure;
         if (param_save() != PARAM_OK)
         {
@@ -690,6 +713,10 @@ static void modbus_store(const mb_reg_t *reg, uint16_t value)
         param_get()->zero_offset = modbus_centi_mpa_to_kpa(v);
         break;
 
+    case MB_SRC_PRESSURE_PARAM:
+        *(int32_t *)((uint8_t *)param_get() + reg->offset) = modbus_centi_mpa_to_kpa(v);
+        break;
+
     case MB_SRC_CAL_M:
         s_cal_m = (uint8_t)v;
         break;
@@ -724,6 +751,15 @@ static bool modbus_is_action(const mb_reg_t *reg)
 }
 
 /**
+* @brief  测量输出类寄存器（LAg 字节序只作用于这些值）
+*/
+static bool modbus_is_measure_source(uint8_t source)
+{
+    return ((source == MB_SRC_PRESSURE) || (source == MB_SRC_RAW_LO) ||
+            (source == MB_SRC_RAW_HI) || (source == MB_SRC_TEMP));
+}
+
+/**
 * @brief  读保持/输入寄存器（FC03/FC04）
 * @param  req 请求帧
 * @param  fc  功能码
@@ -735,6 +771,7 @@ static uint16_t modbus_read_regs(const uint8_t *req, uint8_t fc, uint8_t *resp)
     uint16_t start = (uint16_t)(((uint16_t)req[2] << 8) | req[3]);
     uint16_t qty = (uint16_t)(((uint16_t)req[4] << 8) | req[5]);
     uint16_t i;
+    bool little = (param_get()->endianness == PARAM_ENDIAN_LITTLE);
 
     if ((qty == 0U) || (qty > APP_MODBUS_MAX_READ_REGS))
     {
@@ -746,7 +783,14 @@ static uint16_t modbus_read_regs(const uint8_t *req, uint8_t fc, uint8_t *resp)
     resp[2] = (uint8_t)(qty * 2U);
     for (i = 0U; i < qty; i++)
     {
-        uint16_t value = modbus_read_value((uint16_t)(start + i));
+        uint16_t addr = (uint16_t)(start + i);
+        const mb_reg_t *reg = modbus_find(addr);
+        uint16_t value = modbus_read_value(addr);
+
+        if (little && (reg != RT_NULL) && modbus_is_measure_source(reg->source))
+        {
+            value = (uint16_t)((value >> 8U) | (value << 8U));
+        }
 
         resp[3U + (i * 2U)] = (uint8_t)(value >> 8U);
         resp[4U + (i * 2U)] = (uint8_t)(value & 0xFFU);
@@ -1045,24 +1089,27 @@ static void modbus_step_calibration(void)
 }
 
 /**
-* @brief  按 P14/P15 同步从站地址与波特率
+* @brief  按 Adr/bot/Pty 同步从站地址、波特率与校验
 * @retval 无
-* @note   写 P14/P15 的应答发完之后才执行（循环开头调用），避免应答用新波特率发出。
+* @note   写 Adr/bot/Pty 的应答发完之后才执行（循环开头调用），避免应答用新配置发出。
 */
 static void modbus_sync_config(void)
 {
     const dps_param_t *param = param_get();
     uint8_t addr;
     uint8_t code;
+    uint8_t parity;
     uint32_t baud;
+    uint32_t char_bits;
 
-    addr = ((param->reserved_p14 >= 1) && (param->reserved_p14 <= 247))
-               ? (uint8_t)param->reserved_p14 : 1U;
-    code = ((param->reserved_p15 >= 0) && (param->reserved_p15 < 4))
-               ? (uint8_t)param->reserved_p15 : 0U;
+    addr = ((param->slave_addr >= 1) && (param->slave_addr <= 247))
+               ? (uint8_t)param->slave_addr : 1U;
+    code = ((param->baud_code >= 0) && (param->baud_code < (int32_t)PARAM_BAUD_COUNT))
+               ? (uint8_t)param->baud_code : PARAM_BAUD_DEFAULT_CODE;
+    parity = ((param->parity >= 0) && (param->parity <= 2)) ? (uint8_t)param->parity : 0U;
     baud = s_baud_table[code];
 
-    if ((addr == s_slave_addr) && (baud == s_baud))
+    if ((addr == s_slave_addr) && (baud == s_baud) && (parity == s_parity))
     {
         return;
     }
@@ -1071,17 +1118,25 @@ static void modbus_sync_config(void)
     {
         (void)bsp_rs485_set_baud(baud);
     }
+    if (parity != s_parity)
+    {
+        (void)bsp_rs485_set_parity(parity);
+    }
 
     s_slave_addr = addr;
     s_baud = baud;
-    s_gap_ticks = (uint32_t)((38500U + baud - 1U) / baud);   /* 3.5 字符，ms 向上取整 */
+    s_parity = parity;
+
+    char_bits = (parity == 0U) ? 10U : 11U;
+    s_gap_ticks = (uint8_t)((3500U * char_bits + baud - 1U) / baud);   /* 3.5 字符，ms 向上取整 */
     if (s_gap_ticks == 0U)
     {
         s_gap_ticks = 1U;
     }
 
-    rt_kprintf("rs485: modbus slave addr=%u baud=%u 8N1\r\n",
-               (unsigned int)s_slave_addr, (unsigned int)s_baud);
+    rt_kprintf("rs485: modbus slave addr=%u baud=%u %s\r\n",
+               (unsigned int)s_slave_addr, (unsigned int)s_baud,
+               (parity == 0U) ? "8N1" : ((parity == 1U) ? "8E1" : "8O1"));
 }
 
 /**
@@ -1209,9 +1264,9 @@ void app_modbus_selftest(void)
 {
     static const uint8_t read_version[] = { 0x01, 0x03, 0x00, 0x00, 0x00, 0x01 };
     static const uint8_t read_unmapped[] = { 0x01, 0x03, 0x0E, 0x00, 0x00, 0x01 };
-    static const uint8_t write_bad_value[] = { 0x01, 0x06, 0x00, 0x10, 0x00, 0x02 };
-    static const uint8_t write_broadcast[] = { 0x00, 0x06, 0x00, 0x10, 0x00, 0x02 };
-    static const uint8_t write_multi_partial[] = { 0x01, 0x10, 0x00, 0x10, 0x00, 0x02, 0x04,
+    static const uint8_t write_bad_value[] = { 0x01, 0x06, 0x00, 0x1B, 0x00, 0x05 };
+    static const uint8_t write_broadcast[] = { 0x00, 0x06, 0x00, 0x1B, 0x00, 0x05 };
+    static const uint8_t write_multi_partial[] = { 0x01, 0x10, 0x00, 0x1A, 0x00, 0x02, 0x04,
                                                    0x00, 0x01, 0x07, 0xD0 };
     static const uint8_t cal_begin_args[] = { 0x01, 0x06, 0x02, 0x01, 0x00, 0x03 };
     static const uint8_t cal_begin_n[] = { 0x01, 0x06, 0x02, 0x02, 0x00, 0x02 };
@@ -1223,7 +1278,7 @@ void app_modbus_selftest(void)
     uint16_t len;
     uint16_t resp_len;
     const dps_param_t *param = param_get();
-    int32_t p9_before = param->display_mode;
+    int32_t p9_before = param->user_dot;
     bool pass = true;
 
     s_slave_addr = 1U;
@@ -1245,11 +1300,11 @@ void app_modbus_selftest(void)
         pass = false;
     }
 
-    /* 3. 越界写（P9 范围 0~1，写 2）→ 异常 03，参数不变 */
+    /* 3. 越界写（user_dot 范围 0~4，写 5）→ 异常 03，参数不变 */
     len = modbus_selftest_build(frame, write_bad_value, sizeof(write_bad_value));
     resp_len = app_modbus_handle(frame, len, resp);
     if ((resp_len != 5U) || (resp[1] != 0x86U) || (resp[2] != MODBUS_EXC_ILLEGAL_VALUE) ||
-        (param_get()->display_mode != p9_before))
+        (param_get()->user_dot != p9_before))
     {
         pass = false;
     }
@@ -1257,7 +1312,7 @@ void app_modbus_selftest(void)
     /* 4. 广播非法写 → 不应答、参数不变 */
     len = modbus_selftest_build(frame, write_broadcast, sizeof(write_broadcast));
     if ((app_modbus_handle(frame, len, resp) != 0U) ||
-        (param_get()->display_mode != p9_before))
+        (param_get()->user_dot != p9_before))
     {
         pass = false;
     }
@@ -1266,7 +1321,7 @@ void app_modbus_selftest(void)
     len = modbus_selftest_build(frame, write_multi_partial, sizeof(write_multi_partial));
     resp_len = app_modbus_handle(frame, len, resp);
     if ((resp_len != 5U) || (resp[1] != 0x90U) || (resp[2] != MODBUS_EXC_ILLEGAL_VALUE) ||
-        (param_get()->display_mode != p9_before))
+        (param_get()->user_dot != p9_before))
     {
         pass = false;
     }

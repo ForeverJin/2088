@@ -238,7 +238,7 @@ extern "C" {
  *   低电平 = 接收（驱动器关闭、接收器使能）。
  * 发送完成后必须立即拉低，否则总线一直被占用；半双工本来也不能边发边收。
  * 驱动在 bsp_rs485.c（UART2 + 环形缓冲 + 半双工发送），协议在 app_modbus.c
- * （Modbus RTU 从站，寄存器表为草案 v0）；从站地址/波特率复用 P14/P15。 */
+ * （Modbus RTU 从站，寄存器表为草案 v0）；从站地址/波特率/校验复用 Adr/bot/Pty。 */
 #define DPS_RS485_DE_PORT               GPIOA
 #define DPS_RS485_DE_PIN                GPIO_PIN_8          /* PA8 / RS485_CTRL_DE_RE */
 #define DPS_RS485_UART                 UART2

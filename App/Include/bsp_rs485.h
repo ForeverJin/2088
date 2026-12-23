@@ -36,14 +36,14 @@ extern "C" {
 
 /*-------------------------------------------defines--------------------------------------------*/
 #define BSP_RS485_RX_RING_SIZE          (64U)       /* 接收环形缓冲，必须是 2 的幂 */
-#define BSP_RS485_DEFAULT_BAUD          (9600U)     /* 上电默认波特率，参数加载后按 P15 覆盖 */
+#define BSP_RS485_DEFAULT_BAUD          (9600U)     /* 上电默认波特率，参数加载后按 bot 覆盖 */
 #define BSP_RS485_TX_TIMEOUT_MS         (5U)        /* TXE/TC 等待上限，正常远小于它 */
 
 /*-------------------------------------------functions------------------------------------------*/
 /**
 * @brief  初始化 RS485：方向脚 PA8（默认接收）、PA9/PA10 复用、UART2 9600-8N1、NVIC
 * @retval 无
-* @note   只配置硬件；从站地址/波特率在 app_modbus_init() 里按 P14/P15 应用。
+* @note   只配置硬件；从站地址/波特率/校验在 app_modbus_init() 里按 Adr/bot/Pty 应用。
 */
 void bsp_rs485_init(void);
 
@@ -61,6 +61,14 @@ void bsp_rs485_set_tx(bool tx);
 * @note   在 UE=0 期间写 BRR，避免改分频时丢字节；只在两帧之间调用。
 */
 bool bsp_rs485_set_baud(uint32_t baudrate);
+
+/**
+* @brief  重新配置 UART2 校验位
+* @param  parity 0=NONE、1=EVEN、2=ODD（8 数据位、1 停止位不变）
+* @retval true=设置成功
+* @note   在 UE=0 期间写 CR1，只在两帧之间调用。
+*/
+bool bsp_rs485_set_parity(uint8_t parity);
 
 /**
 * @brief  半双工发送一帧

@@ -645,4 +645,83 @@ jhm1400_status_t jhm1400_read_raw(int32_t *raw, uint32_t timeout_ms)
     return JHM1400_OK;
 }
 
+/**
+* @brief  设置输入放大倍数（文档 PGA，1~128）
+* @param  pga        目标总增益
+* @param  timeout_ms 等待 ready 的超时（ms）
+* @retval JHM1400_OK / JHM1400_ERR_TIMEOUT / JHM1400_ERR_COMM
+* @note   枚举 4×4×8=128 种 GAIN1/2/3 组合，取总增益最接近 pga 的一组写入 AFE_CFG1；
+*         保留 AFE_CFG1 的其它位（EXT_TEMP_EN/AMP_POLAR/VOFFSET_POLAR/VOFFSET）。
+*/
+jhm1400_status_t jhm1400_set_gain(uint8_t pga, uint32_t timeout_ms)
+{
+#if JHM1400_AFE_CFG_WRITE && !DPS_JHM1400_USE_CAL
+    static const int32_t g1_x10[4] = { 20, 50, 133, 400 };
+    static const int32_t g2_x10[4] = { 20, 30, 50, 70 };
+    static const int32_t g3_x10[8] = { 11, 12, 13, 14, 15, 16, 17, 18 };
+    int32_t target;
+    int32_t best_diff = 0x7FFFFFFF;
+    uint8_t best1 = 0U;
+    uint8_t best2 = 0U;
+    uint8_t best3 = 0U;
+    uint8_t i;
+    uint8_t j;
+    uint8_t k;
+    uint16_t cfg;
+    jhm1400_status_t st;
+
+    if (pga < 1U)
+    {
+        pga = 1U;
+    }
+    if (pga > 128U)
+    {
+        pga = 128U;
+    }
+    if (timeout_ms == 0U)
+    {
+        timeout_ms = JHM1400_INIT_TIMEOUT_MS;
+    }
+
+    target = (int32_t)pga * 1000;
+
+    for (i = 0U; i < 4U; i++)
+    {
+        for (j = 0U; j < 4U; j++)
+        {
+            for (k = 0U; k < 8U; k++)
+            {
+                int32_t prod = g1_x10[i] * g2_x10[j] * g3_x10[k];
+                int32_t diff = prod - target;
+
+                if (diff < 0)
+                {
+                    diff = -diff;
+                }
+                if (diff < best_diff)
+                {
+                    best_diff = diff;
+                    best1 = i;
+                    best2 = j;
+                    best3 = k;
+                }
+            }
+        }
+    }
+
+    cfg = (uint16_t)((JHM1400_AFE_CFG1 & ~0x7FU) |
+                     ((uint16_t)best3 << 4) | ((uint16_t)best2 << 2) | (uint16_t)best1);
+
+    (void)jhm1400_spi_write_cmd(JHM1400_CMD_SET_REG_AFE_CFG1, cfg);
+    rt_thread_mdelay(JHM1400_CMD_SETTLE_MS);
+    st = jhm1400_wait_ready(timeout_ms);
+
+    return st;
+#else
+    (void)pga;
+    (void)timeout_ms;
+    return JHM1400_OK;
+#endif
+}
+
 #endif /* DPS_SENSOR_JHM1400F */

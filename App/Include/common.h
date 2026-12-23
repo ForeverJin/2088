@@ -27,6 +27,7 @@ extern "C" {
 
 void system_clock_config(void);                                /* 系统时钟 RCH 48MHz */
 void iwdg_init(void);                                          /* 独立看门狗启动（约4.1s，启动后不可停） */
+void pvd_init(void);                                           /* PVD 电源监测：掉电消隐/恢复（PVD_IRQHandler） */
 
 #ifdef __cplusplus
 }

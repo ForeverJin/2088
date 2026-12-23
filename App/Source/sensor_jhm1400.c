@@ -6,7 +6,7 @@
 *
 *                     读取的数据形态（由 rtconfig.h 的 DPS_JHM1400_USE_CAL 选择）：
 *                       - 原始模式（默认）：0xAD 的 24 位补码电桥值，直接进入 sensor.c 的
-*                         曲面标定与 P98 零点一致；
+*                         曲面标定与 PV 清零零点一致；
 *                       - 校准模式：0xAC 的 20 位 %FS 电桥值左移 4 位作为原始码，使用芯片
 *                         OTP 中已经写好的校准参数，仍需在 JHM 板上重新执行 P97/P96 标定
 *                         （本工程的标定是针对具体传感器与 ADC 刻度做的）。
@@ -71,13 +71,38 @@ static int32_t sensor_jhm1400_read(int32_t *raw, uint32_t timeout_ms)
     return 0;
 }
 
+/**
+* @brief  运行期设置 PGA 增益
+* @param  pga 目标总增益 1~128
+* @retval 0=成功，-1=失败
+*/
+static int32_t sensor_jhm1400_set_gain(int32_t pga)
+{
+    if (pga < 1)
+    {
+        pga = 1;
+    }
+    if (pga > 128)
+    {
+        pga = 128;
+    }
+
+    if (jhm1400_set_gain((uint8_t)pga, JHM1400_INIT_TIMEOUT_MS) != JHM1400_OK)
+    {
+        return -1;
+    }
+
+    return 0;
+}
+
 /*-------------------------------------------functions------------------------------------------*/
 /** 内置 JHM1400F 后端操作表 */
 const sensor_ops_t sensor_jhm1400_ops =
 {
     "jhm1400f",
     sensor_jhm1400_init,
-    sensor_jhm1400_read
+    sensor_jhm1400_read,
+    sensor_jhm1400_set_gain
 };
 
 #endif /* DPS_SENSOR_JHM1400F */

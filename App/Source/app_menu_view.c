@@ -2,17 +2,12 @@
 /**
 * @file               app_menu_view.c
 * @author             2088 Project
-* @brief              参数菜单的页面模型（菜单逻辑与屏幕驱动之间的中间层）：
+* @brief              菜单页面模型（菜单逻辑与屏幕驱动之间的中间层）：
 *                     菜单状态 → display_screen_t → display_screen_show()。
 *
-*                     版面：正常测量、选号、数值编辑、枚举编辑、标定选点数、逐点采样、
-*                     温度点、提示框。本模块与屏无关：数值格式化、单位映射、小数位、进度
-*                     换算和提示文案只在这里做一次，两块屏的主值显示逻辑因此一致。
-*                     不出现任何具体屏的排版（段码位数、7 段前缀、图标映射都在后端里），
-*                     也不得出现 DPS_DISPLAY_* 条件编译或包含后端私有头文件。
-*
-*                     数值格式化为整数运算，不依赖 printf，避免菜单线程栈和代码体积膨胀。
-*                     所有字符串缓冲都是静态的：本模块只在菜单线程调用，单写者约定。
+*                     本模块与屏无关：数值格式化、单位映射、小数位、百分比/报警显示和
+*                     提示文案只在这里做一次，两块屏的主值显示逻辑因此一致。
+*                     不出现任何具体屏的排版，也不得出现 DPS_DISPLAY_* 条件编译。
 *
 **************************************************************************************************
 * @attention
@@ -30,6 +25,8 @@
 
 /*-------------------------------------------defines--------------------------------------------*/
 #define VIEW_TEXT_MAX                   (14U)
+#define VIEW_ALARM_BLINK_MS             (500U)
+#define VIEW_SHO_ALT_MS                 (3000U)
 
 /*-------------------------------------------variables------------------------------------------*/
 static char s_value[VIEW_TEXT_MAX];
@@ -38,12 +35,11 @@ static char s_max[VIEW_TEXT_MAX];
 static char s_meta[VIEW_TEXT_MAX];
 static char s_status[VIEW_TEXT_MAX];
 static char s_range[VIEW_TEXT_MAX];
-static char s_label[8];
 static char s_toast_code[8];
 
 /*-------------------------------------------functions------------------------------------------*/
 /**
-* @brief  初始化一屏默认值（不画任何可选元素）
+* @brief  初始化一屏默认值
 * @param  screen 输出
 * @retval 无
 */
@@ -53,13 +49,14 @@ static void view_set_defaults(display_screen_t *screen)
     screen->kind = DISPLAY_SCREEN_NORMAL;
     screen->unit = DISPLAY_UNIT_NONE;
     screen->progress = DISPLAY_PROGRESS_NONE;
+    screen->cursor_pos = DISPLAY_CURSOR_NONE;
 }
 
 /**
 * @brief  整数按小数位格式化（如 1250,2 → "12.50"）
 * @param  buf      输出缓冲（至少 VIEW_TEXT_MAX）
 * @param  value    数值
-* @param  decimals 小数位 0~2
+* @param  decimals 小数位 0~4
 * @retval 无
 */
 static void view_format_value(char *buf, int32_t value, uint8_t decimals)
@@ -69,6 +66,11 @@ static void view_format_value(char *buf, int32_t value, uint8_t decimals)
     uint8_t i;
     bool negative = (value < 0);
     uint32_t magnitude = negative ? (uint32_t)(-(int64_t)value) : (uint32_t)value;
+
+    if (decimals > PARAM_DECIMAL_MAX)
+    {
+        decimals = PARAM_DECIMAL_MAX;
+    }
 
     do
     {
@@ -99,14 +101,18 @@ static void view_format_value(char *buf, int32_t value, uint8_t decimals)
 }
 
 /**
-* @brief  格式化 P 编号（如 8 → "P08"，96 → "P96"）
+* @brief  5 位定宽数字（PIN 输入，前导 0 保留）
 */
-static void view_format_p_number(char *buf, uint8_t number)
+static void view_format_pin(char *buf, uint32_t value)
 {
-    buf[0] = 'P';
-    buf[1] = (char)('0' + (number / 10U));
-    buf[2] = (char)('0' + (number % 10U));
-    buf[3] = '\0';
+    uint8_t i;
+
+    for (i = 0U; i < 5U; i++)
+    {
+        buf[4U - i] = (char)('0' + (value % 10U));
+        value /= 10U;
+    }
+    buf[5] = '\0';
 }
 
 /**
@@ -242,7 +248,7 @@ static void view_format_error(char *buf, int8_t code)
 }
 
 /**
-* @brief  P1 单位代码 → 显示层单位
+* @brief  Unt 单位代码 → 显示层单位
 * @param  code PARAM_UNIT_*（越界回落到 MPa）
 * @retval display_unit_t
 */
@@ -250,9 +256,16 @@ static display_unit_t view_unit_from_code(int32_t code)
 {
     switch (code)
     {
-    case PARAM_UNIT_KPA:   return DISPLAY_UNIT_KPA;
-    case PARAM_UNIT_MMH2O: return DISPLAY_UNIT_MMH2O;
-    case PARAM_UNIT_PSI:   return DISPLAY_UNIT_PSI;
+    case PARAM_UNIT_KPA:    return DISPLAY_UNIT_KPA;
+    case PARAM_UNIT_PA:     return DISPLAY_UNIT_PA;
+    case PARAM_UNIT_BAR:    return DISPLAY_UNIT_BAR;
+    case PARAM_UNIT_MBAR:   return DISPLAY_UNIT_MBAR;
+    case PARAM_UNIT_PSI:    return DISPLAY_UNIT_PSI;
+    case PARAM_UNIT_MH2O:   return DISPLAY_UNIT_MH2O;
+    case PARAM_UNIT_MMH2O:  return DISPLAY_UNIT_MMH2O;
+    case PARAM_UNIT_KGF_CM2:return DISPLAY_UNIT_KGF_CM2;
+    case PARAM_UNIT_M:      return DISPLAY_UNIT_M;
+    case PARAM_UNIT_MM:     return DISPLAY_UNIT_MM;
 
     case PARAM_UNIT_MPA:
     default:
@@ -261,8 +274,50 @@ static display_unit_t view_unit_from_code(int32_t code)
 }
 
 /**
+* @brief  该单位在段码玻璃上是否有图标
+*/
+static bool view_unit_has_icon(display_unit_t unit)
+{
+    switch (unit)
+    {
+    case DISPLAY_UNIT_MPA:
+    case DISPLAY_UNIT_KPA:
+    case DISPLAY_UNIT_BAR:
+    case DISPLAY_UNIT_PSI:
+    case DISPLAY_UNIT_MMH2O:
+    case DISPLAY_UNIT_KGF_CM2:
+    case DISPLAY_UNIT_MMHG:
+    case DISPLAY_UNIT_C:
+    case DISPLAY_UNIT_MA:
+    case DISPLAY_UNIT_PERCENT:
+        return true;
+
+    default:
+        return false;
+    }
+}
+
+/**
+* @brief  没有玻璃图标的单位短代码（3 字符提示区显示）
+*/
+static const char *view_unit_short_code(display_unit_t unit)
+{
+    switch (unit)
+    {
+    case DISPLAY_UNIT_PA:   return "PA";
+    case DISPLAY_UNIT_MBAR: return "MB";
+    case DISPLAY_UNIT_MH2O: return "MH";
+    case DISPLAY_UNIT_M:    return "M";
+    case DISPLAY_UNIT_MM:   return "MM";
+
+    default:
+        return RT_NULL;
+    }
+}
+
+/**
 * @brief  压力单位代码 → 显示层单位（供菜单状态机使用）
-* @param  unit_code P1 的 PARAM_UNIT_* 代码（越界回落到 MPa）
+* @param  unit_code PARAM_UNIT_* 代码（越界回落到 MPa）
 * @retval display_unit_t
 */
 display_unit_t app_menu_view_unit_from_code(int32_t unit_code)
@@ -271,24 +326,7 @@ display_unit_t app_menu_view_unit_from_code(int32_t unit_code)
 }
 
 /**
-* @brief  命令项在选号页的页脚提示
-*/
-static const char *view_action_footer(uint8_t number)
-{
-    if (number == 8U)
-    {
-        return "SET=SAVE";
-    }
-    if (number == 98U)
-    {
-        return "SET=ZERO";
-    }
-
-    return "SET=CAL";
-}
-
-/**
-* @brief  正常测量页：大数字 + 单位 + 温度 + 刻度
+* @brief  正常测量页：主值 + 单位 + 温度 + 刻度；SHO/报警在这里体现
 */
 static void view_show_normal(display_screen_t *screen)
 {
@@ -296,15 +334,32 @@ static void view_show_normal(display_screen_t *screen)
     app_measure_t measure;
     int32_t t_01c = 0;
     bool temp_valid = sensor_get_temperature(&t_01c);
-    bool weight = (param->display_mode == 1);
     bool calibrated = sensor_calibration_valid(param);
+    display_unit_t unit;
+    bool show_percent = false;
+    rt_tick_t now = rt_tick_get();
 
     app_measure_snapshot(&measure);
 
+    unit = view_unit_from_code(param->user_unit);
     screen->kind = DISPLAY_SCREEN_NORMAL;
-    screen->status_left = weight ? "LOAD" : "PRESSURE";
-    screen->unit = weight ? DISPLAY_UNIT_T : view_unit_from_code(param->pressure_unit);
+    screen->status_left = "PRESSURE";
+    screen->unit = unit;
     screen->progress = 0U;
+
+    if (param->display_sho == PARAM_SHO_PERCENT)
+    {
+        show_percent = true;
+    }
+    else if (param->display_sho == PARAM_SHO_ALTERNATE)
+    {
+        show_percent = ((now / rt_tick_from_millisecond(VIEW_SHO_ALT_MS)) & 1U) != 0U;
+    }
+
+    if (show_percent)
+    {
+        screen->unit = DISPLAY_UNIT_PERCENT;
+    }
 
     if (!calibrated)
     {
@@ -318,9 +373,59 @@ static void view_show_normal(display_screen_t *screen)
     }
     else
     {
-        view_format_value(s_value, measure.value, measure.decimals);
-        screen->value = s_value;
-        screen->progress = (uint16_t)(((uint32_t)measure.pressure * 1000U) / SENSOR_PRESSURE_MAX);
+        if (show_percent)
+        {
+            view_format_value(s_value, measure.percent_permille, 1U);
+            screen->value = s_value;
+            screen->progress = (uint16_t)measure.percent_permille;
+        }
+        else
+        {
+            view_format_value(s_value, measure.value, measure.decimals);
+            screen->value = s_value;
+            if (param->range_out_high > param->range_out_low)
+            {
+                int64_t pct = ((int64_t)measure.pressure - param->range_out_low) * 1000;
+                pct /= (param->range_out_high - param->range_out_low);
+                if (pct < 0)
+                {
+                    pct = 0;
+                }
+                if (pct > 1000)
+                {
+                    pct = 1000;
+                }
+                screen->progress = (uint16_t)pct;
+            }
+            else
+            {
+                screen->progress = (uint16_t)(((uint32_t)(measure.pressure < 0 ? 0 : measure.pressure) *
+                                               1000U) / SENSOR_PRESSURE_MAX);
+            }
+        }
+
+        if (measure.alarm && (param->alarm_enable != 0))
+        {
+            screen->blink_hide = ((now / rt_tick_from_millisecond(VIEW_ALARM_BLINK_MS)) & 1U) != 0U;
+        }
+    }
+
+    /* 提示区：有图标的单位显示 SHO 模式；无图标的单位显示单位短代码 */
+    if (!show_percent && !view_unit_has_icon(unit))
+    {
+        screen->prompt = view_unit_short_code(unit);
+    }
+    else if (show_percent)
+    {
+        screen->prompt = "PCT";
+    }
+    else if (param->display_sho == PARAM_SHO_ALTERNATE)
+    {
+        screen->prompt = "AUT";
+    }
+    else
+    {
+        screen->prompt = "PV";
     }
 
     view_format_temperature(s_meta, temp_valid, t_01c);
@@ -328,98 +433,87 @@ static void view_show_normal(display_screen_t *screen)
 }
 
 /**
-* @brief  选号页：P 号大数字 + 参数名 + 当前值
+* @brief  PIN 输入页：5 位数字 + prompt + 光标位
 */
-static void view_show_select(const app_menu_view_info_t *info, display_screen_t *screen)
+static void view_show_pin(const app_menu_view_info_t *info, display_screen_t *screen)
 {
-    screen->kind = DISPLAY_SCREEN_SELECT;
-    screen->status_left = "MENU";
+    screen->kind = DISPLAY_SCREEN_PIN;
+    screen->prompt = (info->prompt != RT_NULL) ? info->prompt : "PIN";
+    view_format_pin(s_value, (uint32_t)info->value);
+    screen->value = s_value;
+    screen->cursor_pos = info->cursor_pos;
+    screen->blink_hide = info->blink_hide;
+}
 
-    view_format_p_number(s_label, info->number);
-    screen->label = s_label;
-    screen->sub_label = (info->name != RT_NULL) ? info->name : "UNDEFINED";
+/**
+* @brief  菜单项浏览页：prompt + 当前值
+*/
+static void view_show_item(const app_menu_view_info_t *info, display_screen_t *screen)
+{
+    screen->kind = DISPLAY_SCREEN_ITEM;
+    screen->prompt = info->prompt;
+    screen->unit = info->unit;
 
-    if (info->action_item)
+    if (info->text != RT_NULL)
     {
-        screen->footer_left = view_action_footer(info->number);
-        screen->footer_right = "HOLD=EXIT";
-        return;
-    }
-
-    if (info->name == RT_NULL)
-    {
-        screen->footer_left = "SET=----";
-        screen->footer_right = "HOLD=EXIT";
-        return;
-    }
-
-    if (info->enum_item)
-    {
-        screen->value = (info->value != 0) ? "LOAD" : "PRESS";
+        screen->value = info->text;
     }
     else
     {
         view_format_value(s_value, info->value, info->decimals);
         screen->value = s_value;
     }
-    screen->unit = info->unit;
-    if (info->number == 1U)
-    {
-        /* P1：选号页也跟着当前值点亮对应单位图标，方便确认已选单位 */
-        screen->unit = view_unit_from_code(info->value);
-    }
-    screen->footer_left = "SET=EDIT";
-    screen->footer_right = "HOLD=EXIT";
 }
 
 /**
-* @brief  编辑页：数值编辑或 0/1 枚举编辑
+* @brief  编辑页：数值/枚举，带光标位和闪烁
 */
 static void view_show_edit(const app_menu_view_info_t *info, display_screen_t *screen)
 {
-    view_format_p_number(s_status, info->number);
-    screen->status_left = "EDIT";
-    screen->status_right = s_status;
-    screen->label = info->name;
-    screen->footer_left = "SET=SAVE";
-    screen->footer_right = "HOLD=ESC";
-
-    screen->unit = info->unit;
-
-    if (info->number == 1U)
-    {
-        /* P1：编辑时同步点亮当前选中的单位图标，数值仍是 0~3 的代码 */
-        screen->unit = view_unit_from_code(info->value);
-    }
-
-    if (info->enum_item)
-    {
-        screen->kind = DISPLAY_SCREEN_ENUM;
-        screen->value = (info->value != 0) ? "LOAD" : "PRESS";
-        screen->option0 = "0 PRESS";
-        screen->option1 = "1 LOAD";
-        screen->option_active = (info->value != 0) ? 1U : 0U;
-        return;
-    }
-
     screen->kind = DISPLAY_SCREEN_EDIT;
-    view_format_value(s_value, info->value, info->decimals);
-    screen->value = s_value;
+    screen->prompt = info->prompt;
+    screen->unit = info->unit;
+    screen->cursor_pos = info->cursor_pos;
+    screen->blink_hide = info->blink_hide;
 
-    view_format_value(s_min, info->min_value, info->decimals);
-    view_format_value(s_max, info->max_value, info->decimals);
-    screen->meta_left = s_min;
-    screen->meta_right = s_max;
-
-    if (info->max_value > info->min_value)
+    if (info->text != RT_NULL)
     {
-        screen->progress = (uint16_t)(((int64_t)(info->value - info->min_value) * 1000) /
-                                      (info->max_value - info->min_value));
+        screen->value = info->text;
     }
     else
     {
-        screen->progress = 0U;
+        view_format_value(s_value, info->value, info->decimals);
+        screen->value = s_value;
     }
+
+    if (info->min_value != info->max_value)
+    {
+        view_format_value(s_min, info->min_value, info->decimals);
+        view_format_value(s_max, info->max_value, info->decimals);
+        screen->meta_left = s_min;
+        screen->meta_right = s_max;
+
+        if (info->max_value > info->min_value)
+        {
+            screen->progress = (uint16_t)(((int64_t)(info->value - info->min_value) * 1000) /
+                                          (info->max_value - info->min_value));
+        }
+        else
+        {
+            screen->progress = 0U;
+        }
+    }
+}
+
+/**
+* @brief  选择页：NO/YES/RESET、SAVE/NSAVE
+*/
+static void view_show_choice(const app_menu_view_info_t *info, display_screen_t *screen)
+{
+    screen->kind = DISPLAY_SCREEN_CHOICE;
+    screen->prompt = info->prompt;
+    screen->value = info->text;
+    screen->unit = DISPLAY_UNIT_NONE;
 }
 
 /**
@@ -428,9 +522,9 @@ static void view_show_edit(const app_menu_view_info_t *info, display_screen_t *s
 static void view_show_count(const app_menu_view_info_t *info, display_screen_t *screen)
 {
     screen->kind = DISPLAY_SCREEN_COUNT;
+    screen->prompt = (info->number == 97U) ? "Ft " : "tC ";
     screen->status_left = (info->number == 97U) ? "FIT CAL" : "T-COMP";
-    view_format_p_number(s_status, info->number);
-    screen->status_right = s_status;
+    screen->status_right = (info->number == 97U) ? "P97" : "P96";
     screen->label = info->name;
 
     view_format_value(s_value, info->value, 0U);
@@ -438,9 +532,6 @@ static void view_show_count(const app_menu_view_info_t *info, display_screen_t *
 
     view_format_range(s_range, info->min_value, info->max_value);
     screen->meta_left = s_range;
-
-    screen->footer_left = "SET=NEXT";
-    screen->footer_right = "HOLD=EXIT";
 }
 
 /**
@@ -449,6 +540,7 @@ static void view_show_count(const app_menu_view_info_t *info, display_screen_t *
 static void view_show_fit_point(const app_menu_view_info_t *info, display_screen_t *screen)
 {
     screen->kind = DISPLAY_SCREEN_POINT;
+    screen->prompt = "F ";
     screen->status_left = "FIT CAL";
     view_format_pair(s_status, info->index, info->total);
     screen->status_right = s_status;
@@ -461,11 +553,7 @@ static void view_show_fit_point(const app_menu_view_info_t *info, display_screen
     screen->dots_total = info->total;
     screen->dots_done = (uint8_t)(info->index - 1U);
     screen->dots_current = (uint8_t)(info->index - 1U);
-    /* 标定页输入仍是 0.01 MPa，满量程按 SENSOR_PRESSURE_MAX/10 计 */
     screen->progress = (uint16_t)(((uint32_t)info->value * 1000U) / (SENSOR_PRESSURE_MAX / 10));
-
-    screen->footer_left = info->waiting ? "SAMPLING..." : "SET=SAMPLE";
-    screen->footer_right = "HOLD=EXIT";
 }
 
 /**
@@ -474,6 +562,7 @@ static void view_show_fit_point(const app_menu_view_info_t *info, display_screen
 static void view_show_tcal_temp(const app_menu_view_info_t *info, display_screen_t *screen)
 {
     screen->kind = DISPLAY_SCREEN_TEMP;
+    screen->prompt = "tC ";
     screen->status_left = "T-COMP";
     view_format_temp_status(s_status, info->index, info->total);
     screen->status_right = s_status;
@@ -493,9 +582,6 @@ static void view_show_tcal_temp(const app_menu_view_info_t *info, display_screen
     screen->dots_total = info->total;
     screen->dots_done = (uint8_t)(info->index - 1U);
     screen->dots_current = (uint8_t)(info->index - 1U);
-
-    screen->footer_left = info->waiting ? "WAITING..." : "SET=CAPTURE";
-    screen->footer_right = "HOLD=EXIT";
 }
 
 /**
@@ -504,6 +590,7 @@ static void view_show_tcal_temp(const app_menu_view_info_t *info, display_screen
 static void view_show_tcal_point(const app_menu_view_info_t *info, display_screen_t *screen)
 {
     screen->kind = DISPLAY_SCREEN_POINT;
+    screen->prompt = "t ";
     screen->status_left = "T-COMP";
     view_format_tcal_status(s_status, info->index, info->point, info->point_total);
     screen->status_right = s_status;
@@ -520,31 +607,50 @@ static void view_show_tcal_point(const app_menu_view_info_t *info, display_scree
     {
         screen->progress = (uint16_t)(((uint32_t)info->filled * 1000U) / info->cells);
     }
-
-    screen->footer_left = info->waiting ? "SAMPLING..." : "SET=SAMPLE";
-    screen->footer_right = "HOLD=EXIT";
 }
 
 /**
-* @brief  操作结果提示：选号页 + 提示框
+* @brief  文档 AdL~AdH 校正点：压力值或 A/D 值
+*/
+static void view_show_cal_point(const app_menu_view_info_t *info, display_screen_t *screen)
+{
+    screen->kind = DISPLAY_SCREEN_POINT;
+    screen->prompt = info->prompt;
+    screen->unit = info->unit;
+    screen->cursor_pos = info->cursor_pos;
+    screen->blink_hide = info->blink_hide;
+
+    if (info->text != RT_NULL)
+    {
+        screen->value = info->text;
+    }
+    else
+    {
+        view_format_value(s_value, info->value, info->decimals);
+        screen->value = s_value;
+    }
+
+    screen->dots_total = info->total;
+    screen->dots_done = (info->index > 0U) ? (uint8_t)(info->index - 1U) : 0U;
+    screen->dots_current = screen->dots_done;
+}
+
+/**
+* @brief  操作结果提示
 */
 static void view_show_feedback(const app_menu_view_info_t *info, display_screen_t *screen)
 {
-    view_show_select(info, screen);
-
-    screen->toast = true;
-    screen->toast_ok = info->toast_ok;
+    screen->kind = DISPLAY_SCREEN_CHOICE;
+    screen->prompt = info->toast_ok ? "SAV" : "Err";
 
     if (info->toast_ok)
     {
-        screen->toast_title = "SAVED";
-        screen->toast_detail = RT_NULL;
+        screen->value = "SAVED";
     }
     else
     {
         view_format_error(s_toast_code, info->toast_code);
-        screen->toast_title = s_toast_code;
-        screen->toast_detail = info->toast_detail;
+        screen->value = s_toast_code;
     }
 }
 
@@ -571,12 +677,20 @@ void app_menu_view_show(const app_menu_view_info_t *info)
         view_show_normal(&screen);
         break;
 
-    case APP_MENU_VIEW_SELECT:
-        view_show_select(info, &screen);
+    case APP_MENU_VIEW_PIN:
+        view_show_pin(info, &screen);
+        break;
+
+    case APP_MENU_VIEW_ITEM:
+        view_show_item(info, &screen);
         break;
 
     case APP_MENU_VIEW_EDIT:
         view_show_edit(info, &screen);
+        break;
+
+    case APP_MENU_VIEW_CHOICE:
+        view_show_choice(info, &screen);
         break;
 
     case APP_MENU_VIEW_COUNT:
@@ -593,6 +707,10 @@ void app_menu_view_show(const app_menu_view_info_t *info)
 
     case APP_MENU_VIEW_TCAL_POINT:
         view_show_tcal_point(info, &screen);
+        break;
+
+    case APP_MENU_VIEW_CAL_POINT:
+        view_show_cal_point(info, &screen);
         break;
 
     case APP_MENU_VIEW_FEEDBACK:

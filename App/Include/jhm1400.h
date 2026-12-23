@@ -120,6 +120,17 @@ jhm1400_status_t jhm1400_init(uint32_t timeout_ms);
 */
 jhm1400_status_t jhm1400_read_raw(int32_t *raw, uint32_t timeout_ms);
 
+/**
+* @brief  设置输入放大倍数（文档 PGA，1~128）
+* @param  pga        目标总增益（1~128），取最接近的 GAIN1×GAIN2×GAIN3 组合
+* @param  timeout_ms 写寄存器后等待 ready 的超时（ms）
+* @retval JHM1400_OK / JHM1400_ERR_TIMEOUT / JHM1400_ERR_COMM
+* @note   仅在原始模式且允许写 AFE 配置（JHM1400_AFE_CFG_WRITE）时生效；
+*         校准模式（DPS_JHM1400_USE_CAL=1）不改 AFE，直接返回 JHM1400_OK。
+*         只能在测量线程调用（与 sensor_read 同一读者）。
+*/
+jhm1400_status_t jhm1400_set_gain(uint8_t pga, uint32_t timeout_ms);
+
 #ifdef __cplusplus
 }
 #endif

@@ -17,6 +17,40 @@
 #include "common.h"
 
 /*-------------------------------------------functions------------------------------------------*/
+/* PVD 掉电检测参数（3.3V 供电）： */
+#define PVD_FALL_LEVEL                  PMU_PVD_LEVEL_7     /* 下降阈值 3.00 V（上升 3.09 V） */
+#define PVD_FILTER_TICKS                PVD_FILTER_TIME_1024CLK /* SYSCLK 48 MHz 下约 21 µs 滤毛刺 */
+
+/**
+* @brief  电源监测 PVD 初始化（掉电消隐用）
+* @retval 无
+* @note   选中下降+上升两个跳变沿：VDD 跌破 3.0 V 产生中断让显示层关 LCD 偏压/背光，
+*         回升到 3.09 V 再产生中断恢复显示。必须开 PMU 时钟（APB1）。
+*         中断处理见 interrupts.c 的 PVD_IRQHandler。
+*/
+void pvd_init(void)
+{
+    std_pvd_init_t pvd;
+
+    std_rcc_apb1_clk_enable(RCC_PERIPH_CLK_PMU);
+
+    std_pmu_struct_init(&pvd);
+    pvd.action = PMU_PVD_ACTION_INTERRUPT;
+    pvd.level = PVD_FALL_LEVEL;
+    pvd.alarm_type = PMU_PVD_FALLING | PMU_PVD_RISING;
+    pvd.filter_clock = PVD_FILTER_CLK_SYSCLK;
+    pvd.filter_enable = PVD_FILTER_TIME_ENABLE;
+    pvd.filter_time = PVD_FILTER_TICKS;
+    std_pmu_pvd_init(&pvd);
+
+    std_pmu_pvd_enable();
+    std_pmu_clear_pvd_interrupt_flag();
+    std_pmu_pvd_interrupt_enable();
+
+    NVIC_SetPriority(PVD_IRQn, NVIC_PRIO_0);
+    NVIC_ClearPendingIRQ(PVD_IRQn);
+    NVIC_EnableIRQ(PVD_IRQn);
+}
 
 /**
 * @brief  系统时钟配置

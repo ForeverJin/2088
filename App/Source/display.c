@@ -248,6 +248,42 @@ void display_set_backlight(bool on)
 }
 
 /**
+* @brief  掉电紧急关闭显示输出
+* @retval 无
+*/
+void display_power_off(void)
+{
+    if ((s_display_ops != RT_NULL) && (s_display_ops->power_off != RT_NULL))
+    {
+        s_display_ops->power_off();
+    }
+}
+
+/**
+* @brief  供电恢复后恢复显示输出
+* @retval 无
+*/
+void display_power_on(void)
+{
+    if ((s_display_ops != RT_NULL) && (s_display_ops->power_on != RT_NULL))
+    {
+        s_display_ops->power_on();
+    }
+}
+
+/**
+* @brief  显示周期服务
+* @retval 无
+*/
+void display_service(void)
+{
+    if ((s_display_ops != RT_NULL) && (s_display_ops->service != RT_NULL))
+    {
+        s_display_ops->service();
+    }
+}
+
+/**
 * @brief  显示一屏完整界面（菜单/测量）
 * @param  screen 界面内容
 * @retval 无

@@ -23,8 +23,8 @@
 **************************************************************************************************
 * @attention
 * 压力统一使用 kPa 整数（显示、Flash、换算一致；1 kPa = 0.001 MPa）。
-* 面板显示单位/小数位由 P1/P2 在 app_measure 层换算，标定页仍按 MPa 输入。
-* 标定模型存放在 dps_param_t 末尾（cal_model_* / cal_p_* / cal_t_* / cal_c[][]），随 P8/自动保存一起落盘。
+* 面板显示单位/小数位由 Unt/dot 在 app_measure 层换算，标定页仍按 MPa 输入。
+* 标定模型存放在 dps_param_t 末尾（cal_model_* / cal_p_* / cal_t_* / cal_c[][]），随菜单 End=SAVE 一起落盘。
 * 模型有效性由 sensor_cal_model_is_valid() 判定，默认全 0 自然判为无效，此时 normal 显示 "----"。
 *
 **************************************************************************************************
@@ -70,6 +70,7 @@ typedef struct
     const char *name;                                       /**< 后端名称，用于启动日志 */
     int32_t (*init)(void);                                  /**< 初始化芯片，0=成功 */
     int32_t (*read_raw)(int32_t *raw, uint32_t timeout_ms); /**< 读一次原始值，0=成功 */
+    int32_t (*set_gain)(int32_t pga);                       /**< 运行期设增益（可为 NULL），0=成功 */
 } sensor_ops_t;
 
 /**
@@ -78,7 +79,7 @@ typedef struct
 typedef struct
 {
     int32_t raw;                                            /**< 原始值（JHM1400F：原始模式 24 位补码 / 校准模式 20 位 %FS 左移 4 位） */
-    int32_t pressure;                                       /**< 压力，kPa（已减 P98 零点）；未标定时为 0 */
+    int32_t pressure;                                       /**< 压力，kPa（已减 PV 清零零点）；未标定时为 0 */
     bool    calibrated;                                     /**< 标定有效且已换算 */
     bool    saturated;                                      /**< 超出标定范围（压力/温度）已外推或限幅；或温补模型因温度失效降级 */
 } sensor_value_t;
@@ -148,11 +149,11 @@ sensor_status_t sensor_get_last_raw(int32_t *raw);
 sensor_status_t sensor_get_last_raw_with_tick(int32_t *raw, rt_tick_t *tick);
 
 /**
-* @brief  取最近一次换算压力（未减 P98 零点）
+* @brief  取最近一次换算压力（未减 PV 清零零点）
 * @param  pressure 输出：压力，kPa
 * @retval SENSOR_OK / SENSOR_ERR_PARAM / SENSOR_ERR_NO_SAMPLE（未标定、未采样或过期）
 * @note   与 sensor_get_last_raw() 同一份样本、同一个 SENSOR_RAW_STALE_MS 窗口；
-*         给 P98 零点清零（面板 / 485）用，口径为“当前压力，不再减旧零点”。
+*         给 PV 清零（面板 / 485）用，口径为“当前压力，不再减旧零点”。
 *         关中断快照，可在任意线程调用，不访问总线、不跑浮点换算。
 */
 sensor_status_t sensor_get_last_pressure(int32_t *pressure);

@@ -2,64 +2,17 @@
 /**
 * @file               app_menu.c
 * @author             2088 Project
-* @brief              参数设置菜单实现（3 键：SET/UP/DOWN，按键消抖/短长按/连发加速）。
-*                     参数编号沿用说明书：P1（压力单位）、P2（小数位）、P3（手动补偿）、P9～P15、P17
-*                     （P4～P7、P16、P18 已删除）。
+* @brief              参数设置菜单（3 键，按《BS-9Y 按键调试说明书》实现）：
+*                     M=SET（功能/确认），S=UP（加/上移），Z=DOWN（移位/减/下移）。
+*                     测量态短按 S/Z 切换显示模式，长按 M 5 s 进 PV 清零，短按 M 进 PIN；
+*                     PIN 00001/00016/00066 分别进入普通/高级/生产菜单；各级末项 End 选择
+*                     SAVE/NSAVE；60 s 无操作自动退出（不保存）。
+*
+*                     菜单整体在工作副本 s_work 上编辑，只有 End=SAVE 才写回全局参数并落盘；
+*                     NSAVE/超时丢弃。P96 温度补偿和 P97 多点拟合保留为生产菜单的独立项。
+*
 *                     菜单状态与操作结果经页面模型（app_menu_view.c → display_screen_show()）
-*                     显示到当前编译选择的屏（rtconfig.h 的 DPS_DISPLAY_PANEL），菜单逻辑
-*                     不随屏变化；同时保留 RTT 日志（前缀 menu:）便于调试。
-*
-**************************************************************************************************
-* @attention
-* 交互状态机（密码页 + 参数设置页 + 标定页），按键为 SET/UP/DOWN 三个：
-*   NORMAL   --短按SET--> SELECT(密码页, P01)
-*   SELECT   --UP/DOWN--> 选择 P01…P99（连续编号；未定义的编号可选中但不执行动作）
-*   SELECT   --短按SET--> EDIT（参数页）/ P8 保存 / P98 零点 /
-*                         P97 拟合标定 / P96 温度补偿标定
-*   SELECT   --长按SET 或 30s 超时--> NORMAL
-*   EDIT     --UP/DOWN--> 直接调值（短按 ±1，按住 0.5 s 后连发并加速，越界夹紧）
-*   EDIT     --短按SET--> 写回参数并立即 param_save()，成功后显示 SAVED 800 ms 再回 SELECT；
-*                         失败提示 E-n 后回 SELECT
-*   EDIT     --长按SET 或 30s 超时--> NORMAL
-*   FEEDBACK --800ms--> SELECT（保存成功 SAVED / P8/P98/P97/P96 结果）
-*
-*   不再按位编辑：UP/DOWN 每次调整整个值。按住 0.5 s 后每 100 ms 连发；
-*   按住 2 s/4 s/6 s 后步进自动升为 10/100/1000。
-*
-*   短按 SET 在释放时判定；长按 SET 在按住满 1 s 时立即执行，释放后不再补短按。
-*   正常态短按 SET 始终进入密码页。
-*
-*   压力换算只走 sensor_cal 的曲面模型（DPS_USING_SENSOR_FIT 固定为 1）；
-*   标定入口为 P97 多点拟合（FIT_EDIT）与 P96 温度补偿（TCAL_EDIT），两者共用模型字段，
-*   后做的标定覆盖先做的。三点标定（P99）与三点分段线性换算已删除。
-*
-*   P97 拟合标定（仅 FIT=1，单温度 N=1）：
-*     SELECT(P97) --短按SET--> FIT_EDIT(FIT_COUNT)
-*     UP/DOWN 选压力点数 M（3~8），SET 开始第 1 点；
-*     UP/DOWN 调压力（短按 0.01 MPa，按住 0.5 s 后连发并加速）；SET 后等待测量线程产生
-*     新样本，最近 5 个新样本极差 ≤ 5000 计数（约 0.5 s）后才保存并进入下一点；
-*     3 s 内未稳定打印超时日志，停留当前点；
-*     最后一点 SET 后调用 sensor_cal_fit_single()，通过才写模型字段并保存；
-*     拟合失败返回 E-4，原模型不变；采样失败打印日志并停留当前点；
-*     长按 SET 取消并回正常运行态；标定页不参与 30s 超时。
-*     已有温度补偿模型（n>1）时照常执行，直接覆盖为单温度模型。
-*
-*   P96 温度补偿标定（仅 FIT=1，M 个压力点 × N 个温度点，N=2~7）：
-*     本文件只是按键前端，网格、校验、稳定判定、拟合、落盘都在 app_cal 接口层（app_cal.h）。
-*     SELECT(P96) --短按SET--> TCAL_EDIT(TCAL_COUNT_M)；温度无效时不进入（E-3）
-*     UP/DOWN 选压力点数 M（3~8），SET；UP/DOWN 选温度点数 N（2~7），SET 开启会话；
-*     每个温度点：恒温后按 SET，非阻塞等待 GX1832 温度稳定（10 个新样本极差 ≤ 1.0 ℃），
-*                 自动记录 t[j]，进入本行第 1 个压力点；
-*     每个压力点：第 1 个温度点用 UP/DOWN 输入压力，其余行压力固定；按 SET 后非阻塞等待
-*                 原始码稳定并录入（同 P97 的 5 样本 / 5000 计数口径）；
-*     全部录满后 app_cal_fit() 拟合、打印网格（每点一行 cal: p,t,u）、app_cal_commit() 保存；
-*     逐点校验失败（温度次序/间距、压力递增、原始码方向/跨度）或等待超时：只打 RTT 日志并
-*     停留原处，按 SET 可重试 —— 不进入 E-n 提示态，以免丢掉已采好的温度行；
-*     拟合失败释放会话并返回 E-4；长按 SET 取消（app_cal_abort）并回正常运行态；
-*     标定页不参与 30s 超时。温度可以升温或降温采集，拟合前由 app_cal 整理成升序。
-*
-* 菜单线程是参数 RAM 的唯一写者；测量线程只读参数。
-* 参数页确定即 param_save() 写 Flash；P8 保留为“保存全部”的命令项。
+*                     显示，同时保留 RTT 日志（前缀 menu:）。
 *
 **************************************************************************************************
 * @attention
@@ -80,359 +33,784 @@
 #include "app_cal.h"
 #include "app_log.h"
 #include "app_menu_view.h"
+#include "display.h"
 
 /*-------------------------------------------defines--------------------------------------------*/
 #if DPS_USING_SENSOR_FIT
-#define MENU_THREAD_STACK_SIZE          (768)       /* 栈预算 = callgraph 最深调用链 + 64 B（中断栈帧 32 B +
-                                                    * PendSV 保存 r4-r11 的 32 B）+ 余量。最深链是 P96 收尾：
-                                                    * menu_tcal_finish → app_cal_fit → sensor_cal_fit_auto */
+#define MENU_THREAD_STACK_SIZE          (768)
 #else
-#define MENU_THREAD_STACK_SIZE          (512)       /* FIT=0：原按键/标定链 252 B；新增
-                                                    * app_menu_view → display_screen_show 的
-                                                    * 绘制链后留 200 B 余量 */
+#define MENU_THREAD_STACK_SIZE          (512)
 #endif
-#define MENU_THREAD_PRIORITY            (3)         /* 低于 main(2，内核按 RT_THREAD_PRIORITY_MAX/3 计算)，
-                                                     * 高于 measure(4) */
+#define MENU_THREAD_PRIORITY            (3)
 #define MENU_THREAD_TIMESLICE           (10)
 #define MENU_SCAN_PERIOD_MS             (10U)
 
-/* 以下时间单位为 10 ms 扫描节拍 */
-#define MENU_LONG_PRESS_TICKS           (100U)      /* 1000 ms */
-#define MENU_REPEAT_DELAY_TICKS         (50U)       /* 按住 500 ms 后开始连发 */
+/* 时间单位为 10 ms 扫描节拍 */
+#define MENU_LONG_TICKS                 (100U)      /* 菜单内长按 1 s：取消/返回 */
+#define MENU_NORMAL_LONG_TICKS          (500U)      /* 测量态长按 5 s：PV 清零 */
+#define MENU_REPEAT_DELAY_TICKS         (50U)       /* 按住 500 ms 后连发 */
 #define MENU_REPEAT_PERIOD_TICKS        (10U)       /* 连发间隔 100 ms */
-#define MENU_REPEAT_STEP1_TICKS         (200U)      /* 按住 2 s 后步进升为 10 */
-#define MENU_REPEAT_STEP2_TICKS         (400U)      /* 按住 4 s 后步进升为 100 */
-#define MENU_REPEAT_STEP3_TICKS         (600U)      /* 按住 6 s 后步进升为 1000 */
-#define MENU_IDLE_TIMEOUT_TICKS         (3000U)     /* 无操作 30 s 退出 */
-#define MENU_FEEDBACK_TICKS             (80U)       /* 操作结果提示 800 ms */
+#define MENU_REPEAT_STEP1_TICKS         (200U)      /* 按住 2 s 后步进 10 */
+#define MENU_REPEAT_STEP2_TICKS         (400U)      /* 4 s 后步进 100 */
+#define MENU_REPEAT_STEP3_TICKS         (600U)      /* 6 s 后步进 1000 */
+#define MENU_TIMEOUT_MENU_TICKS         (6000U)     /* 菜单态 60 s 无操作退出 */
+#define MENU_TIMEOUT_SHORT_TICKS        (3000U)     /* PIN / PV 清零 30 s */
+#define MENU_FEEDBACK_TICKS             (80U)       /* 提示 800 ms */
 
-#define MENU_ITEM_FLAG_ACTION           (0x01U)     /* P8：命令项，不进入编辑 */
-#define MENU_ITEM_FLAG_ZERO             (0x04U)     /* P98：零点清零，不进入编辑 */
-#define MENU_ITEM_FLAG_FIT              (0x08U)     /* P97：多点拟合标定入口（仅 FIT=1） */
-#define MENU_ITEM_FLAG_TCAL             (0x10U)     /* P96：温度补偿标定入口（仅 FIT=1） */
-#define MENU_ITEM_OFFSET_NONE           (0xFFFFU)
+#define MENU_BLINK_TICKS                (50U)       /* 500 ms 闪烁半周期 */
+#define MENU_CALOT_ALT_TICKS            (100U)      /* 校正点压力/A-D 1 s 交替 */
 
-/* 密码页可选编号范围：P1~P99 连续，UP/DOWN 逐个递增/递减。
- * 表内未定义的编号（P4~P7、P16、P18 及 P19~P97）只参与选择，SET 不执行任何动作。 */
-#define MENU_NUMBER_MIN                 (1U)
-#define MENU_NUMBER_MAX                 (99U)
+#define MENU_OFFSET_TRANSIENT           (0xFFFFU)   /* 菜单临时项（rSt），不映射到参数字段 */
+#define MENU_POINT_LAST                 (0xFEU)     /* AdH：最后一个校正点 */
+#define MENU_POINT_NONE                 (0xFFU)
+#define MENU_ITEM_MAX                   (32U)
 
-/* 标定页暂时固定按 MPa 显示/输入（0.01 MPa 整数），参数与内部计算是 kPa，
- * 在标定页 ↔ 参数之间按 ×10 / ÷10 换算。 */
-#define MENU_CAL_PRESSURE_MAX_MPA       (SENSOR_PRESSURE_MAX / 10)
-
-#if DPS_USING_SENSOR_FIT
-/* P97 拟合标定：单温度多点（N=1），M=3~8。 */
 #define APP_MENU_FIT_POINTS_MIN         (3U)
 #define APP_MENU_FIT_POINTS_MAX         (8U)
 #define APP_MENU_FIT_POINTS_DEFAULT     (5U)
-
-/* SET 确认之后等待新样本并确认稳定；稳定判定在 app_cal_acquire_wait() 里，这里是超时时间。 */
 #define MENU_FIT_SAMPLE_TIMEOUT_MS      (3000U)
-
-/* P96 温度补偿标定：M 个压力点 × N 个温度点。M 的范围与 P97 共用；N=2~7，默认 3。 */
 #define APP_MENU_TCAL_N_MIN             (2U)
 #define APP_MENU_TCAL_N_MAX             (APP_CAL_N_MAX)
 #define APP_MENU_TCAL_N_DEFAULT         (3U)
-#endif
 
 /*-----------------------------------------type define------------------------------------------*/
-/**
-* @brief  菜单项元数据
-* @note   min/max/decimals 是待产品确认的工程假设（说明书 Q-09 未给出范围/显示位数），
-*         后续确认后只改本表。
-*/
-typedef struct
-{
-    uint8_t  number;                                /**< P 编号 1~99（仅表内列出的编号有定义） */
-    uint16_t offset;                                /**< dps_param_t 字段偏移；动作项为 NONE */
-    int32_t  min_value;                             /**< 最小值 */
-    int32_t  max_value;                             /**< 最大值，同时决定可选数字位 */
-    uint8_t  decimals;                              /**< 显示小数位 */
-    uint8_t  flags;                                 /**< MENU_ITEM_FLAG_ACTION */
-} menu_item_t;
-
-/**
-* @brief  菜单状态
-*/
 typedef enum
 {
-    MENU_STATE_NORMAL = 0,                          /**< 正常运行态（显示正常测量页） */
-    MENU_STATE_SELECT,                              /**< 密码页：选择参数号 */
-    MENU_STATE_EDIT,                                /**< 参数设置页：按位编辑 */
-    MENU_STATE_FIT_EDIT,                            /**< 拟合标定：选点数 + 逐点编辑，SET 采样 */
-    MENU_STATE_TCAL_EDIT,                           /**< 温度补偿标定：选 M/N + 逐温度点、逐压力点采样 */
-    MENU_STATE_FEEDBACK                             /**< 操作结果提示，短暂停留后回密码页 */
+    MENU_LEVEL_NORMAL = 0,
+    MENU_LEVEL_ADVANCED,
+    MENU_LEVEL_PRODUCTION
+} menu_level_t;
+
+typedef enum
+{
+    MENU_KIND_VALUE = 0,                /* 数值编辑 */
+    MENU_KIND_ENUM,                     /* 枚举选择 */
+    MENU_KIND_END,                      /* End 保存/退出 */
+    MENU_KIND_CAL_PT,                   /* AdL/Ad1~Ad3/AdH */
+    MENU_KIND_FIT,                      /* P97 多点拟合 */
+    MENU_KIND_TCAL                      /* P96 温度补偿 */
+} menu_item_kind_t;
+
+typedef enum
+{
+    MENU_ENUM_BAUD = 0,
+    MENU_ENUM_PARITY,
+    MENU_ENUM_UNIT,
+    MENU_ENUM_SHO,
+    MENU_ENUM_FIL,
+    MENU_ENUM_YESNO,
+    MENU_ENUM_ENDIAN,
+    MENU_ENUM_LIN,
+    MENU_ENUM_RESTORE,
+    MENU_ENUM_END
+} menu_enum_id_t;
+
+typedef struct
+{
+    uint8_t     level;                  /* menu_level_t */
+    const char *prompt;                 /* 3 字符提示 */
+    uint8_t     kind;                   /* menu_item_kind_t */
+    uint16_t    offset;                 /* dps_param_t 字段偏移；临时项为 MENU_OFFSET_TRANSIENT */
+    uint8_t     point_index;            /* CAL_PT：点下标；MENU_POINT_LAST=最后一点 */
+    int32_t     min_value;
+    int32_t     max_value;
+    uint8_t     decimals;               /* 0xFF = 用当前单位的小数位 */
+    uint8_t     unit_src;               /* 0=无 1=用户单位 2=工厂单位 */
+    uint8_t     enum_id;                /* menu_enum_id_t */
+} menu_item_def_t;
+
+typedef enum
+{
+    MENU_STATE_NORMAL = 0,
+    MENU_STATE_PIN,
+    MENU_STATE_BROWSE,
+    MENU_STATE_EDIT,
+    MENU_STATE_CHOICE,
+    MENU_STATE_CAL_POINT,
+    MENU_STATE_FIT_EDIT,
+    MENU_STATE_TCAL_EDIT,
+    MENU_STATE_FEEDBACK
 } menu_state_t;
 
-/*-------------------------------------------variables------------------------------------------*/
-#define MENU_ITEM(p, field, min, max, decimals) \
-    { (uint8_t)(p), (uint16_t)offsetof(dps_param_t, field), (int32_t)(min), (int32_t)(max), \
-      (uint8_t)(decimals), 0U }
-
-#define MENU_ACTION_ITEM(p) \
-    { (uint8_t)(p), MENU_ITEM_OFFSET_NONE, 0, 0, 0U, MENU_ITEM_FLAG_ACTION }
-
-#define MENU_ZERO_ITEM(p) \
-    { (uint8_t)(p), MENU_ITEM_OFFSET_NONE, 0, 0, 0U, MENU_ITEM_FLAG_ZERO }
-
-#define MENU_FIT_ITEM(p) \
-    { (uint8_t)(p), MENU_ITEM_OFFSET_NONE, 0, 0, 0U, MENU_ITEM_FLAG_FIT }
-
-#define MENU_TCAL_ITEM(p) \
-    { (uint8_t)(p), MENU_ITEM_OFFSET_NONE, 0, 0, 0U, MENU_ITEM_FLAG_TCAL }
-
-/* P1、P2、P3、P9~P17 有定义的项（P4~P7、P16、P18 已删除）；
- * P8 为保存命令；P98 为零点清零；P96/P97 为标定入口（说明书之外的工程约定） */
-/* 密码页按编号 P1~P99 连续选择，本表只列有定义的项；其余编号由 menu_current_item() 返回 NULL。 */
-static const menu_item_t s_menu_items[] =
+typedef enum
 {
-    MENU_ITEM(1U,  pressure_unit,           0, (PARAM_UNIT_COUNT - 1U), 0U), /* 压力单位 0=MPa 1=kPa 2=mmH2O 3=psi */
-    MENU_ITEM(2U,  decimal_point,           PARAM_DECIMAL_MIN, PARAM_DECIMAL_MAX, 0U), /* 面板小数位 0~2 */
-    MENU_ITEM(3U,  zero_offset,             -99999, 99999, 0U), /* 手动零点补偿；显示单位/小数位按 P1/P2 动态计算 */
-    MENU_ACTION_ITEM(8U),                                       /* 保存全部参数 */
-    MENU_ITEM(9U,  display_mode,            0, 1,    0U),   /* 0=压力 1=重量 */
-    MENU_ITEM(10U, cylinder_diameter_mm,    0, 999,  0U),   /* mm */
-    MENU_ITEM(11U, cylinder_count,          0, 99,   0U),   /* 支 */
-    MENU_ITEM(12U, elevator_accel_ratio,    0, 2000, 0U),   /* 千分比倍率，1000=1.0 */
-    MENU_ITEM(13U, platform_weight,         0, 9999, 0U),   /* 平台自重 kg */
-    MENU_ITEM(14U, reserved_p14,            0, 9999, 0U),   /* 485 从站地址（1~247；0/越界按 1 处理） */
-    MENU_ITEM(15U, reserved_p15,            0, 9999, 0U),   /* 485 波特率档（0=9600 1=19200 2=38400 3=115200；越界按 0） */
-    MENU_ITEM(17U, filter_time,             0, 999,  0U),   /* ×20 ms */
-    MENU_ZERO_ITEM(98U),                                        /* 零点清零：采集当前压力存为 DIFF */
-    MENU_TCAL_ITEM(96U),                                        /* 温度补偿标定：M×N 网格，经 app_cal 接口 */
-    MENU_FIT_ITEM(97U),                                         /* 多点拟合标定：选 M + 逐点采样 */
+    MENU_CHOICE_END = 0,
+    MENU_CHOICE_PVZERO
+} menu_choice_kind_t;
+
+typedef enum
+{
+    MENU_FIT_COUNT = 0,
+    MENU_FIT_POINT
+} menu_fit_phase_t;
+
+typedef enum
+{
+    MENU_TCAL_COUNT_M = 0,
+    MENU_TCAL_COUNT_N,
+    MENU_TCAL_TEMP,
+    MENU_TCAL_TEMP_WAIT,
+    MENU_TCAL_POINT,
+    MENU_TCAL_POINT_WAIT
+} menu_tcal_phase_t;
+
+/*-------------------------------------------variables------------------------------------------*/
+#define ITEM_VALUE(level, prompt, field, minv, maxv, dec) \
+    { (uint8_t)(level), (prompt), MENU_KIND_VALUE, (uint16_t)offsetof(dps_param_t, field), MENU_POINT_NONE, \
+      (int32_t)(minv), (int32_t)(maxv), (uint8_t)(dec), 0U, 0U }
+
+#define ITEM_ENUM(level, prompt, field, eid) \
+    { (uint8_t)(level), (prompt), MENU_KIND_ENUM, (uint16_t)offsetof(dps_param_t, field), MENU_POINT_NONE, \
+      0, 0, 0U, 0U, (uint8_t)(eid) }
+
+#define ITEM_PRESS(level, prompt, field, usrc) \
+    { (uint8_t)(level), (prompt), MENU_KIND_VALUE, (uint16_t)offsetof(dps_param_t, field), MENU_POINT_NONE, \
+      -19999, 99999, 0xFFU, (uint8_t)(usrc), 0U }
+
+#define ITEM_CAL(level, prompt, idx) \
+    { (uint8_t)(level), (prompt), MENU_KIND_CAL_PT, 0U, (uint8_t)(idx), 0, 0, 0U, 0U, 0U }
+
+#define ITEM_ACTION(level, prompt, kind) \
+    { (uint8_t)(level), (prompt), (uint8_t)(kind), 0U, MENU_POINT_NONE, 0, 0, 0U, 0U, 0U }
+
+static const menu_item_def_t s_normal_items[] =
+{
+    ITEM_VALUE(MENU_LEVEL_NORMAL, "Adr", slave_addr, 1, 247, 0U),
+    ITEM_ENUM(MENU_LEVEL_NORMAL, "bot", baud_code, MENU_ENUM_BAUD),
+    ITEM_ENUM(MENU_LEVEL_NORMAL, "Pty", parity, MENU_ENUM_PARITY),
+    ITEM_ENUM(MENU_LEVEL_NORMAL, "Unt", user_unit, MENU_ENUM_UNIT),
+    ITEM_VALUE(MENU_LEVEL_NORMAL, "dot", user_dot, 0, PARAM_DECIMAL_MAX, 0U),
+    ITEM_ENUM(MENU_LEVEL_NORMAL, "SHO", display_sho, MENU_ENUM_SHO),
+    ITEM_ACTION(MENU_LEVEL_NORMAL, "End", MENU_KIND_END),
 };
 
-#define MENU_ITEM_COUNT ((uint8_t)(sizeof(s_menu_items) / sizeof(s_menu_items[0])))
+static const menu_item_def_t s_advanced_items[] =
+{
+    ITEM_ENUM(MENU_LEVEL_ADVANCED, "dAL", alarm_enable, MENU_ENUM_YESNO),
+    ITEM_PRESS(MENU_LEVEL_ADVANCED, "oFS", offset, 1U),
+    ITEM_VALUE(MENU_LEVEL_ADVANCED, "COE", coeff_x10000, PARAM_COEFF_X10000_MIN, PARAM_COEFF_X10000_MAX, 4U),
+    ITEM_ENUM(MENU_LEVEL_ADVANCED, "FIL", filter_level, MENU_ENUM_FIL),
+    ITEM_ENUM(MENU_LEVEL_ADVANCED, "LAg", endianness, MENU_ENUM_ENDIAN),
+    { (uint8_t)MENU_LEVEL_ADVANCED, "rSt", MENU_KIND_ENUM, MENU_OFFSET_TRANSIENT, MENU_POINT_NONE,
+      0, 0, 0U, 0U, (uint8_t)MENU_ENUM_RESTORE },
+    ITEM_ACTION(MENU_LEVEL_ADVANCED, "End", MENU_KIND_END),
+};
+
+static const menu_item_def_t s_production_items[] =
+{
+    ITEM_VALUE(MENU_LEVEL_PRODUCTION, "dAt", prod_id, 0, 99999, 0U),
+    ITEM_ENUM(MENU_LEVEL_PRODUCTION, "Unt", factory_unit, MENU_ENUM_UNIT),
+    ITEM_VALUE(MENU_LEVEL_PRODUCTION, "dot", factory_dot, 0, PARAM_DECIMAL_MAX, 0U),
+    ITEM_PRESS(MENU_LEVEL_PRODUCTION, "dPL", range_low, 2U),
+    ITEM_PRESS(MENU_LEVEL_PRODUCTION, "dPH", range_high, 2U),
+    ITEM_VALUE(MENU_LEVEL_PRODUCTION, "PGA", pga, 1, 128, 0U),
+    ITEM_ENUM(MENU_LEVEL_PRODUCTION, "LIn", cal_point_count, MENU_ENUM_LIN),
+    ITEM_CAL(MENU_LEVEL_PRODUCTION, "AdL", 0U),
+    ITEM_CAL(MENU_LEVEL_PRODUCTION, "Ad1", 1U),
+    ITEM_CAL(MENU_LEVEL_PRODUCTION, "Ad2", 2U),
+    ITEM_CAL(MENU_LEVEL_PRODUCTION, "Ad3", 3U),
+    ITEM_CAL(MENU_LEVEL_PRODUCTION, "AdH", MENU_POINT_LAST),
+    ITEM_PRESS(MENU_LEVEL_PRODUCTION, "bSL", range_out_low, 2U),
+    ITEM_PRESS(MENU_LEVEL_PRODUCTION, "bSH", range_out_high, 2U),
+    ITEM_VALUE(MENU_LEVEL_PRODUCTION, "ZrO", zero_suppress, 0, PARAM_ZERO_SUPPRESS_MAX, 2U),
+    ITEM_ENUM(MENU_LEVEL_PRODUCTION, "dAL", alarm_enable, MENU_ENUM_YESNO),
+    ITEM_ACTION(MENU_LEVEL_PRODUCTION, "P96", MENU_KIND_TCAL),
+    ITEM_ACTION(MENU_LEVEL_PRODUCTION, "P97", MENU_KIND_FIT),
+    ITEM_ACTION(MENU_LEVEL_PRODUCTION, "End", MENU_KIND_END),
+};
+
+static const char *const s_baud_text[PARAM_BAUD_COUNT] =
+{
+    "1200", "2400", "4800", "9600", "19200", "38400", "57600", "115.2"
+};
+
+static const char *const s_parity_text[] = { "NONE", "EVEN", "ODD" };
+static const char *const s_unit_text[PARAM_UNIT_COUNT] =
+{
+    "MPA", "KPA", "PA", "BAR", "MBAR", "PSI", "MH2O", "MMH2O", "KG/CM", "M", "MM"
+};
+static const char *const s_sho_text[] = { "PV", "PCT", "AUT" };
+static const char *const s_fil_text[] = { "LOW", "MID", "HIGH" };
+static const char *const s_yesno_text[] = { "NO", "YES" };
+static const char *const s_endian_text[] = { "BIG", "LIT" };
+static const int32_t s_lin_values[] = { 2, 3, 5 };
+static const char *const s_lin_text[] = { "2", "3", "5" };
+static const char *const s_restore_text[] = { "NO", "YES" };
+static const char *const s_end_text[] = { "NSAVE", "SAVE" };
+static const char *const s_pvzero_text[] = { "NO", "YES", "RESET" };
+
+static const int32_t s_pow10[5] = { 1, 10, 100, 1000, 10000 };
 
 static struct rt_thread s_menu_thread;
 static rt_uint8_t       s_menu_stack[MENU_THREAD_STACK_SIZE];
 
 static menu_state_t     s_state = MENU_STATE_NORMAL;
-static uint8_t          s_number = MENU_NUMBER_MIN; /* 密码页当前选中的参数号 1~99 */
-static int32_t          s_edit_value = 0;
 static uint16_t         s_state_ticks = 0U;
-static uint16_t         s_feedback_ticks = 0U;
+static uint16_t         s_blink_ticks = 0U;
+static bool             s_blink_hide = false;
 
-#if DPS_USING_SENSOR_FIT
-/* P97 拟合标定：局部缓冲，完成/取消后丢弃；只有拟合并保存成功才写参数。
- * 单温度（N=1），M=3~8。带温度的 M×N 标定是 P96，走 app_cal 接口，不在这里。 */
-typedef enum
-{
-    MENU_FIT_COUNT = 0,                             /**< 选压力点数 M */
-    MENU_FIT_POINT                                  /**< 逐点编辑并采样 */
-} menu_fit_phase_t;
+static const menu_item_def_t *s_visible[MENU_ITEM_MAX];
+static uint8_t          s_visible_count = 0U;
+static uint8_t          s_item_index = 0U;
 
-static menu_fit_phase_t s_fit_phase = MENU_FIT_COUNT;
-static uint8_t          s_fit_count = APP_MENU_FIT_POINTS_DEFAULT;
-static uint8_t          s_fit_index = 0U;
-static int16_t          s_fit_p[APP_MENU_FIT_POINTS_MAX];      /* 标定页输入，0.01 MPa（≤9999） */
-static int32_t          s_fit_p_kpa[APP_MENU_FIT_POINTS_MAX];  /* 交给 sensor_cal 的内部单位，kPa */
-static int32_t          s_fit_raw[APP_MENU_FIT_POINTS_MAX];
+static dps_param_t      s_work;                     /* 菜单工作副本 */
+static bool             s_work_active = false;
+static bool             s_restore_factory = false;  /* rSt 临时项 */
 
-/* P96 温度补偿标定：本文件只是按键前端，网格、校验、拟合、落盘都在 app_cal；
- * 这里只记阶段和下标，不保存标定数据。 */
-typedef enum
-{
-    MENU_TCAL_COUNT_M = 0,                         /**< 选压力点数 M */
-    MENU_TCAL_COUNT_N,                             /**< 选温度点数 N */
-    MENU_TCAL_TEMP,                                /**< 当前温度点：恒温后按 SET 开始采温度 */
-    MENU_TCAL_TEMP_WAIT,                           /**< 正在等待温度稳定 */
-    MENU_TCAL_POINT,                               /**< 当前压力点：j=0 时编辑压力，按 SET 采样 */
-    MENU_TCAL_POINT_WAIT                           /**< 正在等待原始码稳定 */
-} menu_tcal_phase_t;
+static int32_t          s_edit_value = 0;
+static uint8_t          s_edit_decimals = 0U;
+static uint8_t          s_edit_cursor = 0U;         /* 从右起的位（0=个位） */
+static uint8_t          s_edit_enum_index = 0U;
+static bool             s_edit_signed = false;
+static display_unit_t   s_edit_unit = DISPLAY_UNIT_NONE;
 
-static menu_tcal_phase_t s_tcal_phase = MENU_TCAL_COUNT_M;
-static uint8_t           s_tcal_m = APP_MENU_FIT_POINTS_DEFAULT;
-static uint8_t           s_tcal_n = APP_MENU_TCAL_N_DEFAULT;
-static uint8_t           s_tcal_ti = 0U;           /* 当前温度点下标 */
-static uint8_t           s_tcal_pi = 0U;           /* 当前压力点下标 */
-#endif
+static int32_t          s_pin_value = 0;
+static uint8_t          s_pin_cursor = 0U;          /* 从左起 0~4 */
 
-/* 按键长按/连发状态 */
-static bool             s_set_wait_release = false;
-static bool             s_set_handled = false;
-static uint16_t         s_set_ticks = 0U;
-static bool             s_up_held = false;
-static bool             s_down_held = false;
-static uint16_t         s_up_ticks = 0U;
-static uint16_t         s_down_ticks = 0U;
+static menu_choice_kind_t s_choice_kind = MENU_CHOICE_END;
+static uint8_t            s_choice_index = 0U;
 
-/* 显示视图：操作结果提示内容 + 标定等待标志 + 刷新节拍 */
+/* 校正点 */
+static uint8_t          s_cal_index = 0U;
+static uint8_t          s_cal_phase = 0U;           /* 0=显示压力 1=采集中 2=已稳定待确认 */
+static int32_t          s_cal_raw = 0;
+static int32_t          s_cal_raws[PARAM_CAL_POINTS_MAX];
+static int32_t          s_cal_p_kpa[PARAM_CAL_POINTS_MAX];
+static int32_t          s_cal_edit_value = 0;       /* 工厂单位显示值 */
+
+/* 提示态 */
 static bool             s_feedback_ok = false;
 static int8_t           s_feedback_code = 0;
 static const char      *s_feedback_detail = RT_NULL;
+static uint16_t         s_feedback_ticks = 0U;
+static menu_state_t     s_feedback_return = MENU_STATE_NORMAL;
+
+/* P97/P96 状态 */
 #if DPS_USING_SENSOR_FIT
-static bool             s_view_waiting = false;     /* 仅 P96/P97 的等待视图使用 */
+static menu_fit_phase_t s_fit_phase = MENU_FIT_COUNT;
+static uint8_t          s_fit_count = APP_MENU_FIT_POINTS_DEFAULT;
+static uint8_t          s_fit_index = 0U;
+static int16_t          s_fit_p[APP_MENU_FIT_POINTS_MAX];
+static int32_t          s_fit_p_kpa[APP_MENU_FIT_POINTS_MAX];
+static int32_t          s_fit_raw[APP_MENU_FIT_POINTS_MAX];
+static menu_tcal_phase_t s_tcal_phase = MENU_TCAL_COUNT_M;
+static uint8_t          s_tcal_m = APP_MENU_FIT_POINTS_DEFAULT;
+static uint8_t          s_tcal_n = APP_MENU_TCAL_N_DEFAULT;
+static uint8_t          s_tcal_ti = 0U;
+static uint8_t          s_tcal_pi = 0U;
 #endif
-static rt_tick_t        s_view_last_tick = 0U;
+
+/* 按键状态 */
+static bool     s_set_held = false;
+static bool     s_set_long_done = false;
+static uint16_t s_set_ticks = 0U;
+static bool     s_up_held = false;
+static uint16_t s_up_ticks = 0U;
+static bool     s_down_held = false;
+static uint16_t s_down_ticks = 0U;
+static bool     s_down_pending = false;                 /* 释放时才算短按（PIN/数字移位） */
+static bool     s_down_long_done = false;
+
+static rt_tick_t s_view_last_tick = 0U;
 
 /*-------------------------------------------functions------------------------------------------*/
-static int32_t *menu_field_ptr(const menu_item_t *item);
 static void menu_enter_normal(void);
-static void menu_enter_select(bool reset_index);
+static void menu_enter_level(menu_level_t level);
 static void menu_enter_edit(void);
-static void menu_edit_adjust(int32_t direction, int32_t step);
-static void menu_adjust_cal_pressure(int32_t direction, int32_t step);
-#if DPS_USING_SENSOR_FIT
-static void menu_enter_fit(void);
-static void menu_fit_adjust(int32_t direction, int32_t step);
-static void menu_fit_confirm(void);
-static void menu_fit_finish(void);
-static void menu_fit_cancel(void);
-static void menu_enter_tcal(void);
-static void menu_tcal_adjust(int32_t direction, int32_t step);
-static void menu_tcal_confirm(void);
-static void menu_tcal_poll(void);
-static void menu_tcal_finish(void);
-static void menu_tcal_cancel(void);
-#endif
-static void menu_report_error(int code, const char *detail);
-static void menu_report_saved(void);
+static void menu_enter_choice(menu_choice_kind_t kind);
+static void menu_update_state(void);
+static void menu_process_keys(void);
 static void menu_view_refresh(void);
 static void menu_view_tick(void);
 static void menu_view_build(app_menu_view_info_t *info);
-static void menu_select_next(bool log);
-static void menu_select_prev(bool log);
-static int32_t menu_repeat_step(uint16_t held_ticks);
-static void menu_handle_up_down(int32_t direction, int32_t step, bool log);
-static void menu_set_short(void);
-static void menu_set_long(void);
-static void menu_do_save(void);
-static void menu_do_zero(void);
-static void menu_process_keys(void);
-static void menu_update_state(void);
-static void menu_thread_entry(void *parameter);
+static void menu_tcal_poll(void);
+#if DPS_USING_SENSOR_FIT
+static void menu_fit_confirm(void);
+static void menu_fit_cancel(void);
+static void menu_fit_adjust(int32_t direction, int32_t step);
+static void menu_tcal_confirm(void);
+static void menu_tcal_cancel(void);
+static void menu_tcal_adjust(int32_t direction, int32_t step);
+#endif
 
-/**
-* @brief  取得菜单项对应的参数字段指针
-* @param  item 菜单项（必须不是动作项）
-* @retval int32_t* 指向 param_get() 工作副本中的字段
-*/
-static int32_t *menu_field_ptr(const menu_item_t *item)
+/*------------------------------------------菜单表工具------------------------------------------*/
+static uint8_t menu_enum_count(uint8_t eid)
 {
-    return (int32_t *)((uint8_t *)param_get() + item->offset);
+    switch (eid)
+    {
+    case MENU_ENUM_BAUD:    return PARAM_BAUD_COUNT;
+    case MENU_ENUM_PARITY:  return 3U;
+    case MENU_ENUM_UNIT:    return PARAM_UNIT_COUNT;
+    case MENU_ENUM_SHO:     return 3U;
+    case MENU_ENUM_FIL:     return 3U;
+    case MENU_ENUM_YESNO:   return 2U;
+    case MENU_ENUM_ENDIAN:  return 2U;
+    case MENU_ENUM_LIN:     return 3U;
+    case MENU_ENUM_RESTORE: return 2U;
+    case MENU_ENUM_END:     return 2U;
+    default:                return 0U;
+    }
 }
 
-/**
-* @brief  按当前选中的参数号查找菜单项
-* @retval 找到返回菜单项指针；P19~P97 等未定义编号返回 RT_NULL
-* @note   密码页编号范围是 P1~P99，但参数表只列有定义的项，因此用线性查找。
-*         表只有 20 项，且在菜单线程里调用，开销可忽略。
-*/
-static const menu_item_t *menu_current_item(void)
+static int32_t menu_enum_value(uint8_t eid, uint8_t index)
+{
+    if (eid == MENU_ENUM_LIN)
+    {
+        if (index >= 3U)
+        {
+            index = 2U;
+        }
+        return s_lin_values[index];
+    }
+
+    return (int32_t)index;
+}
+
+static uint8_t menu_enum_index_of(uint8_t eid, int32_t value)
 {
     uint8_t i;
 
-    for (i = 0U; i < MENU_ITEM_COUNT; i++)
+    if (eid == MENU_ENUM_LIN)
     {
-        if (s_menu_items[i].number == s_number)
+        for (i = 0U; i < 3U; i++)
         {
-            return &s_menu_items[i];
+            if (s_lin_values[i] == value)
+            {
+                return i;
+            }
+        }
+        return 1U;
+    }
+
+    if ((value < 0) || (value >= (int32_t)menu_enum_count(eid)))
+    {
+        return 0U;
+    }
+
+    return (uint8_t)value;
+}
+
+static const char *menu_enum_text(uint8_t eid, uint8_t index)
+{
+    switch (eid)
+    {
+    case MENU_ENUM_BAUD:    return (index < PARAM_BAUD_COUNT) ? s_baud_text[index] : s_baud_text[0];
+    case MENU_ENUM_PARITY:  return (index < 3U) ? s_parity_text[index] : s_parity_text[0];
+    case MENU_ENUM_UNIT:    return (index < PARAM_UNIT_COUNT) ? s_unit_text[index] : s_unit_text[0];
+    case MENU_ENUM_SHO:     return (index < 3U) ? s_sho_text[index] : s_sho_text[0];
+    case MENU_ENUM_FIL:     return (index < 3U) ? s_fil_text[index] : s_fil_text[0];
+    case MENU_ENUM_YESNO:   return (index < 2U) ? s_yesno_text[index] : s_yesno_text[0];
+    case MENU_ENUM_ENDIAN:  return (index < 2U) ? s_endian_text[index] : s_endian_text[0];
+    case MENU_ENUM_LIN:     return (index < 3U) ? s_lin_text[index] : s_lin_text[0];
+    case MENU_ENUM_RESTORE: return (index < 2U) ? s_restore_text[index] : s_restore_text[0];
+    case MENU_ENUM_END:     return (index < 2U) ? s_end_text[index] : s_end_text[0];
+    default:                return "";
+    }
+}
+
+static const menu_item_def_t *menu_level_array(menu_level_t level, uint8_t *count)
+{
+    switch (level)
+    {
+    case MENU_LEVEL_NORMAL:
+        *count = (uint8_t)(sizeof(s_normal_items) / sizeof(s_normal_items[0]));
+        return s_normal_items;
+    case MENU_LEVEL_ADVANCED:
+        *count = (uint8_t)(sizeof(s_advanced_items) / sizeof(s_advanced_items[0]));
+        return s_advanced_items;
+    case MENU_LEVEL_PRODUCTION:
+    default:
+        *count = (uint8_t)(sizeof(s_production_items) / sizeof(s_production_items[0]));
+        return s_production_items;
+    }
+}
+
+static bool menu_item_visible(const menu_item_def_t *item)
+{
+    if (item->kind == MENU_KIND_CAL_PT)
+    {
+        int32_t n = s_work.cal_point_count;
+
+        if (item->point_index == 1U)
+        {
+            return (n >= 3);
+        }
+        if ((item->point_index == 2U) || (item->point_index == 3U))
+        {
+            return (n == 5);
         }
     }
 
-    return RT_NULL;
+    return true;
 }
 
-/**
-* @brief  P3 手动补偿的显示上限（按 P1 单位、P2 小数位换算）
-* @retval int32_t 正向上限；负向取同样的绝对值
-* @note   上限来自 SENSOR_PRESSURE_MAX，经面板主值 5 位钳位，所以 mmH2O / 多位小数时会小于满量程。
-*/
-static int32_t menu_comp_display_limit(void)
+static void menu_build_visible(menu_level_t level)
 {
-    const dps_param_t *param = param_get();
-    int32_t limit;
+    const menu_item_def_t *items;
+    uint8_t count;
+    uint8_t i;
 
-    limit = app_measure_pressure_to_display(SENSOR_PRESSURE_MAX, param->pressure_unit,
-                                            param->decimal_point, RT_NULL);
+    items = menu_level_array(level, &count);
+    s_visible_count = 0U;
 
-    return (limit < 0) ? -limit : limit;
-}
-
-/**
-* @brief  P3 当前值（kPa）按 P1/P2 换算成显示整数
-* @param  out_decimals 输出：实际小数位（可为 RT_NULL）
-* @retval int32_t 显示整数，已按面板主值 5 位钳位（±99999）
-* @note   编辑页与菜单页共用，保证选号页看到的数和编辑页初值一致。
-*/
-static int32_t menu_comp_display_value(uint8_t *out_decimals)
-{
-    const dps_param_t *param = param_get();
-    int32_t limit = menu_comp_display_limit();
-    int32_t value;
-
-    value = app_measure_pressure_to_display(param->zero_offset, param->pressure_unit,
-                                            param->decimal_point, out_decimals);
-
-    if (value < -limit)
+    for (i = 0U; (i < count) && (s_visible_count < MENU_ITEM_MAX); i++)
     {
-        value = -limit;
-    }
-    if (value > limit)
-    {
-        value = limit;
+        if (menu_item_visible(&items[i]))
+        {
+            s_visible[s_visible_count] = &items[i];
+            s_visible_count++;
+        }
     }
 
-    return value;
+    if (s_item_index >= s_visible_count)
+    {
+        s_item_index = 0U;
+    }
+}
+
+static const menu_item_def_t *menu_current_item(void)
+{
+    if ((s_item_index >= s_visible_count) || (s_visible_count == 0U))
+    {
+        return RT_NULL;
+    }
+
+    return s_visible[s_item_index];
+}
+
+static int32_t *menu_item_field(const menu_item_def_t *item)
+{
+    if (item == RT_NULL)
+    {
+        return RT_NULL;
+    }
+
+    if (item->kind == MENU_KIND_CAL_PT)
+    {
+        uint8_t idx = item->point_index;
+
+        if (idx == MENU_POINT_LAST)
+        {
+            int32_t n = s_work.cal_point_count;
+            if ((n < PARAM_CAL_POINTS_MIN) || (n > PARAM_CAL_POINTS_MAX))
+            {
+                n = PARAM_CAL_POINTS_MIN;
+            }
+            idx = (uint8_t)(n - 1);
+        }
+
+        if (idx < PARAM_CAL_POINTS_MAX)
+        {
+            return &s_work.cal_point_pressure[idx];
+        }
+        return RT_NULL;
+    }
+
+    if (item->offset == MENU_OFFSET_TRANSIENT)
+    {
+        return RT_NULL;
+    }
+
+    return (int32_t *)((uint8_t *)&s_work + item->offset);
 }
 
 /**
-* @brief  进入正常运行态
-* @retval 无
+* @brief  取当前单位/小数位
 */
+static void menu_current_unit(uint8_t unit_src, int32_t *unit_code, int32_t *dot)
+{
+    if (unit_src == 1U)
+    {
+        *unit_code = s_work.user_unit;
+        *dot = s_work.user_dot;
+    }
+    else
+    {
+        *unit_code = s_work.factory_unit;
+        *dot = s_work.factory_dot;
+    }
+}
+
+/**
+* @brief  菜单项显示值（压力类字段按当前单位换算）
+*/
+static int32_t menu_item_display_value(const menu_item_def_t *item, uint8_t *decimals,
+                                       display_unit_t *unit)
+{
+    int32_t *field = menu_item_field(item);
+    int32_t unit_code;
+    int32_t dot;
+
+    if (item->unit_src != 0U)
+    {
+        menu_current_unit(item->unit_src, &unit_code, &dot);
+        *decimals = (uint8_t)dot;
+        *unit = app_menu_view_unit_from_code(unit_code);
+        return app_measure_pressure_to_display((field != RT_NULL) ? *field : 0, unit_code, dot, RT_NULL);
+    }
+
+    *decimals = (item->decimals == 0xFFU) ? 0U : item->decimals;
+    *unit = DISPLAY_UNIT_NONE;
+    return (field != RT_NULL) ? *field : 0;
+}
+
+/**
+* @brief  把显示值写回菜单项（压力类字段换回 kPa）
+*/
+static void menu_item_store_value(const menu_item_def_t *item, int32_t display_value)
+{
+    int32_t *field = menu_item_field(item);
+    int32_t unit_code;
+    int32_t dot;
+
+    if (item->offset == MENU_OFFSET_TRANSIENT)
+    {
+        s_restore_factory = (display_value != 0);
+        return;
+    }
+
+    if (field == RT_NULL)
+    {
+        return;
+    }
+
+    if (item->unit_src != 0U)
+    {
+        menu_current_unit(item->unit_src, &unit_code, &dot);
+        *field = app_measure_display_to_pressure(display_value, unit_code, dot);
+    }
+    else
+    {
+        *field = display_value;
+    }
+}
+
+static void menu_cal_recompute_points(void)
+{
+    int32_t n = s_work.cal_point_count;
+    int32_t i;
+    int64_t span;
+
+    if ((n != 3) && (n != 5))
+    {
+        n = 2;
+    }
+    if (s_work.cal_point_count != n)
+    {
+        s_work.cal_point_count = n;
+    }
+
+    span = (int64_t)s_work.range_high - (int64_t)s_work.range_low;
+
+    for (i = 0; i < n; i++)
+    {
+        int64_t p = (int64_t)s_work.range_low + (span * i) / (n - 1);
+        s_work.cal_point_pressure[i] = (int32_t)p;
+    }
+}
+
+/*------------------------------------------提示/状态切换--------------------------------------*/
+static void menu_report_error(int code, const char *detail)
+{
+    if (code < 0)
+    {
+        code = -code;
+    }
+    if (code > 9)
+    {
+        code = 9;
+    }
+
+    rt_kprintf("menu: error E-%d %s\r\n", code, (detail != RT_NULL) ? detail : "");
+
+    s_feedback_ok = false;
+    s_feedback_code = (int8_t)code;
+    s_feedback_detail = detail;
+    s_feedback_ticks = MENU_FEEDBACK_TICKS;
+    s_feedback_return = ((s_state == MENU_STATE_NORMAL) || (s_state == MENU_STATE_CHOICE))
+                            ? MENU_STATE_NORMAL : MENU_STATE_BROWSE;
+    s_state = MENU_STATE_FEEDBACK;
+    s_state_ticks = 0U;
+}
+
+static void menu_report_saved(void)
+{
+    s_feedback_ok = true;
+    s_feedback_code = 0;
+    s_feedback_detail = RT_NULL;
+    s_feedback_ticks = MENU_FEEDBACK_TICKS;
+    s_feedback_return = MENU_STATE_NORMAL;
+    s_state = MENU_STATE_FEEDBACK;
+    s_state_ticks = 0U;
+}
+
 static void menu_enter_normal(void)
 {
     s_state = MENU_STATE_NORMAL;
     s_state_ticks = 0U;
+    s_work_active = false;
+    s_restore_factory = false;
+    s_blink_hide = false;
+    s_blink_ticks = 0U;
     rt_kprintf("menu: exit to normal\r\n");
 }
 
-/**
-* @brief  进入密码页（参数选择页）
-* @param  reset_index true=从 P1 开始（由正常运行态进入时）
-* @retval 无
-*/
-static void menu_enter_select(bool reset_index)
+static void menu_enter_level(menu_level_t level)
 {
-    if (reset_index)
+    if (!s_work_active)
     {
-        s_number = MENU_NUMBER_MIN;
+        s_work = *param_get();
+        s_work_active = true;
+        s_restore_factory = false;
     }
 
-    s_state = MENU_STATE_SELECT;
+    s_item_index = 0U;
+    menu_build_visible(level);
+    s_state = MENU_STATE_BROWSE;
     s_state_ticks = 0U;
-    rt_kprintf("menu: select P%02u\r\n", (unsigned int)s_number);
+    s_blink_ticks = 0U;
+    s_blink_hide = false;
+    rt_kprintf("menu: level %u\r\n", (unsigned int)level);
 }
 
-/**
-* @brief  进入参数设置页：把当前字段值拷到局部编辑变量
-* @retval 无
-* @note   字段值超出范围时先夹紧；UP/DOWN 直接调整整个值，不再按位编辑。
-*         P3（zero_offset）内部存 kPa，按 P1 单位、P2 小数位换算成显示值后编辑，
-*         保存时再换回 kPa。
-*/
+static void menu_enter_choice(menu_choice_kind_t kind)
+{
+    s_choice_kind = kind;
+    s_choice_index = 0U;
+    s_state = MENU_STATE_CHOICE;
+    s_state_ticks = 0U;
+    s_blink_ticks = 0U;
+
+    if (kind == MENU_CHOICE_PVZERO)
+    {
+        rt_kprintf("menu: pv zero\r\n");
+    }
+}
+
 static void menu_enter_edit(void)
 {
-    const menu_item_t *item = menu_current_item();
+    const menu_item_def_t *item = menu_current_item();
     int32_t *field;
 
     if (item == RT_NULL)
     {
-        return;                     /* 未定义编号：不进入编辑 */
+        return;
     }
 
-    field = menu_field_ptr(item);
-
-    if (item->number == 3U)
+    if (item->kind == MENU_KIND_END)
     {
-        s_edit_value = menu_comp_display_value(RT_NULL);
+        menu_enter_choice(MENU_CHOICE_END);
+        return;
     }
-    else
+
+    if (item->kind == MENU_KIND_CAL_PT)
     {
-        s_edit_value = *field;
+        uint8_t idx = item->point_index;
+
+        if (s_work.cal_point_count < PARAM_CAL_POINTS_MIN)
+        {
+            s_work.cal_point_count = PARAM_CAL_POINTS_MIN;
+        }
+        if (idx == MENU_POINT_LAST)
+        {
+            idx = (uint8_t)(s_work.cal_point_count - 1U);
+        }
+        s_cal_index = idx;
+        s_cal_phase = 0U;
+        s_cal_raw = 0;
+
+        {
+            int32_t unit_code;
+            int32_t dot;
+            menu_current_unit(2U, &unit_code, &dot);
+            s_cal_edit_value = app_measure_pressure_to_display(s_work.cal_point_pressure[idx],
+                                                               unit_code, dot, RT_NULL);
+            s_edit_value = s_cal_edit_value;
+        }
+
+        s_state = MENU_STATE_CAL_POINT;
+        s_state_ticks = 0U;
+        s_blink_ticks = 0U;
+        rt_kprintf("menu: cal point %u\r\n", (unsigned int)(idx + 1U));
+        return;
+    }
+
+#if DPS_USING_SENSOR_FIT
+    if (item->kind == MENU_KIND_FIT)
+    {
+        s_fit_phase = MENU_FIT_COUNT;
+        s_fit_count = APP_MENU_FIT_POINTS_DEFAULT;
+        s_fit_index = 0U;
+        s_edit_value = 0;
+        s_state = MENU_STATE_FIT_EDIT;
+        s_state_ticks = 0U;
+        rt_kprintf("menu: fit cal, points=%u\r\n", (unsigned int)s_fit_count);
+        return;
+    }
+
+    if (item->kind == MENU_KIND_TCAL)
+    {
+        int32_t t_01c;
+
+        if (!sensor_get_temperature(&t_01c))
+        {
+            rt_kprintf("menu: tcal unavailable, no temperature\r\n");
+            menu_report_error(3, "NO TEMP");
+            return;
+        }
+
+        s_tcal_phase = MENU_TCAL_COUNT_M;
+        s_tcal_m = APP_MENU_FIT_POINTS_DEFAULT;
+        s_tcal_n = APP_MENU_TCAL_N_DEFAULT;
+        s_tcal_ti = 0U;
+        s_tcal_pi = 0U;
+        s_state = MENU_STATE_TCAL_EDIT;
+        s_state_ticks = 0U;
+        rt_kprintf("menu: tcal cal, points=%u temps=%u\r\n",
+                   (unsigned int)s_tcal_m, (unsigned int)s_tcal_n);
+        return;
+    }
+#endif
+
+    if (item->kind == MENU_KIND_ENUM)
+    {
+        if (item->offset == MENU_OFFSET_TRANSIENT)
+        {
+            /* rSt */
+            s_edit_enum_index = s_restore_factory ? 1U : 0U;
+        }
+        else
+        {
+            field = menu_item_field(item);
+            s_edit_enum_index = menu_enum_index_of(item->enum_id, (field != RT_NULL) ? *field : 0);
+        }
+        s_state = MENU_STATE_EDIT;
+        s_state_ticks = 0U;
+        s_blink_ticks = 0U;
+        return;
+    }
+
+    /* MENU_KIND_VALUE */
+    {
+        int32_t unit_code;
+        int32_t dot;
+
+        if (item->unit_src != 0U)
+        {
+            menu_current_unit(item->unit_src, &unit_code, &dot);
+            s_edit_decimals = (uint8_t)dot;
+            s_edit_unit = app_menu_view_unit_from_code(unit_code);
+            s_edit_value = app_measure_pressure_to_display(*menu_item_field(item), unit_code, dot, RT_NULL);
+        }
+        else
+        {
+            s_edit_decimals = (item->decimals == 0xFFU) ? 0U : item->decimals;
+            s_edit_unit = DISPLAY_UNIT_NONE;
+            s_edit_value = *menu_item_field(item);
+        }
+
+        s_edit_signed = (item->min_value < 0);
+        s_edit_cursor = 0U;
         if (s_edit_value < item->min_value)
         {
             s_edit_value = item->min_value;
@@ -441,201 +819,303 @@ static void menu_enter_edit(void)
         {
             s_edit_value = item->max_value;
         }
+
+        s_state = MENU_STATE_EDIT;
+        s_state_ticks = 0U;
+        s_blink_ticks = 0U;
+        rt_kprintf("menu: edit %s value=%d\r\n", item->prompt, (int)s_edit_value);
     }
-
-    s_state = MENU_STATE_EDIT;
-    s_state_ticks = 0U;
-
-    rt_kprintf("menu: edit P%02u value=%d\r\n",
-               (unsigned int)item->number, (int)s_edit_value);
 }
 
-#if DPS_USING_SENSOR_FIT
-/**
-* @brief  进入 P97 拟合标定：默认 5 点，先选点数
-* @retval 无
-* @note   局部缓冲在完成/取消后丢弃；只有拟合并保存成功才写参数。
-*/
-static void menu_enter_fit(void)
+/*------------------------------------------工作副本提交--------------------------------------*/
+static void menu_commit_work(void)
 {
-    s_fit_phase = MENU_FIT_COUNT;
-    s_fit_count = APP_MENU_FIT_POINTS_DEFAULT;
-    s_fit_index = 0U;
-    s_edit_value = 0;
-    s_state = MENU_STATE_FIT_EDIT;
-    s_state_ticks = 0U;
+    param_status_t status;
 
-    rt_kprintf("menu: fit cal, points=%u\r\n", (unsigned int)s_fit_count);
-}
-
-/**
-* @brief  取消拟合标定，丢弃局部缓冲并回到正常运行态
-* @retval 无
-*/
-static void menu_fit_cancel(void)
-{
-    rt_kprintf("menu: fit cal cancelled\r\n");
-    menu_enter_normal();
-}
-
-/**
-* @brief  拟合标定 UP/DOWN：选点数或调整当前点压力
-* @param  direction >0=上，<0=下
-* @param  step      本次步进（逐点阶段 1/10/100/1000；选点数阶段固定 ±1）
-* @retval 无
-*/
-static void menu_fit_adjust(int32_t direction, int32_t step)
-{
-    if (s_fit_phase == MENU_FIT_COUNT)
+    if (s_restore_factory)
     {
-        int32_t next = (int32_t)s_fit_count + ((direction > 0) ? 1 : -1);
-
-        if ((next >= (int32_t)APP_MENU_FIT_POINTS_MIN) &&
-            (next <= (int32_t)APP_MENU_FIT_POINTS_MAX))
-        {
-            s_fit_count = (uint8_t)next;
-        }
+        status = param_factory_reset();
+        app_measure_reset();
     }
     else
     {
-        menu_adjust_cal_pressure(direction, step);
+        rt_base_t level = rt_hw_interrupt_disable();
+        *param_get() = s_work;
+        rt_hw_interrupt_enable(level);
+
+        app_measure_reset();                    /* 滤波/换算参数变了，重新建立状态 */
+        status = param_save();
     }
 
-    s_state_ticks = 0U;
-}
-
-/**
-* @brief  等待 SET 确认之后的新样本并确认稳定
-* @param  raw 输出：稳定后的滤波原始码
-* @retval true=采到稳定值；false=超时/采集被占用
-* @note   稳定判定在 app_cal_acquire_wait()：只接受 SET 之后的新样本，最近 5 个新样本的
-*         极差 ≤ 5000 计数才返回。等待期间菜单线程用 mdelay 让出 CPU（idle 正常喂狗）。
-*/
-static bool menu_fit_wait_sample(int32_t *raw)
-{
-    bool ok;
-
-    /* 阻塞等待期间菜单线程不再扫描按键，先把 "SAMPLING..." 画到屏上 */
-    s_view_waiting = true;
-    menu_view_refresh();
-
-    ok = (app_cal_acquire_wait(APP_CAL_SRC_RAW, MENU_FIT_SAMPLE_TIMEOUT_MS, raw) == APP_CAL_OK);
-
-    s_view_waiting = false;
-    return ok;
-}
-
-/**
-* @brief  拟合标定 SET：选点数阶段开始逐点；逐点阶段采样并进入下一点/完成
-* @retval 无
-* @note   采样只读 sensor_get_last_raw_with_tick()，不访问 JHM1400F 总线；
-*         SET 之前的旧快照不采用，必须等到新样本稳定后才翻页。
-*/
-static void menu_fit_confirm(void)
-{
-    int32_t raw;
-
-    s_state_ticks = 0U;
-
-    if (s_fit_phase == MENU_FIT_COUNT)
-    {
-        if ((s_fit_count < APP_MENU_FIT_POINTS_MIN) ||
-            (s_fit_count > APP_MENU_FIT_POINTS_MAX))
-        {
-            return;
-        }
-
-        s_fit_phase = MENU_FIT_POINT;
-        s_fit_index = 0U;
-        s_edit_value = 0;
-
-        rt_kprintf("menu: fit point 1/%u\r\n", (unsigned int)s_fit_count);
-        return;
-    }
-
-    rt_kprintf("menu: fit point %u sampling\r\n",
-               (unsigned int)(s_fit_index + 1U));
-
-    if (!menu_fit_wait_sample(&raw))
-    {
-        rt_kprintf("menu: fit point %u sample timeout\r\n",
-                   (unsigned int)(s_fit_index + 1U));
-        return;
-    }
-
-    s_fit_p[s_fit_index] = s_edit_value;
-    s_fit_raw[s_fit_index] = raw;
-
-    rt_kprintf("menu: fit point %u raw=%d pressure=%d\r\n",
-               (unsigned int)(s_fit_index + 1U), (int)raw, (int)s_edit_value);
-
-    if ((uint8_t)(s_fit_index + 1U) < s_fit_count)
-    {
-        s_fit_index++;
-        s_edit_value = 0;
-
-        rt_kprintf("menu: fit point %u/%u\r\n",
-                   (unsigned int)(s_fit_index + 1U), (unsigned int)s_fit_count);
-        return;
-    }
-
-    menu_fit_finish();
-}
-
-/**
-* @brief  最后一点确认后拟合并保存
-* @retval 无
-* @note   拟合失败返回 E-4，不写任何参数；保存失败返回 E-1/E-2，
-*         RAM 中的新模型本次运行仍有效（与 P96 的落盘失败行为一致）。
-*/
-static void menu_fit_finish(void)
-{
-    sensor_cal_model_t model;
-    sensor_cal_status_t fit_status;
-    int32_t max_err = -1;
-    param_status_t save_status;
-    dps_param_t *param = param_get();
-    uint8_t i;
-
-    /* 标定页输入是 0.01 MPa，sensor_cal/参数使用 kPa */
-    for (i = 0U; i < s_fit_count; i++)
-    {
-        s_fit_p_kpa[i] = s_fit_p[i] * 10;
-    }
-
-    fit_status = sensor_cal_fit_single(s_fit_p_kpa, s_fit_raw, s_fit_count, &model, &max_err);
-    if (fit_status != SENSOR_CAL_OK)
-    {
-        rt_kprintf("menu: fit invalid (%d), err=%d\r\n", (int)fit_status, (int)max_err);
-        menu_report_error(4, "FIT FAIL");
-        return;
-    }
-
-    rt_kprintf("menu: fit ok m=%u err=%d, saving\r\n",
-               (unsigned int)model.m, (int)max_err);
-
-    sensor_cal_model_store(param, &model);
-    param->zero_offset = 0;                 /* 新拟合生效后旧零点清零（与 P96 一致） */
-
-    save_status = param_save();
-    if (save_status == PARAM_OK)
+    if (status == PARAM_OK)
     {
         rt_kprintf("menu: param save ok\r\n");
         menu_report_saved();
     }
     else
     {
-        rt_kprintf("menu: param save failed %d\r\n", (int)save_status);
-        menu_report_error((int)save_status, "SAVE FAIL");
+        rt_kprintf("menu: param save failed %d\r\n", (int)status);
+        menu_report_error((int)status, "SAVE FAIL");
     }
 }
 
-/*------------------------------------------P96 温度补偿标定--------------------------------------*/
-/**
-* @brief  把 app_cal 的失败原因翻译成 RTT 日志里的短文本
-* @param  fail 失败原因
-* @retval const char* 文本
-*/
+/*------------------------------------------键盘数值工具--------------------------------------*/
+static int32_t menu_digit_add(int32_t value, int32_t place, int32_t delta)
+{
+    int32_t digit;
+    int32_t next;
+
+    if ((value < 0) || (place <= 0))
+    {
+        return value;
+    }
+
+    digit = (value / place) % 10;
+    next = digit + delta;
+    if (next < 0)
+    {
+        next += 10;
+    }
+    if (next > 9)
+    {
+        next -= 10;
+    }
+
+    return value + ((next - digit) * place);
+}
+
+static int32_t menu_repeat_step(uint16_t held_ticks)
+{
+    if (held_ticks >= MENU_REPEAT_STEP3_TICKS)
+    {
+        return 1000;
+    }
+    if (held_ticks >= MENU_REPEAT_STEP2_TICKS)
+    {
+        return 100;
+    }
+    if (held_ticks >= MENU_REPEAT_STEP1_TICKS)
+    {
+        return 10;
+    }
+
+    return 1;
+}
+
+/*------------------------------------------PV 清零------------------------------------------*/
+static void menu_pvzero_confirm(void)
+{
+    dps_param_t *param = param_get();
+    int32_t pressure;
+    param_status_t status;
+
+    if (s_choice_index == 0U)
+    {
+        menu_enter_normal();
+        return;
+    }
+
+    if (s_choice_index == 1U)
+    {
+        if (!sensor_calibration_valid(param))
+        {
+            rt_kprintf("menu: zero failed, not calibrated\r\n");
+            menu_report_error(4, "NOT CAL");
+            return;
+        }
+        if (sensor_get_last_pressure(&pressure) != SENSOR_OK)
+        {
+            rt_kprintf("menu: zero failed, no sample\r\n");
+            menu_report_error(3, "NO SAMPLE");
+            return;
+        }
+
+        param->zero_offset_backup = param->zero_offset;
+        param->zero_backup_valid = 1;
+        param->zero_offset = pressure;
+        rt_kprintf("menu: zero offset=%d backup=%d\r\n",
+                   (int)param->zero_offset, (int)param->zero_offset_backup);
+    }
+    else
+    {
+        if (param->zero_backup_valid == 0)
+        {
+            rt_kprintf("menu: zero reset unavailable\r\n");
+            menu_enter_normal();
+            return;
+        }
+        param->zero_offset = param->zero_offset_backup;
+        param->zero_backup_valid = 0;
+        rt_kprintf("menu: zero reset to %d\r\n", (int)param->zero_offset);
+    }
+
+    status = param_save();
+    if (status == PARAM_OK)
+    {
+        menu_report_saved();
+    }
+    else
+    {
+        menu_report_error((int)status, "SAVE FAIL");
+    }
+}
+
+/*------------------------------------------校正点 AdL~AdH---------------------------------------*/
+static void menu_cal_enter_point(uint8_t idx)
+{
+    int32_t unit_code;
+    int32_t dot;
+
+    s_cal_index = idx;
+    s_cal_phase = 0U;
+    s_cal_raw = 0;
+
+    menu_current_unit(2U, &unit_code, &dot);
+    s_cal_edit_value = app_measure_pressure_to_display(s_work.cal_point_pressure[idx],
+                                                       unit_code, dot, RT_NULL);
+    s_edit_value = s_cal_edit_value;
+    s_state_ticks = 0U;
+    s_blink_ticks = 0U;
+}
+
+static void menu_cal_start_capture(void)
+{
+    app_cal_status_t status = app_cal_acquire_start(APP_CAL_SRC_RAW, MENU_FIT_SAMPLE_TIMEOUT_MS);
+
+    if (status != APP_CAL_OK)
+    {
+        rt_kprintf("menu: cal acquire start failed (%d)\r\n", (int)status);
+        return;
+    }
+
+    s_cal_phase = 1U;
+    rt_kprintf("menu: cal point %u sampling\r\n", (unsigned int)(s_cal_index + 1U));
+}
+
+static bool menu_cal_point_editable(uint8_t idx)
+{
+    return (idx > 0U) && ((int32_t)idx < (s_work.cal_point_count - 1));
+}
+
+static void menu_cal_finish(void)
+{
+#if DPS_USING_SENSOR_FIT
+    sensor_cal_model_t model;
+    sensor_cal_status_t fit_status;
+    int32_t max_err = -1;
+    int32_t n = s_work.cal_point_count;
+    int32_t i;
+
+    if ((n < 2) || (n > PARAM_CAL_POINTS_MAX))
+    {
+        n = 2;
+    }
+
+    for (i = 0; i < n; i++)
+    {
+        s_cal_p_kpa[i] = s_work.cal_point_pressure[i];
+    }
+
+    fit_status = sensor_cal_fit_single(s_cal_p_kpa, s_cal_raws, (uint8_t)n, &model, &max_err);
+    if (fit_status != SENSOR_CAL_OK)
+    {
+        rt_kprintf("menu: cal fit invalid (%d), err=%d\r\n", (int)fit_status, (int)max_err);
+        menu_report_error(4, "FIT FAIL");
+        return;
+    }
+
+    rt_kprintf("menu: cal fit ok m=%u err=%d\r\n", (unsigned int)model.m, (int)max_err);
+    sensor_cal_model_store(&s_work, &model);
+    s_work.zero_offset = 0;
+    s_work.zero_backup_valid = 0;
+
+    s_state = MENU_STATE_BROWSE;
+    s_state_ticks = 0U;
+#else
+    menu_enter_normal();
+#endif
+}
+
+static void menu_cal_confirm(void)
+{
+    if (s_cal_phase == 0U)
+    {
+        /* 显示压力值时：先保存可编辑的中间点压力 */
+        if (menu_cal_point_editable(s_cal_index))
+        {
+            int32_t unit_code;
+            int32_t dot;
+            menu_current_unit(2U, &unit_code, &dot);
+            s_work.cal_point_pressure[s_cal_index] =
+                app_measure_display_to_pressure(s_edit_value, unit_code, dot);
+        }
+        menu_cal_start_capture();
+        return;
+    }
+
+    if (s_cal_phase == 1U)
+    {
+        return;                                     /* 采集中：等待稳定 */
+    }
+
+    /* 已稳定，SET 确认 */
+    {
+        int32_t n = s_work.cal_point_count;
+
+        if ((n < 2) || (n > PARAM_CAL_POINTS_MAX))
+        {
+            n = 2;
+        }
+
+        s_cal_raws[s_cal_index] = s_cal_raw;
+        rt_kprintf("menu: cal point %u raw=%d pressure=%d\r\n",
+                   (unsigned int)(s_cal_index + 1U), (int)s_cal_raw,
+                   (int)s_work.cal_point_pressure[s_cal_index]);
+
+        if ((int32_t)(s_cal_index + 1U) < n)
+        {
+            menu_cal_enter_point((uint8_t)(s_cal_index + 1U));
+        }
+        else
+        {
+            menu_cal_finish();
+        }
+    }
+}
+
+static void menu_cal_poll(void)
+{
+    int32_t raw;
+    app_cal_status_t status;
+
+    if (s_cal_phase != 1U)
+    {
+        return;
+    }
+
+    status = app_cal_acquire_poll(&raw);
+    if (status == APP_CAL_BUSY)
+    {
+        return;
+    }
+
+    if (status == APP_CAL_OK)
+    {
+        s_cal_raw = raw;
+        s_cal_phase = 2U;
+        rt_kprintf("menu: cal point %u stable raw=%d\r\n",
+                   (unsigned int)(s_cal_index + 1U), (int)raw);
+    }
+    else
+    {
+        s_cal_phase = 0U;
+        rt_kprintf("menu: cal point %u sample failed (%d)\r\n",
+                   (unsigned int)(s_cal_index + 1U), (int)status);
+    }
+}
+
+/*------------------------------------------P96/P97 原有流程（写入 s_work）----------------------*/
+#if DPS_USING_SENSOR_FIT
 static const char *menu_tcal_fail_text(app_cal_fail_t fail)
 {
     const char *text = "invalid data";
@@ -656,14 +1136,6 @@ static const char *menu_tcal_fail_text(app_cal_fail_t fail)
     return text;
 }
 
-/**
-* @brief  打印一步采集失败的原因
-* @param  stage  阶段名（"temp" / "point"）
-* @param  status app_cal 返回的状态
-* @retval 无
-* @note   逐点失败只打日志并停留原处，不进入 E-n 提示态：提示态会在 800 ms 后退回密码页，
-*         那会丢掉已经采好的温度行。
-*/
 static void menu_tcal_log_fail(const char *stage, app_cal_status_t status)
 {
     if (status == APP_CAL_ERR_TIMEOUT)
@@ -680,53 +1152,14 @@ static void menu_tcal_log_fail(const char *stage, app_cal_status_t status)
     }
 }
 
-/**
-* @brief  进入 P96 温度补偿标定：先选压力点数 M
-* @retval 无
-* @note   温度点取自 GX1832，温度源无效时不进入（E-3）。
-*/
-static void menu_enter_tcal(void)
-{
-    int32_t t_01c;
-
-    if (!sensor_get_temperature(&t_01c))
-    {
-        rt_kprintf("menu: tcal unavailable, no temperature\r\n");
-        menu_report_error(3, "NO TEMP");
-        return;
-    }
-
-    s_tcal_phase = MENU_TCAL_COUNT_M;
-    s_tcal_m = APP_MENU_FIT_POINTS_DEFAULT;
-    s_tcal_n = APP_MENU_TCAL_N_DEFAULT;
-    s_tcal_ti = 0U;
-    s_tcal_pi = 0U;
-    s_state = MENU_STATE_TCAL_EDIT;
-    s_state_ticks = 0U;
-
-    rt_kprintf("menu: tcal cal, points=%u temps=%u\r\n",
-               (unsigned int)s_tcal_m, (unsigned int)s_tcal_n);
-}
-
-/**
-* @brief  进入当前温度点：恒温后按 SET
-* @retval 无
-*/
 static void menu_tcal_enter_temp(void)
 {
     s_tcal_phase = MENU_TCAL_TEMP;
     s_state_ticks = 0U;
-
     rt_kprintf("menu: tcal temp %u/%u, soak then press SET\r\n",
                (unsigned int)(s_tcal_ti + 1U), (unsigned int)s_tcal_n);
 }
 
-/**
-* @brief  进入当前温度行的某个压力点
-* @param  pi 压力点下标
-* @retval 无
-* @note   压力值只在第 1 个温度点输入；后面的行沿用同一组压力，UP/DOWN 不再调整。
-*/
 static void menu_tcal_enter_point(uint8_t pi)
 {
     const sensor_cal_grid_t *grid = app_cal_grid();
@@ -741,20 +1174,13 @@ static void menu_tcal_enter_point(uint8_t pi)
     }
     else
     {
-        s_edit_value = (grid != RT_NULL) ? (grid->p[pi] / 10) : 0;  /* 内部 kPa → 标定页 0.01 MPa */
+        s_edit_value = (grid != RT_NULL) ? (grid->p[pi] / 10) : 0;
     }
 
     rt_kprintf("menu: tcal point %u-%u, pressure=%d\r\n",
                (unsigned int)(s_tcal_ti + 1U), (unsigned int)(pi + 1U), (int)s_edit_value);
 }
 
-/**
-* @brief  温度补偿标定 UP/DOWN：选点数，或调整当前点压力（仅第 1 个温度点）
-* @param  direction >0=上，<0=下
-* @param  step      本次步进（逐点阶段 1/10/100/1000；选点数阶段固定 ±1）
-* @retval 无
-* @note   等待稳定的两个阶段、以及第 2 个以后的温度点忽略 UP/DOWN。
-*/
 static void menu_tcal_adjust(int32_t direction, int32_t step)
 {
     int32_t next;
@@ -777,22 +1203,25 @@ static void menu_tcal_adjust(int32_t direction, int32_t step)
     }
     else if ((s_tcal_phase == MENU_TCAL_POINT) && (s_tcal_ti == 0U))
     {
-        menu_adjust_cal_pressure(direction, step);
+        next = s_edit_value + ((direction > 0) ? step : -step);
+        if (next < 0)
+        {
+            next = 0;
+        }
+        if (next > (SENSOR_PRESSURE_MAX / 10))
+        {
+            next = (SENSOR_PRESSURE_MAX / 10);
+        }
+        s_edit_value = next;
     }
     else
     {
-        return;                                     /* 其它阶段忽略 */
+        return;
     }
 
     s_state_ticks = 0U;
 }
 
-/**
-* @brief  温度补偿标定 SET 短按：按阶段推进
-* @retval 无
-* @note   选点数阶段翻页；温度点/压力点阶段启动一步采集（非阻塞，由 menu_tcal_poll() 推进）；
-*         等待稳定的两个阶段忽略。逐点校验失败只打日志并停留，不进入 E-n 提示态。
-*/
 static void menu_tcal_confirm(void)
 {
     app_cal_status_t status;
@@ -812,7 +1241,6 @@ static void menu_tcal_confirm(void)
         status = app_cal_begin(APP_CAL_OWNER_MENU, s_tcal_m, s_tcal_n);
         if (status != APP_CAL_OK)
         {
-            /* 菜单已把点数夹紧，走到这里只可能是另一个前端正在标定 */
             rt_kprintf("menu: tcal start failed (%d)\r\n", (int)status);
             menu_report_error(3, "CAL BUSY");
             return;
@@ -839,10 +1267,9 @@ static void menu_tcal_confirm(void)
 
     if (s_tcal_phase != MENU_TCAL_POINT)
     {
-        return;                                     /* 等待稳定的两个阶段：忽略 */
+        return;
     }
 
-    /* 压力值只在第 1 个温度点输入 */
     if (s_tcal_ti == 0U)
     {
         (void)app_cal_set_pressure(APP_CAL_OWNER_MENU, s_tcal_pi, s_edit_value * 10);
@@ -860,11 +1287,47 @@ static void menu_tcal_confirm(void)
                (unsigned int)(s_tcal_ti + 1U), (unsigned int)(s_tcal_pi + 1U));
 }
 
-/**
-* @brief  推进等待中的采集（菜单线程每个 10 ms 节拍调用一次）
-* @retval 无
-* @note   温度稳定后进入本行第 1 个压力点；压力点录满后进入下一点、下一温度点或收尾。
-*/
+static void menu_tcal_finish(void)
+{
+    sensor_cal_model_t model;
+    sensor_cal_status_t fit_status;
+    const sensor_cal_grid_t *grid;
+    int32_t max_err = -1;
+    uint8_t i;
+    uint8_t j;
+
+    fit_status = app_cal_fit(&model, &max_err);
+    if (fit_status != SENSOR_CAL_OK)
+    {
+        rt_kprintf("menu: tcal fit invalid (%d), err=%d\r\n", (int)fit_status, (int)max_err);
+        (void)app_cal_abort(APP_CAL_OWNER_MENU);
+        menu_report_error(4, "FIT FAIL");
+        return;
+    }
+
+    grid = app_cal_grid();
+    rt_kprintf("menu: tcal fit ok m=%u n=%u err=%d\r\n",
+               (unsigned int)model.m, (unsigned int)model.n, (int)max_err);
+
+    for (j = 0U; (grid != RT_NULL) && (j < grid->t_count); j++)
+    {
+        for (i = 0U; i < grid->p_count; i++)
+        {
+            rt_kprintf("cal: %d,%d,%d\r\n",
+                       (int)(grid->p[i] / 10), (int)grid->t[j], (int)grid->raw[i][j]);
+        }
+    }
+
+    /* 写入菜单工作副本，结束会话；保存由 End=SAVE 统一完成 */
+    sensor_cal_model_store(&s_work, &model);
+    s_work.zero_offset = 0;
+    s_work.zero_backup_valid = 0;
+    (void)app_cal_abort(APP_CAL_OWNER_MENU);
+
+    s_state = MENU_STATE_BROWSE;
+    s_state_ticks = 0U;
+}
+
 static void menu_tcal_poll(void)
 {
     const sensor_cal_grid_t *grid;
@@ -878,7 +1341,7 @@ static void menu_tcal_poll(void)
             return;
         }
 
-        s_tcal_phase = MENU_TCAL_TEMP;              /* 成败都先回到“等待 SET”，成功时再翻页 */
+        s_tcal_phase = MENU_TCAL_TEMP;
         if (status != APP_CAL_OK)
         {
             menu_tcal_log_fail("temp", status);
@@ -931,73 +1394,116 @@ static void menu_tcal_poll(void)
     }
 }
 
-/**
-* @brief  最后一点录满后拟合并保存
-* @retval 无
-* @note   拟合失败：打印状态和误差，释放会话，返回 E-4，不写任何参数。
-*         成功：打印阶数、最大回代误差和全部网格点（每点一行 cal: p,t,u，可直接存成 CSV），
-*         再提交。保存失败返回 E-1/E-2，RAM 中的新模型本次运行仍有效。
-*/
-static void menu_tcal_finish(void)
-{
-    sensor_cal_model_t model;
-    sensor_cal_status_t fit_status;
-    param_status_t save_status;
-    const sensor_cal_grid_t *grid;
-    int32_t max_err = -1;
-    uint8_t i;
-    uint8_t j;
-
-    fit_status = app_cal_fit(&model, &max_err);
-    if (fit_status != SENSOR_CAL_OK)
-    {
-        rt_kprintf("menu: tcal fit invalid (%d), err=%d\r\n", (int)fit_status, (int)max_err);
-        (void)app_cal_abort(APP_CAL_OWNER_MENU);    /* 释放会话，否则下次进 P96 只会 ERR_BUSY */
-        menu_report_error(4, "FIT FAIL");
-        return;
-    }
-
-    grid = app_cal_grid();
-    rt_kprintf("menu: tcal fit ok m=%u n=%u err=%d, saving\r\n",
-               (unsigned int)model.m, (unsigned int)model.n, (int)max_err);
-
-    for (j = 0U; (grid != RT_NULL) && (j < grid->t_count); j++)
-    {
-        for (i = 0U; i < grid->p_count; i++)
-        {
-            rt_kprintf("cal: %d,%d,%d\r\n",
-                       (int)(grid->p[i] / 10), (int)grid->t[j], (int)grid->raw[i][j]);
-        }
-    }
-
-    save_status = app_cal_commit(APP_CAL_OWNER_MENU, &model);
-    if (save_status == PARAM_OK)
-    {
-        rt_kprintf("menu: param save ok\r\n");
-        menu_report_saved();
-    }
-    else
-    {
-        rt_kprintf("menu: param save failed %d\r\n", (int)save_status);
-        menu_report_error((int)save_status, "SAVE FAIL");
-    }
-}
-
-/**
-* @brief  取消温度补偿标定，丢弃网格并回到正常运行态
-* @retval 无
-*/
 static void menu_tcal_cancel(void)
 {
     (void)app_cal_abort(APP_CAL_OWNER_MENU);
     rt_kprintf("menu: tcal cal cancelled\r\n");
-    menu_enter_normal();
+    s_state = MENU_STATE_BROWSE;
+    s_state_ticks = 0U;
 }
 
-/**
-* @brief  打印当前生效的标定模型（上电时一次，便于从 RTT 确认设备用的是哪一套标定）
-* @retval 无
-*/
+static void menu_fit_cancel(void)
+{
+    rt_kprintf("menu: fit cal cancelled\r\n");
+    s_state = MENU_STATE_BROWSE;
+    s_state_ticks = 0U;
+}
+
+static void menu_fit_adjust(int32_t direction, int32_t step)
+{
+    int32_t next;
+
+    if (s_fit_phase == MENU_FIT_COUNT)
+    {
+        next = (int32_t)s_fit_count + ((direction > 0) ? 1 : -1);
+        if ((next >= (int32_t)APP_MENU_FIT_POINTS_MIN) && (next <= (int32_t)APP_MENU_FIT_POINTS_MAX))
+        {
+            s_fit_count = (uint8_t)next;
+        }
+    }
+    else
+    {
+        next = s_edit_value + ((direction > 0) ? step : -step);
+        if (next < 0)
+        {
+            next = 0;
+        }
+        if (next > (SENSOR_PRESSURE_MAX / 10))
+        {
+            next = (SENSOR_PRESSURE_MAX / 10);
+        }
+        s_edit_value = next;
+    }
+
+    s_state_ticks = 0U;
+}
+
+static void menu_fit_finish(void)
+{
+    sensor_cal_model_t model;
+    sensor_cal_status_t fit_status;
+    int32_t max_err = -1;
+    uint8_t i;
+
+    for (i = 0U; i < s_fit_count; i++)
+    {
+        s_fit_p_kpa[i] = s_fit_p[i] * 10;
+    }
+
+    fit_status = sensor_cal_fit_single(s_fit_p_kpa, s_fit_raw, s_fit_count, &model, &max_err);
+    if (fit_status != SENSOR_CAL_OK)
+    {
+        rt_kprintf("menu: fit invalid (%d), err=%d\r\n", (int)fit_status, (int)max_err);
+        menu_report_error(4, "FIT FAIL");
+        return;
+    }
+
+    rt_kprintf("menu: fit ok m=%u err=%d\r\n", (unsigned int)model.m, (int)max_err);
+    sensor_cal_model_store(&s_work, &model);
+    s_work.zero_offset = 0;
+    s_work.zero_backup_valid = 0;
+
+    s_state = MENU_STATE_BROWSE;
+    s_state_ticks = 0U;
+}
+
+static void menu_fit_confirm(void)
+{
+    int32_t raw;
+
+    s_state_ticks = 0U;
+
+    if (s_fit_phase == MENU_FIT_COUNT)
+    {
+        if ((s_fit_count < APP_MENU_FIT_POINTS_MIN) || (s_fit_count > APP_MENU_FIT_POINTS_MAX))
+        {
+            return;
+        }
+        s_fit_phase = MENU_FIT_POINT;
+        s_fit_index = 0U;
+        s_edit_value = 0;
+        return;
+    }
+
+    if (app_cal_acquire_wait(APP_CAL_SRC_RAW, MENU_FIT_SAMPLE_TIMEOUT_MS, &raw) != APP_CAL_OK)
+    {
+        rt_kprintf("menu: fit point %u sample timeout\r\n", (unsigned int)(s_fit_index + 1U));
+        return;
+    }
+
+    s_fit_p[s_fit_index] = (int16_t)s_edit_value;
+    s_fit_raw[s_fit_index] = raw;
+
+    if ((uint8_t)(s_fit_index + 1U) < s_fit_count)
+    {
+        s_fit_index++;
+        s_edit_value = 0;
+        return;
+    }
+
+    menu_fit_finish();
+}
+
 static void menu_log_model(void)
 {
     sensor_cal_model_t model;
@@ -1007,498 +1513,565 @@ static void menu_log_model(void)
     sensor_cal_model_load(param_get(), &model);
     if (!sensor_cal_model_is_valid(&model))
     {
-        rt_kprintf("menu: cal model none (3pt or uncalibrated)\r\n");
+        rt_kprintf("menu: cal model none\r\n");
         return;
     }
 
-    /* 模型里压力是 kPa；日志按 0.01 MPa 打印，便于和标定页对照 */
     p_lo = (model.p_center - model.p_half) / 10;
     p_hi = (model.p_center + model.p_half) / 10;
-
-    if (model.n > 1U)
-    {
-        rt_kprintf("menu: cal model m=%u n=%u p=[%d.%02d..%d.%02d] MPa t=[%d..%d] 0.1C\r\n",
-                   (unsigned int)model.m, (unsigned int)model.n,
-                   (int)(p_lo / 100), (int)(p_lo % 100), (int)(p_hi / 100), (int)(p_hi % 100),
-                   (int)(model.t_center - model.t_half), (int)(model.t_center + model.t_half));
-    }
-    else
-    {
-        rt_kprintf("menu: cal model m=%u n=%u p=[%d.%02d..%d.%02d] MPa\r\n",
-                   (unsigned int)model.m, (unsigned int)model.n,
-                   (int)(p_lo / 100), (int)(p_lo % 100), (int)(p_hi / 100), (int)(p_hi % 100));
-    }
+    rt_kprintf("menu: cal model m=%u n=%u p=[%d..%d] 0.01MPa\r\n",
+               (unsigned int)model.m, (unsigned int)model.n, (int)p_lo, (int)p_hi);
 }
 #endif /* DPS_USING_SENSOR_FIT */
 
-/**
-* @brief  选择下一个参数（循环）
-* @param  log true=打印 RTT 日志（连发时不打印）
-* @retval 无
-*/
-static void menu_select_next(bool log)
+/*------------------------------------------菜单动作------------------------------------------*/
+static void menu_cycle_sho(int32_t dir)
 {
-    s_number = (s_number >= MENU_NUMBER_MAX) ? MENU_NUMBER_MIN : (uint8_t)(s_number + 1U);
-    s_state_ticks = 0U;
-
-    if (log)
-    {
-        rt_kprintf("menu: select P%02u\r\n", (unsigned int)s_number);
-    }
-}
-
-/**
-* @brief  选择上一个参数（循环）
-* @param  log true=打印 RTT 日志（连发时不打印）
-* @retval 无
-*/
-static void menu_select_prev(bool log)
-{
-    s_number = (s_number <= MENU_NUMBER_MIN) ? MENU_NUMBER_MAX : (uint8_t)(s_number - 1U);
-    s_state_ticks = 0U;
-
-    if (log)
-    {
-        rt_kprintf("menu: select P%02u\r\n", (unsigned int)s_number);
-    }
-}
-
-/**
-* @brief  标定页调整当前压力：±step 后夹到 [0, MENU_CAL_PRESSURE_MAX_MPA]（0.01 MPa）
-* @param  direction >0=上，<0=下
-* @param  step      本次步进（1/10/100/1000，按住加速）
-* @retval 无
-* @note   P97/P96 的逐点编辑共用；P99 已删除。
-*/
-static void menu_adjust_cal_pressure(int32_t direction, int32_t step)
-{
-    int32_t next = s_edit_value + ((direction > 0) ? step : -step);
+    dps_param_t *param = param_get();
+    int32_t next = param->display_sho + ((dir > 0) ? 1 : -1);
 
     if (next < 0)
     {
+        next = 2;
+    }
+    if (next > 2)
+    {
         next = 0;
     }
-    if (next > MENU_CAL_PRESSURE_MAX_MPA)
-    {
-        next = MENU_CAL_PRESSURE_MAX_MPA;
-    }
 
-    s_edit_value = next;
+    param->display_sho = next;
+    (void)param_save();
     s_state_ticks = 0U;
 }
 
-/**
-* @brief  参数页调整整个参数值
-* @param  direction >0=上，<0=下
-* @param  step      本次步进（1/10/100/1000，按住加速）
-* @retval 无
-* @note   结果夹紧到 [min,max]，靠近边界时不会跨过目标值。
-*         P3 的编辑值是 P1/P2 换算后的显示值，上限随单位/小数位变化（±menu_comp_display_limit）。
-*/
-static void menu_edit_adjust(int32_t direction, int32_t step)
+static void menu_browse_move(int32_t dir)
 {
-    const menu_item_t *item = menu_current_item();
-    int32_t next;
-    int32_t min_value;
-    int32_t max_value;
-
-    if (item == RT_NULL)
+    if (s_visible_count == 0U)
     {
         return;
     }
 
-    if (item->number == 3U)
+    if (dir > 0)
     {
-        int32_t limit = menu_comp_display_limit();
-
-        min_value = -limit;
-        max_value = limit;
+        s_item_index = (uint8_t)((s_item_index + 1U) % s_visible_count);
     }
     else
     {
-        min_value = item->min_value;
-        max_value = item->max_value;
+        s_item_index = (s_item_index == 0U) ? (uint8_t)(s_visible_count - 1U)
+                                             : (uint8_t)(s_item_index - 1U);
     }
 
-    next = s_edit_value + ((direction > 0) ? step : -step);
-    if (next < min_value)
-    {
-        next = min_value;
-    }
-    if (next > max_value)
-    {
-        next = max_value;
-    }
-
-    s_edit_value = next;
     s_state_ticks = 0U;
 }
 
-/**
-* @brief  按住 UP/DOWN 时的连发步进
-* @param  held_ticks 已按住的扫描节拍数（10 ms/拍）
-* @retval 1/10/100/1000
-* @note   0.5 s 后开始连发（步进 1）；2 s/4 s/6 s 后升为 10/100/1000，
-*         4 位数参数也能在数秒内调到位。
-*/
-static int32_t menu_repeat_step(uint16_t held_ticks)
+static void menu_edit_confirm(void)
 {
-    if (held_ticks >= MENU_REPEAT_STEP3_TICKS)
+    const menu_item_def_t *item = menu_current_item();
+
+    if (item == RT_NULL)
     {
-        return 1000;
-    }
-    if (held_ticks >= MENU_REPEAT_STEP2_TICKS)
-    {
-        return 100;
-    }
-    if (held_ticks >= MENU_REPEAT_STEP1_TICKS)
-    {
-        return 10;
+        s_state = MENU_STATE_BROWSE;
+        return;
     }
 
-    return 1;
-}
-
-/**
-* @brief  处理 UP/DOWN 的方向动作
-* @param  direction >0=上，<0=下
-* @param  step      调值步进（密码页选号时忽略）
-* @param  log       true=打印选择日志
-* @retval 无
-* @note   连发和加速由 menu_process_keys 的按住计时负责。
-*/
-static void menu_handle_up_down(int32_t direction, int32_t step, bool log)
-{
-    s_state_ticks = 0U;
-
-    if (s_state == MENU_STATE_SELECT)
+    if (item->kind == MENU_KIND_ENUM)
     {
-        if (direction > 0)
+        int32_t value = menu_enum_value(item->enum_id, s_edit_enum_index);
+
+        if (item->offset == MENU_OFFSET_TRANSIENT)
         {
-            menu_select_next(log);
+            s_restore_factory = (value != 0);
         }
         else
         {
-            menu_select_prev(log);
+            *menu_item_field(item) = value;
+        }
+
+        if (item->enum_id == MENU_ENUM_LIN)
+        {
+            uint8_t i;
+
+            menu_cal_recompute_points();
+            menu_build_visible(MENU_LEVEL_PRODUCTION);
+            for (i = 0U; i < s_visible_count; i++)
+            {
+                if ((s_visible[i]->kind == MENU_KIND_ENUM) &&
+                    (s_visible[i]->offset == (uint16_t)offsetof(dps_param_t, cal_point_count)))
+                {
+                    s_item_index = i;
+                    break;
+                }
+            }
         }
     }
-    else if (s_state == MENU_STATE_EDIT)
-    {
-        menu_edit_adjust(direction, step);
-    }
-#if DPS_USING_SENSOR_FIT
-    else if (s_state == MENU_STATE_FIT_EDIT)
-    {
-        /* 选点数阶段忽略 step、每次 ±1；逐点阶段按 step 调压力 */
-        menu_fit_adjust(direction, step);
-    }
-    else if (s_state == MENU_STATE_TCAL_EDIT)
-    {
-        menu_tcal_adjust(direction, step);
-    }
-#endif
     else
     {
-        /* NORMAL/FEEDBACK：忽略 */
+        int32_t value = s_edit_value;
+
+        if (value < item->min_value)
+        {
+            value = item->min_value;
+        }
+        if (value > item->max_value)
+        {
+            value = item->max_value;
+        }
+
+        menu_item_store_value(item, value);
+
+        if ((item->offset == (uint16_t)offsetof(dps_param_t, range_low)) ||
+            (item->offset == (uint16_t)offsetof(dps_param_t, range_high)))
+        {
+            if (item->offset == (uint16_t)offsetof(dps_param_t, range_low))
+            {
+                s_work.range_out_low = s_work.range_low;
+            }
+            else
+            {
+                s_work.range_out_high = s_work.range_high;
+            }
+            menu_cal_recompute_points();
+        }
+    }
+
+    s_state = MENU_STATE_BROWSE;
+    s_state_ticks = 0U;
+    s_blink_ticks = 0U;
+}
+
+static void menu_up_action(int32_t step)
+{
+    const menu_item_def_t *item;
+
+    s_state_ticks = 0U;
+    s_blink_ticks = 0U;
+
+    switch (s_state)
+    {
+    case MENU_STATE_NORMAL:
+        if (s_up_ticks < MENU_REPEAT_DELAY_TICKS)
+        {
+            menu_cycle_sho(1);
+        }
+        break;
+
+    case MENU_STATE_PIN:
+    {
+        int32_t place = s_pow10[4U - s_pin_cursor];
+        s_pin_value = menu_digit_add(s_pin_value, place, 1);
+        break;
+    }
+
+    case MENU_STATE_BROWSE:
+        menu_browse_move(1);
+        break;
+
+    case MENU_STATE_EDIT:
+        item = menu_current_item();
+        if (item == RT_NULL)
+        {
+            break;
+        }
+        if (item->kind == MENU_KIND_ENUM)
+        {
+            uint8_t n = menu_enum_count(item->enum_id);
+            s_edit_enum_index = (uint8_t)((s_edit_enum_index + 1U) % n);
+        }
+        else if (s_edit_signed)
+        {
+            s_edit_value += step;
+            if (s_edit_value > item->max_value)
+            {
+                s_edit_value = item->max_value;
+            }
+        }
+        else
+        {
+            int32_t place = s_pow10[s_edit_cursor];
+            s_edit_value = menu_digit_add(s_edit_value, place, 1);
+            if (s_edit_value > item->max_value)
+            {
+                s_edit_value = item->max_value;
+            }
+            if (s_edit_value < item->min_value)
+            {
+                s_edit_value = item->min_value;
+            }
+        }
+        break;
+
+    case MENU_STATE_CAL_POINT:
+        if ((s_cal_phase == 0U) && menu_cal_point_editable(s_cal_index))
+        {
+            s_edit_value += step;
+            if (s_edit_value < -19999)
+            {
+                s_edit_value = -19999;
+            }
+            if (s_edit_value > 99999)
+            {
+                s_edit_value = 99999;
+            }
+        }
+        break;
+
+    case MENU_STATE_CHOICE:
+        if (s_choice_kind == MENU_CHOICE_END)
+        {
+            s_choice_index = (uint8_t)((s_choice_index + 1U) % 2U);
+        }
+        else
+        {
+            s_choice_index = (uint8_t)((s_choice_index + 1U) % 3U);
+        }
+        break;
+
+#if DPS_USING_SENSOR_FIT
+    case MENU_STATE_FIT_EDIT:
+        menu_fit_adjust(1, step);
+        break;
+
+    case MENU_STATE_TCAL_EDIT:
+        menu_tcal_adjust(1, step);
+        break;
+#endif
+
+    default:
+        break;
     }
 }
 
-/**
-* @brief  SET 短按：正常态进密码页，密码页进入参数页或动作项，
-*         参数页保存后显示结果提示再回密码页，标定页确认当前点并进入下一点
-* @retval 无
-*/
+static void menu_down_short(void)
+{
+    const menu_item_def_t *item;
+
+    s_state_ticks = 0U;
+    s_blink_ticks = 0U;
+
+    switch (s_state)
+    {
+    case MENU_STATE_NORMAL:
+        menu_cycle_sho(-1);
+        break;
+
+    case MENU_STATE_PIN:
+        s_pin_cursor = (uint8_t)((s_pin_cursor + 1U) % 5U);
+        break;
+
+    case MENU_STATE_BROWSE:
+        menu_browse_move(-1);
+        break;
+
+    case MENU_STATE_EDIT:
+        item = menu_current_item();
+        if (item == RT_NULL)
+        {
+            break;
+        }
+        if (item->kind == MENU_KIND_ENUM)
+        {
+            uint8_t n = menu_enum_count(item->enum_id);
+            s_edit_enum_index = (s_edit_enum_index == 0U) ? (uint8_t)(n - 1U)
+                                                      : (uint8_t)(s_edit_enum_index - 1U);
+        }
+        else if (s_edit_signed)
+        {
+            s_edit_value--;
+            if (s_edit_value < item->min_value)
+            {
+                s_edit_value = item->min_value;
+            }
+        }
+        else
+        {
+            s_edit_cursor = (uint8_t)((s_edit_cursor + 1U) % 5U);
+        }
+        break;
+
+    case MENU_STATE_CAL_POINT:
+        if ((s_cal_phase == 0U) && menu_cal_point_editable(s_cal_index))
+        {
+            s_edit_value--;
+            if (s_edit_value < -19999)
+            {
+                s_edit_value = -19999;
+            }
+        }
+        break;
+
+    case MENU_STATE_CHOICE:
+        if (s_choice_kind == MENU_CHOICE_END)
+        {
+            s_choice_index = (s_choice_index == 0U) ? 1U : 0U;
+        }
+        else
+        {
+            s_choice_index = (s_choice_index == 0U) ? 2U : (uint8_t)(s_choice_index - 1U);
+        }
+        break;
+
+#if DPS_USING_SENSOR_FIT
+    case MENU_STATE_FIT_EDIT:
+        menu_fit_adjust(-1, 1);
+        break;
+
+    case MENU_STATE_TCAL_EDIT:
+        menu_tcal_adjust(-1, 1);
+        break;
+#endif
+
+    default:
+        break;
+    }
+}
+
+static void menu_down_long(int32_t step)
+{
+    const menu_item_def_t *item;
+
+    switch (s_state)
+    {
+    case MENU_STATE_PIN:
+    {
+        int32_t place = s_pow10[4U - s_pin_cursor];
+        s_pin_value = menu_digit_add(s_pin_value, place, -1);
+        s_state_ticks = 0U;
+        break;
+    }
+
+    case MENU_STATE_EDIT:
+        item = menu_current_item();
+        if ((item != RT_NULL) && (item->kind == MENU_KIND_VALUE))
+        {
+            if (s_edit_signed)
+            {
+                s_edit_value -= step;
+                if (s_edit_value < item->min_value)
+                {
+                    s_edit_value = item->min_value;
+                }
+            }
+            else
+            {
+                int32_t place = s_pow10[s_edit_cursor];
+                s_edit_value = menu_digit_add(s_edit_value, place, -1);
+                if (s_edit_value < item->min_value)
+                {
+                    s_edit_value = item->min_value;
+                }
+            }
+        }
+        s_state_ticks = 0U;
+        break;
+
+    case MENU_STATE_BROWSE:
+        menu_browse_move(-1);
+        break;
+
+    case MENU_STATE_CAL_POINT:
+        if ((s_cal_phase == 0U) && menu_cal_point_editable(s_cal_index))
+        {
+            s_edit_value -= step;
+            if (s_edit_value < -19999)
+            {
+                s_edit_value = -19999;
+            }
+        }
+        s_state_ticks = 0U;
+        break;
+
+#if DPS_USING_SENSOR_FIT
+    case MENU_STATE_FIT_EDIT:
+        menu_fit_adjust(-1, step);
+        break;
+
+    case MENU_STATE_TCAL_EDIT:
+        menu_tcal_adjust(-1, step);
+        break;
+#endif
+
+    default:
+        break;
+    }
+}
+
 static void menu_set_short(void)
 {
-    const menu_item_t *item;
-    int32_t *field;
-    param_status_t status;
-
     s_state_ticks = 0U;
 
-    if (s_state == MENU_STATE_SELECT)
+    switch (s_state)
     {
-        item = menu_current_item();
+    case MENU_STATE_NORMAL:
+        s_pin_value = 0;
+        s_pin_cursor = 0U;
+        s_state = MENU_STATE_PIN;
+        s_blink_ticks = 0U;
+        rt_kprintf("menu: pin entry\r\n");
+        break;
 
-        if (item == RT_NULL)
+    case MENU_STATE_PIN:
+        if (s_pin_value == 1)
         {
-            /* P19~P97 等未定义编号：可以选中查看，但不执行任何动作 */
-            rt_kprintf("menu: P%02u undefined\r\n", (unsigned int)s_number);
+            menu_enter_level(MENU_LEVEL_NORMAL);
         }
-        else if ((item->flags & MENU_ITEM_FLAG_ZERO) != 0U)
+        else if (s_pin_value == 16)
         {
-            menu_do_zero();
+            menu_enter_level(MENU_LEVEL_ADVANCED);
         }
-#if DPS_USING_SENSOR_FIT
-        else if ((item->flags & MENU_ITEM_FLAG_TCAL) != 0U)
+        else if (s_pin_value == 66)
         {
-            menu_enter_tcal();
-        }
-        else if ((item->flags & MENU_ITEM_FLAG_FIT) != 0U)
-        {
-            menu_enter_fit();
-        }
-#endif
-        else if ((item->flags & MENU_ITEM_FLAG_ACTION) != 0U)
-        {
-            menu_do_save();
+            menu_enter_level(MENU_LEVEL_PRODUCTION);
         }
         else
         {
-            menu_enter_edit();
+            rt_kprintf("menu: pin wrong\r\n");
+            menu_enter_normal();
         }
-    }
-    else if (s_state == MENU_STATE_EDIT)
-    {
-        item = menu_current_item();
-        if (item == RT_NULL)
+        break;
+
+    case MENU_STATE_BROWSE:
+        menu_enter_edit();
+        break;
+
+    case MENU_STATE_EDIT:
+        menu_edit_confirm();
+        break;
+
+    case MENU_STATE_CHOICE:
+        if (s_choice_kind == MENU_CHOICE_PVZERO)
+        {
+            menu_pvzero_confirm();
+        }
+        else if (s_choice_index == 1U)
+        {
+            menu_commit_work();
+        }
+        else
         {
             menu_enter_normal();
-            return;
         }
+        break;
 
-        field = menu_field_ptr(item);
+    case MENU_STATE_CAL_POINT:
+        menu_cal_confirm();
+        break;
 
-        if (item->number == 3U)
-        {
-            /* P3：编辑值按 P1/P2 显示，写回前换回内部 kPa */
-            const dps_param_t *param = param_get();
-
-            *field = app_measure_display_to_pressure(s_edit_value, param->pressure_unit,
-                                                     param->decimal_point);
-            rt_kprintf("menu: set P%02u = %d (%d kPa)\r\n",
-                       (unsigned int)item->number, (int)s_edit_value, (int)*field);
-        }
-        else
-        {
-            *field = s_edit_value;
-            rt_kprintf("menu: set P%02u = %d\r\n",
-                       (unsigned int)item->number, (int)s_edit_value);
-        }
-
-        /* 参数页按确定立即落盘，保存成功/失败都先显示 800 ms 提示 */
-        status = param_save();
-        if (status == PARAM_OK)
-        {
-            rt_kprintf("menu: param save ok\r\n");
-            menu_report_saved();
-        }
-        else
-        {
-            rt_kprintf("menu: param save failed %d\r\n", (int)status);
-            menu_report_error((int)status, "SAVE FAIL");
-        }
-    }
 #if DPS_USING_SENSOR_FIT
-    else if (s_state == MENU_STATE_FIT_EDIT)
-    {
-        /* P97：选点数阶段开始逐点；逐点阶段采样并进入下一点/完成 */
+    case MENU_STATE_FIT_EDIT:
         menu_fit_confirm();
-    }
-    else if (s_state == MENU_STATE_TCAL_EDIT)
-    {
-        /* P96：按阶段选点数 / 启动温度点采集 / 启动压力点采集 */
+        break;
+
+    case MENU_STATE_TCAL_EDIT:
         menu_tcal_confirm();
-    }
+        break;
 #endif
-    else if (s_state == MENU_STATE_NORMAL)
-    {
-        /* 正常态短按 SET：进入密码页 */
-        rt_kprintf("menu: enter\r\n");
-        menu_enter_select(true);
-    }
-    else
-    {
-        /* FEEDBACK：忽略 */
+
+    default:
+        break;
     }
 }
 
-/**
-* @brief  SET 长按：放弃编辑 / 取消标定 / 退出密码页并返回正常运行态
-* @retval 无
-*/
 static void menu_set_long(void)
 {
     s_state_ticks = 0U;
 
-    if (s_state == MENU_STATE_EDIT)
+    switch (s_state)
     {
-        rt_kprintf("menu: cancel edit\r\n");
+    case MENU_STATE_NORMAL:
+        menu_enter_choice(MENU_CHOICE_PVZERO);
+        break;
+
+    case MENU_STATE_PIN:
+    case MENU_STATE_CHOICE:
         menu_enter_normal();
-    }
+        break;
+
+    case MENU_STATE_BROWSE:
+        rt_kprintf("menu: cancel\r\n");
+        menu_enter_normal();
+        break;
+
+    case MENU_STATE_EDIT:
+        s_state = MENU_STATE_BROWSE;
+        s_state_ticks = 0U;
+        s_blink_ticks = 0U;
+        rt_kprintf("menu: edit cancel\r\n");
+        break;
+
+    case MENU_STATE_CAL_POINT:
+        app_cal_acquire_cancel();
+        s_state = MENU_STATE_BROWSE;
+        s_state_ticks = 0U;
+        rt_kprintf("menu: cal point cancel\r\n");
+        break;
+
 #if DPS_USING_SENSOR_FIT
-    else if (s_state == MENU_STATE_FIT_EDIT)
-    {
+    case MENU_STATE_FIT_EDIT:
         menu_fit_cancel();
-    }
-    else if (s_state == MENU_STATE_TCAL_EDIT)
-    {
+        break;
+
+    case MENU_STATE_TCAL_EDIT:
         menu_tcal_cancel();
-    }
+        break;
 #endif
-    else if (s_state == MENU_STATE_SELECT)
-    {
-        menu_enter_normal();
-    }
-    else
-    {
-        /* NORMAL/FEEDBACK：忽略 */
+
+    default:
+        break;
     }
 }
 
-/**
-* @brief  记录操作失败代码并进入提示态；提示结束后回密码页
-* @param  code   失败码（取绝对值，n>9 时按 9 记录）
-* @param  detail 失败原因短文本（显示在提示框第二行，可为 RT_NULL）
-* @retval 无
-* @note   保存成功由 menu_report_saved() 进入 SAVED 提示态；失败进入本提示态。
-*         失败码同时打印到 RTT 日志 "menu: error E-n"。
-*/
-static void menu_report_error(int code, const char *detail)
-{
-    if (code < 0)
-    {
-        code = -code;
-    }
-    if (code > 9)
-    {
-        code = 9;
-    }
-
-    rt_kprintf("menu: error E-%d %s\r\n", code, (detail != RT_NULL) ? detail : "");
-
-    s_feedback_ok = false;
-    s_feedback_code = (int8_t)code;
-    s_feedback_detail = detail;
-#if DPS_USING_SENSOR_FIT
-    s_view_waiting = false;
-#endif
-    s_state = MENU_STATE_FEEDBACK;
-    s_feedback_ticks = MENU_FEEDBACK_TICKS;
-    s_state_ticks = 0U;
-}
-
-/**
-* @brief  操作成功提示（显示 "SAVED"），800 ms 后回密码页
-* @retval 无
-*/
-static void menu_report_saved(void)
-{
-    s_feedback_ok = true;
-    s_feedback_code = 0;
-    s_feedback_detail = RT_NULL;
-#if DPS_USING_SENSOR_FIT
-    s_view_waiting = false;
-#endif
-    s_state = MENU_STATE_FEEDBACK;
-    s_feedback_ticks = MENU_FEEDBACK_TICKS;
-    s_state_ticks = 0U;
-}
-
-/**
-* @brief  执行保存（P8）并进入结果提示态
-* @retval 无
-*/
-static void menu_do_save(void)
-{
-    param_status_t status = param_save();
-
-    if (status == PARAM_OK)
-    {
-        rt_kprintf("menu: param save ok\r\n");
-        menu_report_saved();
-    }
-    else
-    {
-        rt_kprintf("menu: param save failed %d\r\n", (int)status);
-        menu_report_error((int)status, "SAVE FAIL");
-    }
-}
-
-/**
-* @brief  执行零点清零（P98）：采集当前压力存为 DIFF 并立即保存
-* @retval 无
-* @note   与量产参考工程的“密码 20/25 清零”等效：DIFF = 当前换算压力，
-*         该值不减去旧零点。未标定返回 E-4，采样超时返回 E-3，保存失败沿用 E-1/E-2。
-*         P3 是手动补偿参数，直接编辑同一个 zero_offset 字段。
-*/
-static void menu_do_zero(void)
-{
-    dps_param_t *param = param_get();
-    int32_t pressure;
-    param_status_t status;
-
-    if (!sensor_calibration_valid(param))
-    {
-        rt_kprintf("menu: zero failed, not calibrated\r\n");
-        menu_report_error(4, "NOT CAL");
-        return;
-    }
-
-    if (sensor_get_last_pressure(&pressure) != SENSOR_OK)
-    {
-        rt_kprintf("menu: zero failed, no sample\r\n");
-        menu_report_error(3, "NO SAMPLE");
-        return;
-    }
-
-    param->zero_offset = pressure;
-    rt_kprintf("menu: zero offset=%d\r\n", (int)pressure);
-
-    status = param_save();
-    if (status == PARAM_OK)
-    {
-        menu_report_saved();
-    }
-    else
-    {
-        rt_kprintf("menu: zero save failed %d\r\n", (int)status);
-        menu_report_error((int)status, "SAVE FAIL");
-    }
-}
-
-/**
-* @brief  处理三个按键：UP/DOWN 按下沿 + 连发加速，SET 短按/长按区分
-* @retval 无
-* @note   SET 按下沿不动作，释放时按按住时长决定短按；达到 1 s 先执行长按，
-*         释放时不再重复触发短按。UP/DOWN 按住 0.5 s 后连发，
-*         2 s/4 s/6 s 后步进自动升为 10/100/1000。
-*/
+/*------------------------------------------按键扫描------------------------------------------*/
 static void menu_process_keys(void)
 {
-    bool set_pressed = bsp_key_pressed_event(APP_MENU_KEY_SET);
-    bool up_pressed = bsp_key_pressed_event(APP_MENU_KEY_UP);
-    bool down_pressed = bsp_key_pressed_event(APP_MENU_KEY_DOWN);
+    bool set_press;
+    bool up_press;
+    bool down_press;
 
-    /* 提示态：消费掉所有按键事件，避免恢复后执行排队动作 */
     if (s_state == MENU_STATE_FEEDBACK)
     {
-        s_set_wait_release = false;
-        s_set_handled = false;
+        s_set_held = false;
+        s_set_long_done = false;
         s_set_ticks = 0U;
         s_up_held = false;
         s_down_held = false;
+        s_down_pending = false;
+        s_down_long_done = false;
         s_up_ticks = 0U;
         s_down_ticks = 0U;
+        (void)bsp_key_pressed_event(APP_MENU_KEY_SET);
+        (void)bsp_key_pressed_event(APP_MENU_KEY_UP);
+        (void)bsp_key_pressed_event(APP_MENU_KEY_DOWN);
         return;
     }
 
-    /* UP/DOWN：按下沿先动作一次（步进 1） */
-    if (up_pressed)
+    set_press = bsp_key_pressed_event(APP_MENU_KEY_SET);
+    up_press = bsp_key_pressed_event(APP_MENU_KEY_UP);
+    down_press = bsp_key_pressed_event(APP_MENU_KEY_DOWN);
+
+    if (up_press)
     {
         s_up_held = true;
         s_up_ticks = 0U;
-        menu_handle_up_down(1, 1, true);
+        menu_up_action(1);
     }
 
-    if (down_pressed)
+    if (down_press)
     {
+        const menu_item_def_t *item = menu_current_item();
+
         s_down_held = true;
         s_down_ticks = 0U;
-        menu_handle_up_down(-1, 1, true);
+        s_down_long_done = false;
+        s_down_pending = ((s_state == MENU_STATE_PIN) ||
+                          ((s_state == MENU_STATE_EDIT) && (item != RT_NULL) &&
+                           (item->kind == MENU_KIND_VALUE) && !s_edit_signed));
+
+        if (!s_down_pending)
+        {
+            menu_down_short();
+        }
     }
 
-    /* UP/DOWN：按住连发，按按住时长自动加速 */
     if (s_up_held)
     {
         if (!bsp_key_is_down(APP_MENU_KEY_UP))
@@ -1511,7 +2084,7 @@ static void menu_process_keys(void)
             if ((s_up_ticks >= MENU_REPEAT_DELAY_TICKS) &&
                 (((s_up_ticks - MENU_REPEAT_DELAY_TICKS) % MENU_REPEAT_PERIOD_TICKS) == 0U))
             {
-                menu_handle_up_down(1, menu_repeat_step(s_up_ticks), false);
+                menu_up_action(menu_repeat_step(s_up_ticks));
             }
         }
     }
@@ -1521,6 +2094,11 @@ static void menu_process_keys(void)
         if (!bsp_key_is_down(APP_MENU_KEY_DOWN))
         {
             s_down_held = false;
+            if (s_down_pending && !s_down_long_done)
+            {
+                menu_down_short();
+            }
+            s_down_pending = false;
         }
         else
         {
@@ -1528,65 +2106,53 @@ static void menu_process_keys(void)
             if ((s_down_ticks >= MENU_REPEAT_DELAY_TICKS) &&
                 (((s_down_ticks - MENU_REPEAT_DELAY_TICKS) % MENU_REPEAT_PERIOD_TICKS) == 0U))
             {
-                menu_handle_up_down(-1, menu_repeat_step(s_down_ticks), false);
+                s_down_long_done = true;
+                menu_down_long(menu_repeat_step(s_down_ticks));
             }
         }
     }
 
-    /* SET：按下沿只记录，释放时区分短按；按住 1s 触发长按 */
-    if (set_pressed)
+    if (set_press)
     {
-        s_set_wait_release = true;
-        s_set_handled = false;
+        s_set_held = true;
+        s_set_long_done = false;
         s_set_ticks = 0U;
     }
 
-    if (s_set_wait_release)
+    if (s_set_held)
     {
-        if (bsp_key_is_down(APP_MENU_KEY_SET))
+        uint16_t long_ticks = (s_state == MENU_STATE_NORMAL) ? MENU_NORMAL_LONG_TICKS
+                                                             : MENU_LONG_TICKS;
+
+        if (!bsp_key_is_down(APP_MENU_KEY_SET))
         {
-            if (!s_set_handled)
+            s_set_held = false;
+            if (!s_set_long_done)
             {
-                s_set_ticks++;
-                if (s_set_ticks >= MENU_LONG_PRESS_TICKS)
-                {
-                    s_set_handled = true;
-                    menu_set_long();
-                }
+                menu_set_short();
             }
         }
         else
         {
-            if (!s_set_handled)
+            s_set_ticks++;
+            if ((!s_set_long_done) && (s_set_ticks >= long_ticks))
             {
-                menu_set_short();
+                s_set_long_done = true;
+                menu_set_long();
             }
-
-            s_set_wait_release = false;
-            s_set_handled = false;
-            s_set_ticks = 0U;
         }
     }
 }
 
-/**
-* @brief  状态计时：菜单超时与操作结果提示
-* @retval 无
-* @note   标定页（CAL_EDIT/FIT_EDIT/TCAL_EDIT）不参与 30 s 超时；
-*         TCAL_EDIT 的等待阶段由 menu_tcal_poll() 按节拍推进。
-*/
+/*------------------------------------------状态推进------------------------------------------*/
 static void menu_update_state(void)
 {
-    if ((s_state == MENU_STATE_SELECT) || (s_state == MENU_STATE_EDIT))
+    s_blink_ticks++;
+    if (s_blink_ticks >= (MENU_BLINK_TICKS * 2U))
     {
-        s_state_ticks++;
-        if (s_state_ticks >= MENU_IDLE_TIMEOUT_TICKS)
-        {
-            rt_kprintf("menu: timeout\r\n");
-            menu_enter_normal();
-            return;
-        }
+        s_blink_ticks = 0U;
     }
+    s_blink_hide = (s_blink_ticks >= MENU_BLINK_TICKS);
 
     if (s_state == MENU_STATE_FEEDBACK)
     {
@@ -1595,118 +2161,166 @@ static void menu_update_state(void)
             s_feedback_ticks--;
             if (s_feedback_ticks == 0U)
             {
-                /* 所有参数/动作/标定结果提示结束后都回密码页 */
-                menu_enter_select(false);
+                if (s_feedback_return == MENU_STATE_NORMAL)
+                {
+                    menu_enter_normal();
+                }
+                else
+                {
+                    s_state = MENU_STATE_BROWSE;
+                    s_state_ticks = 0U;
+                }
             }
         }
-    }
-    else
-    {
-        /* NORMAL/SELECT/EDIT/CAL_EDIT/FIT_EDIT：只靠按键事件推进 */
-#if DPS_USING_SENSOR_FIT
-        if (s_state == MENU_STATE_TCAL_EDIT)
-        {
-            menu_tcal_poll();                       /* 推进等待中的温度/原始码采集 */
-        }
-#endif
-    }
-}
-
-/*------------------------------------------显示视图-------------------------------------------*/
-/**
-* @brief  参数编号对应的显示名称
-* @param  number P 编号
-* @retval 名称；未定义编号返回 RT_NULL
-*/
-static const char *menu_item_name(uint8_t number)
-{
-    switch (number)
-    {
-    case 1U:   return "PRESSURE UNIT";
-    case 2U:   return "DECIMAL POINT";
-    case 3U:   return "MANUAL COMP";
-    case 8U:   return "SAVE ALL";
-    case 9U:   return "DISPLAY MODE";
-    case 10U:  return "CYL DIAMETER";
-    case 11U:  return "CYL COUNT";
-    case 12U:  return "ACCEL RATIO";
-    case 13U:  return "PLATFORM WT";
-    case 14U:  return "RESERVED 14";
-    case 15U:  return "RESERVED 15";
-    case 17U:  return "FILTER TIME";
-    case 96U:  return "TEMP COMP";
-    case 97U:  return "MULTI POINT";
-    case 98U:  return "ZERO SET";
-    case 99U:  return "3 POINT CAL";
-    default:   return RT_NULL;
-    }
-}
-
-/**
-* @brief  填充选号页信息（也作为提示态的背景页）
-* @param  info 输出
-* @retval 无
-*/
-static void menu_view_fill_select(app_menu_view_info_t *info)
-{
-    const menu_item_t *item = menu_current_item();
-
-    info->view = APP_MENU_VIEW_SELECT;
-    info->number = s_number;
-    info->name = RT_NULL;
-    info->value = 0;
-    info->min_value = 0;
-    info->max_value = 0;
-    info->decimals = 0U;
-    info->unit = DISPLAY_UNIT_NONE;
-    info->action_item = false;
-    info->enum_item = false;
-    info->value_valid = true;
-
-    if (item == RT_NULL)
-    {
-        /* 未定义编号：可以选中查看，但 SET 不执行动作 */
         return;
     }
 
-    info->name = menu_item_name(s_number);
-    info->min_value = item->min_value;
-    info->max_value = item->max_value;
-    info->decimals = item->decimals;
-    info->action_item = ((item->flags & (MENU_ITEM_FLAG_ACTION | MENU_ITEM_FLAG_ZERO |
-                                          MENU_ITEM_FLAG_FIT | MENU_ITEM_FLAG_TCAL)) != 0U);
-    info->enum_item = (s_number == 9U);
-
-    if ((!info->action_item) && (item->flags == 0U))
+    /* 校正点采集等待 */
+    if (s_state == MENU_STATE_CAL_POINT)
     {
-        if (s_number == 3U)
-        {
-            /* P3 存 kPa，选号页/编辑页都按 P1 单位、P2 小数位显示 */
-            const dps_param_t *param = param_get();
-            uint8_t decimals = 0U;
-            int32_t limit = menu_comp_display_limit();
+        menu_cal_poll();
+    }
+#if DPS_USING_SENSOR_FIT
+    if (s_state == MENU_STATE_TCAL_EDIT)
+    {
+        menu_tcal_poll();
+    }
+#endif
 
-            info->value = menu_comp_display_value(&decimals);
-            info->decimals = decimals;
-            info->unit = app_menu_view_unit_from_code(param->pressure_unit);
-            info->min_value = -limit;
-            info->max_value = limit;
+    /* 超时：标定页不参与 */
+    if ((s_state == MENU_STATE_PIN) ||
+        (s_state == MENU_STATE_BROWSE) ||
+        (s_state == MENU_STATE_EDIT) ||
+        (s_state == MENU_STATE_CHOICE))
+    {
+        uint16_t limit;
+
+        s_state_ticks++;
+        if ((s_state == MENU_STATE_PIN) ||
+            ((s_state == MENU_STATE_CHOICE) && (s_choice_kind == MENU_CHOICE_PVZERO)))
+        {
+            limit = MENU_TIMEOUT_SHORT_TICKS;
         }
         else
         {
-            info->value = *menu_field_ptr(item);
+            limit = MENU_TIMEOUT_MENU_TICKS;
+        }
+
+        if (s_state_ticks >= limit)
+        {
+            rt_kprintf("menu: timeout\r\n");
+            menu_enter_normal();
         }
     }
 }
 
-/**
-* @brief  把当前菜单状态翻译成视图信息
-* @param  info 输出
-* @retval 无
-*/
+/*------------------------------------------页面模型------------------------------------------*/
+static uint8_t menu_edit_cursor_left(void)
+{
+    uint8_t digits = 0U;
+    uint32_t mag;
+    uint8_t total;
+
+    /* 与页面模型相同的数值格式：按十进制位数（至少小数位+1）计算，带负号时左移 1 位 */
+    mag = (s_edit_value < 0) ? (uint32_t)(-(int64_t)s_edit_value) : (uint32_t)s_edit_value;
+
+    do
+    {
+        digits++;
+        mag /= 10U;
+    } while (mag != 0U);
+
+    if (digits <= (uint8_t)s_edit_decimals)
+    {
+        digits = (uint8_t)(s_edit_decimals + 1U);
+    }
+
+    total = digits;
+
+    if (s_edit_cursor >= total)
+    {
+        return DISPLAY_CURSOR_NONE;
+    }
+
+    if (s_edit_value < 0)
+    {
+        return (uint8_t)(1U + (total - 1U - s_edit_cursor));
+    }
+
+    return (uint8_t)(total - 1U - s_edit_cursor);
+}
+
+static void menu_view_fill_item(app_menu_view_info_t *info, const menu_item_def_t *item, bool edit)
+{
+    uint8_t decimals = 0U;
+    display_unit_t unit = DISPLAY_UNIT_NONE;
+
+    info->prompt = item->prompt;
+    info->cursor_pos = DISPLAY_CURSOR_NONE;
+
+    if (item->kind == MENU_KIND_ENUM)
+    {
+        uint8_t idx;
+
+        if (edit)
+        {
+            idx = s_edit_enum_index;
+        }
+        else if (item->offset == MENU_OFFSET_TRANSIENT)
+        {
+            idx = s_restore_factory ? 1U : 0U;
+        }
+        else
+        {
+            int32_t *field = menu_item_field(item);
+            idx = menu_enum_index_of(item->enum_id, (field != RT_NULL) ? *field : 0);
+        }
+
+        info->text = menu_enum_text(item->enum_id, idx);
+        info->value = menu_enum_value(item->enum_id, idx);
+    }
+    else if (edit)
+    {
+        info->value = s_edit_value;
+        info->decimals = s_edit_decimals;
+        info->unit = s_edit_unit;
+    }
+    else if ((item->kind == MENU_KIND_END) || (item->kind == MENU_KIND_FIT) ||
+             (item->kind == MENU_KIND_TCAL))
+    {
+        /* 动作项没有读写字段，浏览时只显示提示，不误显示零偏移字段 */
+        info->text = "--";
+        info->value = 0;
+    }
+    else
+    {
+        info->value = menu_item_display_value(item, &decimals, &unit);
+        info->decimals = decimals;
+        info->unit = unit;
+    }
+
+    info->min_value = item->min_value;
+    info->max_value = item->max_value;
+
+    if (edit && (item->kind == MENU_KIND_VALUE))
+    {
+        info->decimals = s_edit_decimals;
+        info->unit = s_edit_unit;
+        if (s_edit_signed)
+        {
+            info->cursor_pos = DISPLAY_CURSOR_NONE;
+        }
+        else
+        {
+            info->cursor_pos = menu_edit_cursor_left();
+        }
+    }
+}
+
 static void menu_view_build(app_menu_view_info_t *info)
 {
     memset(info, 0, sizeof(*info));
+    info->cursor_pos = DISPLAY_CURSOR_NONE;
     info->value_valid = true;
 
     switch (s_state)
@@ -1715,15 +2329,88 @@ static void menu_view_build(app_menu_view_info_t *info)
         info->view = APP_MENU_VIEW_NORMAL;
         break;
 
-    case MENU_STATE_SELECT:
-        menu_view_fill_select(info);
+    case MENU_STATE_PIN:
+        info->view = APP_MENU_VIEW_PIN;
+        info->prompt = "PIN";
+        info->value = s_pin_value;
+        info->cursor_pos = s_pin_cursor;
+        info->blink_hide = s_blink_hide;
         break;
 
-    case MENU_STATE_EDIT:
-        menu_view_fill_select(info);
-        info->view = APP_MENU_VIEW_EDIT;
-        info->value = s_edit_value;         /* 编辑中的值，尚未写回参数 */
+    case MENU_STATE_BROWSE:
+    {
+        const menu_item_def_t *item = menu_current_item();
+        info->view = APP_MENU_VIEW_ITEM;
+        if (item != RT_NULL)
+        {
+            menu_view_fill_item(info, item, false);
+        }
         break;
+    }
+
+    case MENU_STATE_EDIT:
+    {
+        const menu_item_def_t *item = menu_current_item();
+        info->view = APP_MENU_VIEW_EDIT;
+        if (item != RT_NULL)
+        {
+            menu_view_fill_item(info, item, true);
+            info->blink_hide = s_blink_hide;
+        }
+        break;
+    }
+
+    case MENU_STATE_CHOICE:
+        info->view = APP_MENU_VIEW_CHOICE;
+        info->prompt = (s_choice_kind == MENU_CHOICE_END) ? "End" : "P=0";
+        info->text = (s_choice_kind == MENU_CHOICE_END)
+                         ? s_end_text[(s_choice_index < 2U) ? s_choice_index : 0U]
+                         : s_pvzero_text[(s_choice_index < 3U) ? s_choice_index : 0U];
+        break;
+
+    case MENU_STATE_CAL_POINT:
+    {
+        const menu_item_def_t *item = menu_current_item();
+        bool show_raw = (s_cal_phase != 0U) ||
+                        (((rt_tick_get() / rt_tick_from_millisecond(1000)) & 1U) != 0U);
+        int32_t unit_code;
+        int32_t dot;
+        uint8_t decimals;
+        display_unit_t unit;
+
+        info->view = APP_MENU_VIEW_CAL_POINT;
+        info->index = (uint8_t)(s_cal_index + 1U);
+        info->total = (uint8_t)s_work.cal_point_count;
+
+        menu_current_unit(2U, &unit_code, &dot);
+
+        if (show_raw)
+        {
+            info->prompt = "A/d";
+            info->value = s_cal_raw;
+            info->decimals = 0U;
+            info->unit = DISPLAY_UNIT_NONE;
+            info->waiting = (s_cal_phase == 1U);
+            if (s_cal_phase == 1U)
+            {
+                info->blink_hide = s_blink_hide;
+            }
+        }
+        else
+        {
+            info->prompt = (item != RT_NULL) ? item->prompt : "AdL";
+            info->value = s_edit_value;
+            decimals = (uint8_t)dot;
+            info->decimals = decimals;
+            unit = app_menu_view_unit_from_code(unit_code);
+            info->unit = unit;
+            if (menu_cal_point_editable(s_cal_index))
+            {
+                info->cursor_pos = DISPLAY_CURSOR_NONE;
+            }
+        }
+        break;
+    }
 
 #if DPS_USING_SENSOR_FIT
     case MENU_STATE_FIT_EDIT:
@@ -1731,91 +2418,74 @@ static void menu_view_build(app_menu_view_info_t *info)
         {
             info->view = APP_MENU_VIEW_COUNT;
             info->number = 97U;
-            info->name = "PRESSURE POINTS";
-            info->value = (int32_t)s_fit_count;
-            info->min_value = (int32_t)APP_MENU_FIT_POINTS_MIN;
-            info->max_value = (int32_t)APP_MENU_FIT_POINTS_MAX;
+            info->name = "FIT POINTS";
+            info->value = s_fit_count;
+            info->min_value = APP_MENU_FIT_POINTS_MIN;
+            info->max_value = APP_MENU_FIT_POINTS_MAX;
         }
         else
         {
             info->view = APP_MENU_VIEW_FIT_POINT;
             info->number = 97U;
-            info->name = menu_item_name(97U);
+            info->index = (uint8_t)(s_fit_index + 1U);
+            info->total = s_fit_count;
             info->value = s_edit_value;
             info->decimals = 2U;
             info->unit = DISPLAY_UNIT_MPA;
-            info->index = (uint8_t)(s_fit_index + 1U);
-            info->total = s_fit_count;
-            info->waiting = s_view_waiting;
+            info->waiting = false;
         }
         break;
 
     case MENU_STATE_TCAL_EDIT:
-        switch (s_tcal_phase)
+        if (s_tcal_phase == MENU_TCAL_COUNT_M)
         {
-        case MENU_TCAL_COUNT_M:
             info->view = APP_MENU_VIEW_COUNT;
             info->number = 96U;
-            info->name = "PRESSURE POINTS";
-            info->value = (int32_t)s_tcal_m;
-            info->min_value = (int32_t)APP_MENU_FIT_POINTS_MIN;
-            info->max_value = (int32_t)APP_MENU_FIT_POINTS_MAX;
-            break;
-
-        case MENU_TCAL_COUNT_N:
+            info->name = "FIT POINTS";
+            info->value = s_tcal_m;
+            info->min_value = APP_MENU_FIT_POINTS_MIN;
+            info->max_value = APP_MENU_FIT_POINTS_MAX;
+        }
+        else if (s_tcal_phase == MENU_TCAL_COUNT_N)
+        {
             info->view = APP_MENU_VIEW_COUNT;
             info->number = 96U;
-            info->name = "TEMPERATURE POINTS";
-            info->value = (int32_t)s_tcal_n;
-            info->min_value = (int32_t)APP_MENU_TCAL_N_MIN;
-            info->max_value = (int32_t)APP_MENU_TCAL_N_MAX;
-            break;
-
-        case MENU_TCAL_TEMP:
-        case MENU_TCAL_TEMP_WAIT:
+            info->name = "TEMP POINTS";
+            info->value = s_tcal_n;
+            info->min_value = APP_MENU_TCAL_N_MIN;
+            info->max_value = APP_MENU_TCAL_N_MAX;
+        }
+        else if ((s_tcal_phase == MENU_TCAL_TEMP) || (s_tcal_phase == MENU_TCAL_TEMP_WAIT))
         {
             int32_t t_01c = 0;
-            bool temp_valid = sensor_get_temperature(&t_01c);
-
             info->view = APP_MENU_VIEW_TCAL_TEMP;
             info->number = 96U;
-            info->name = "STABILIZE TEMP";
-            info->value = temp_valid ? t_01c : 0;
-            info->value_valid = temp_valid;
-            info->decimals = 1U;
-            info->unit = DISPLAY_UNIT_C;
             info->index = (uint8_t)(s_tcal_ti + 1U);
             info->total = s_tcal_n;
+            info->value_valid = sensor_get_temperature(&t_01c);
+            info->value = t_01c;
+            info->decimals = 1U;
+            info->unit = DISPLAY_UNIT_C;
             info->waiting = (s_tcal_phase == MENU_TCAL_TEMP_WAIT);
-            break;
         }
-
-        case MENU_TCAL_POINT:
-        case MENU_TCAL_POINT_WAIT:
+        else
+        {
             info->view = APP_MENU_VIEW_TCAL_POINT;
             info->number = 96U;
-            info->name = "APPLY PRESSURE";
+            info->index = (uint8_t)(s_tcal_ti + 1U);
+            info->point = (uint8_t)(s_tcal_pi + 1U);
+            info->point_total = s_tcal_m;
+            info->cells = (uint16_t)(s_tcal_m * s_tcal_n);
+            info->filled = (uint16_t)(s_tcal_ti * s_tcal_m + s_tcal_pi);
             info->value = s_edit_value;
             info->decimals = 2U;
             info->unit = DISPLAY_UNIT_MPA;
-            info->index = (uint8_t)(s_tcal_ti + 1U);
-            info->total = s_tcal_n;
-            info->point = (uint8_t)(s_tcal_pi + 1U);
-            info->point_total = s_tcal_m;
-            info->filled = (uint16_t)((uint16_t)s_tcal_ti * s_tcal_m + s_tcal_pi);
-            info->cells = (uint16_t)((uint16_t)s_tcal_m * s_tcal_n);
             info->waiting = (s_tcal_phase == MENU_TCAL_POINT_WAIT);
-            break;
-
-        default:
-            info->view = APP_MENU_VIEW_NORMAL;
-            break;
         }
         break;
-#endif /* DPS_USING_SENSOR_FIT */
+#endif
 
     case MENU_STATE_FEEDBACK:
-        menu_view_fill_select(info);
         info->view = APP_MENU_VIEW_FEEDBACK;
         info->toast_ok = s_feedback_ok;
         info->toast_code = s_feedback_code;
@@ -1828,10 +2498,6 @@ static void menu_view_build(app_menu_view_info_t *info)
     }
 }
 
-/**
-* @brief  立即刷新一屏
-* @retval 无
-*/
 static void menu_view_refresh(void)
 {
     app_menu_view_info_t info;
@@ -1840,15 +2506,15 @@ static void menu_view_refresh(void)
     app_menu_view_show(&info);
 }
 
-/**
-* @brief  按节拍刷新显示（正常页 500 ms，菜单页 100 ms）
-* @retval 无
-* @note   菜单线程 10 ms 扫描一次；显示刷新与按键扫描解耦，避免每拍都刷 SPI。
-*/
 static void menu_view_tick(void)
 {
     rt_tick_t now = rt_tick_get();
-    rt_tick_t period = (s_state == MENU_STATE_NORMAL) ? 500U : 100U;
+    rt_tick_t period = 100U;
+
+    if (s_state == MENU_STATE_NORMAL)
+    {
+        period = app_measure_alarm_active() ? 100U : 500U; /* 超量程闪烁时加快刷新，避免与 500 ms 相位同步 */
+    }
 
     if ((rt_tick_t)(now - s_view_last_tick) < rt_tick_from_millisecond((rt_int32_t)period))
     {
@@ -1859,11 +2525,7 @@ static void menu_view_tick(void)
     menu_view_refresh();
 }
 
-/**
-* @brief  菜单线程入口：10 ms 扫描按键并推进状态机
-* @param  parameter 未使用
-* @retval 无
-*/
+/*------------------------------------------线程入口------------------------------------------*/
 static void menu_thread_entry(void *parameter)
 {
     (void)parameter;
@@ -1872,20 +2534,19 @@ static void menu_thread_entry(void *parameter)
     menu_log_model();
 #endif
 
-    menu_view_refresh();                    /* 上电先显示正常测量页 */
+    menu_view_refresh();
     s_view_last_tick = rt_tick_get();
 
     for (;;)
     {
         bsp_key_scan();
+        display_service();
         menu_process_keys();
         menu_update_state();
 #if DPS_USING_SENSOR_FIT
-        /* 485 前端的拟合请求在这里执行：拟合链约 604 B 栈，通信线程放不下 */
         (void)app_cal_service();
 #endif
 #if DPS_USING_LOG && DPS_USING_RTT
-        /* 日志并入菜单线程：省一个 448 B 栈 + 120 B TCB；日志链 324 B < 本线程最深 604 B */
         app_log_service();
 #endif
         menu_view_tick();
@@ -1893,49 +2554,30 @@ static void menu_thread_entry(void *parameter)
     }
 }
 
-/**
-* @brief  初始化并启动参数菜单线程
-* @retval RT_EOK 成功；其他值为 rt_thread_init 失败码
-*/
 rt_err_t app_menu_init(void)
 {
     rt_err_t result;
 
     s_state = MENU_STATE_NORMAL;
-    s_number = MENU_NUMBER_MIN;
-    s_edit_value = 0;
     s_state_ticks = 0U;
-    s_feedback_ticks = 0U;
-    s_feedback_code = 0;
-    s_feedback_detail = RT_NULL;
-#if DPS_USING_SENSOR_FIT
-    s_view_waiting = false;
-#endif
+    s_blink_ticks = 0U;
+    s_visible_count = 0U;
+    s_item_index = 0U;
+    s_work_active = false;
+    s_restore_factory = false;
     s_view_last_tick = 0U;
-#if DPS_USING_SENSOR_FIT
-    s_fit_phase = MENU_FIT_COUNT;
-    s_fit_count = APP_MENU_FIT_POINTS_DEFAULT;
-    s_fit_index = 0U;
-    s_tcal_phase = MENU_TCAL_COUNT_M;
-    s_tcal_ti = 0U;
-    s_tcal_pi = 0U;
-#endif
-    s_set_wait_release = false;
-    s_set_handled = false;
-    s_set_ticks = 0U;
-    s_up_held = false;
-    s_down_held = false;
-    s_up_ticks = 0U;
-    s_down_ticks = 0U;
 
-    result = rt_thread_init(&s_menu_thread, "menu",
-                            menu_thread_entry, RT_NULL,
-                            s_menu_stack, sizeof(s_menu_stack),
-                            MENU_THREAD_PRIORITY, MENU_THREAD_TIMESLICE);
+    result = rt_thread_init(&s_menu_thread,
+                            "menu",
+                            menu_thread_entry,
+                            RT_NULL,
+                            s_menu_stack,
+                            sizeof(s_menu_stack),
+                            MENU_THREAD_PRIORITY,
+                            MENU_THREAD_TIMESLICE);
     if (result == RT_EOK)
     {
-        rt_thread_startup(&s_menu_thread);
-        rt_kprintf("menu: thread started\r\n");
+        result = rt_thread_startup(&s_menu_thread);
     }
 
     return result;

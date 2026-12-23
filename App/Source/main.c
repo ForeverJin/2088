@@ -56,9 +56,9 @@ static void idle_hook_feed_iwdg(void)
 * @param  parameter 线程参数（未使用）
 * @retval 无
 * @note   传感器单读者：只有本线程访问压力 ADC 总线（JHM1400F 硬件 SPI1）；
-*         按键标定（P97/P96）只读取本线程维护的“最近原始值”快照，不需要互斥量。
+*         按键标定（AdL~AdH/P96/P97）只读取本线程维护的“最近原始值”快照，不需要互斥量。
 *         处理链：sensor_temp_update（每秒一次，GX1832）
-*         → sensor_read → app_measure_update（P17 滤波 / P9 换算）。
+*         → sensor_read → app_measure_update（COE/FIL/ZrO/dAL 与 Unt/dot 换算）。
 *         周期性状态输出由日志服务（app_log.c，运行在菜单线程）负责。
 */
 static void app_thread_entry(void *parameter)
@@ -72,10 +72,7 @@ static void app_thread_entry(void *parameter)
     {
         /* GX1832 温度：非阻塞状态机，先发起转换、约 800 ms 后由后续调用读回。
          * 温度更新到 sensor 层后，曲面模型（n>1）才有可用的温度输入。 */
-        /* 临时诊断：暂时关闭 GX1832 温度采集 */
-#if 0
         (void)sensor_temp_update();
-#endif
 
         if (sensor_read(&sample, param_get(), SENSOR_READY_TIMEOUT_MS) == SENSOR_OK)
         {
@@ -123,7 +120,7 @@ int main(void)
     bsp_key_init();
 
     /* RS485 方向脚 + UART2 硬件初始化：默认接收态、9600-8N1。
-     * 从站地址/波特率在 param_init() 之后由 app_modbus_init() 按 P14/P15 应用。 */
+     * 从站地址/波特率/校验在 param_init() 之后由 app_modbus_init() 按 Adr/bot/Pty 应用。 */
     bsp_rs485_init();
 
     /* 显示抽象层：后端由 rtconfig.h 的 DPS_DISPLAY_PANEL 条件编译选择。
@@ -136,6 +133,9 @@ int main(void)
     {
         rt_kprintf("display: %s ready\r\n", display_name());
     }
+    /* PVD 电源监测：VDD 跌破阈值时中断里关 LCD 偏压/背光，避免掉电花屏。
+     * 必须在 display_init() 之后（中断会调 display_power_off/on）。 */
+    pvd_init();
 #if DPS_DISPLAY_SELFTEST
     display_test_pattern();
 #endif
@@ -158,13 +158,13 @@ int main(void)
     rt_kprintf("temp: GX1832 on PA3 (1-Wire) ready\r\n");
 
     /* 参数加载：优先读 Flash 最后两页（A/B 双槽）；无合法记录时写入默认值。
-     * 菜单中选中 P8 并确认时调用 param_save() 保存全部参数。 */
+     * 面板菜单在 End=SAVE 时调用 param_save() 保存全部参数。 */
     if (param_init() != PARAM_OK)
     {
         rt_kprintf("!!! param init failed, running with defaults\r\n");
     }
 
-    /* RS485 / Modbus RTU 从站：按 P14/P15 应用从站地址与波特率，建 485 线程。
+    /* RS485 / Modbus RTU 从站：按 Adr/bot/Pty 应用从站地址、波特率与校验，建 485 线程。
      * 必须在 param_init() 之后（要读参数）与 bsp_rs485_init() 之后（UART2 已就绪）。 */
     if (app_modbus_init() != RT_EOK)
     {

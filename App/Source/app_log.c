@@ -84,19 +84,18 @@ static void app_log_format_temp(char *buf, rt_size_t size)
 static void app_log_report(void)
 {
     app_measure_t meas;
-    int32_t weight;
     int32_t pressure_centi;
+    int32_t pressure_abs;
     unsigned long uptime;
     char temp_text[8];
 
     app_measure_snapshot(&meas);
     app_log_format_temp(temp_text, sizeof(temp_text));
 
-    /* W 始终按 P10～P13 换算重量，与 P9 无关；这样压力模式下也能看到称重结果 */
-    weight = app_measure_pressure_to_weight(meas.pressure, param_get());
-
-    /* 内部压力是 kPa，日志沿用文档口径 0.01 MPa */
-    pressure_centi = (meas.pressure + 5) / 10;
+    /* 内部压力是 kPa，日志沿用文档口径 0.01 MPa；允许负值 */
+    pressure_centi = (meas.pressure >= 0) ? ((meas.pressure + 5) / 10)
+                                          : ((meas.pressure - 5) / 10);
+    pressure_abs = (pressure_centi < 0) ? -pressure_centi : pressure_centi;
 
     uptime = (unsigned long)(rt_tick_get() / RT_TICK_PER_SECOND);
     if (uptime > APP_LOG_UPTIME_MAX)
@@ -106,19 +105,18 @@ static void app_log_report(void)
 
     if (meas.valid)
     {
-        rt_kprintf("L %lus P=%d.%02d W=%d.%02d r=%d c=1 s=%u T=%s\r\n",
+        rt_kprintf("L %lus P=%s%d.%02d r=%d c=1 s=%u T=%s\r\n",
                    uptime,
-                   (int)(pressure_centi / 100),
-                   (int)(pressure_centi % 100),
-                   (int)(weight / 100),
-                   (int)(weight % 100),
+                   (pressure_centi < 0) ? "-" : "",
+                   (int)(pressure_abs / 100),
+                   (int)(pressure_abs % 100),
                    (int)meas.raw,
                    meas.saturated ? 1U : 0U,
                    temp_text);
     }
     else
     {
-        rt_kprintf("L %lus P=---- W=---- r=%d c=0 s=%u T=%s\r\n",
+        rt_kprintf("L %lus P=---- r=%d c=0 s=%u T=%s\r\n",
                    uptime,
                    (int)meas.raw,
                    meas.saturated ? 1U : 0U,

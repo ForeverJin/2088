@@ -19,6 +19,7 @@
 #include "interrupts.h"
 #include "dps_rtt.h"
 #include "bsp_rs485.h"
+#include "display.h"
 
 /*------------------------------------------variables-------------------------------------------*/
 /* Nano头文件未导出当前线程指针（cpuport.c同样自行extern） */
@@ -63,6 +64,40 @@ void SVC_Handler(void)
 void UART2_IRQHandler(void)
 {
     bsp_rs485_rx_isr();
+}
+
+/**
+* @brief  PVD 电源监测中断（欠压消隐 / 恢复显示）
+* @retval 无
+* @note   PVD_STATUS=1 表示 VDD 低于阈值：立即关 LCD 偏压和背光，避免掉电过程中
+*         显示花屏；回升到阈值以上（上升沿 3.09V）再恢复显示。
+*         显示层 power_off/power_on 只用 GPIO 位操作，不调用 RT-Thread API。
+*/
+void PVD_IRQHandler(void)
+{
+    static volatile bool s_power_low = false;
+
+    if (std_pmu_get_pvd_interrupt_enable() && std_pmu_get_pvd_interrupt_flag())
+    {
+        std_pmu_clear_pvd_interrupt_flag();
+
+        if (std_pmu_get_pvd_status())
+        {
+            if (!s_power_low)
+            {
+                s_power_low = true;
+                display_power_off();
+            }
+        }
+        else
+        {
+            if (s_power_low)
+            {
+                s_power_low = false;
+                display_power_on();
+            }
+        }
+    }
 }
 
 /******************************************************************************/

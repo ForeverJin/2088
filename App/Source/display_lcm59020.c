@@ -36,11 +36,15 @@
 #if DPS_DISPLAY_LCM59020
 
 #include <string.h>
+#include <rtthread.h>
 #include "display_lcm59020.h"
 #include "ht1620.h"
 #include "dps_board.h"
 
 /*-------------------------------------------defines--------------------------------------------*/
+/* SYS_EN 后到 LCD ON 的等待：32.768 kHz 晶振起振慢（实测约 2 s），起振前开 LCD 会花屏。
+ * 非阻塞：初始化只记节拍并清显存，LCD ON 与背光由 lcm59020_service()（菜单线程 10 ms 周期）延时完成。 */
+#define LCM59020_OSC_STABLE_MS          (3000U)
 
 /*-----------------------------------------type define------------------------------------------*/
 /**
@@ -57,6 +61,14 @@ typedef struct
 /*-------------------------------------------variables------------------------------------------*/
 /* 影子 RAM：索引 = HT1620 SEG 号（0~31），bit0~bit3 = COM0~COM3 */
 static uint8_t s_lcd_ram[LCM59020_SEG_COUNT];
+
+/* 背光目标状态（掉电消隐时硬件关断，恢复时按此状态还原） */
+static bool s_backlight_on = true;
+
+/* 上电非阻塞开屏状态：s_lcd_on_pending=等待晶振稳定，s_osc_tick=开始计时节拍 */
+static volatile bool s_lcd_on_pending = false;
+static volatile bool s_power_low = false;
+static volatile rt_tick_t s_osc_tick = 0;
 
 /**
 * 数码管段表：行=D1~D8，列=A~G。
@@ -190,18 +202,35 @@ static const uint8_t s_char_masks[96] =
     ['D' - 0x20] = 0x5EU,   /* BCDEG */
     ['E' - 0x20] = 0x79U,   /* ADEFG */
     ['F' - 0x20] = 0x71U,   /* AEFG */
+    ['G' - 0x20] = 0x3DU,   /* ACDEF，7 段近似 */
     ['H' - 0x20] = 0x76U,   /* BCEFG */
+    ['I' - 0x20] = 0x06U,   /* BC，7 段近似 */
+    ['K' - 0x20] = 0x76U,   /* BCEFG，7 段近似 */
     ['L' - 0x20] = 0x38U,   /* DEF */
+    ['M' - 0x20] = 0x37U,   /* ABCEF，7 段近似 */
+    ['N' - 0x20] = 0x54U,   /* CEG，7 段近似（小写 n 形） */
+    ['O' - 0x20] = 0x3FU,   /* ABCDEF，同 0 */
     ['P' - 0x20] = 0x73U,   /* ABEFG */
+    ['R' - 0x20] = 0x77U,   /* ABCEFG，7 段近似 */
+    ['S' - 0x20] = 0x6DU,   /* ACDFG，同 5 */
     ['U' - 0x20] = 0x3EU,   /* BCDEF */
+    ['V' - 0x20] = 0x3EU,   /* BCDEF，7 段近似 */
+    ['Y' - 0x20] = 0x6EU,   /* BCDEFG，7 段近似 */
+    ['Z' - 0x20] = 0x5BU,   /* ABDEG，同 2 */
     ['a' - 0x20] = 0x77U,   /* ABCEFG */
     ['b' - 0x20] = 0x7CU,   /* CDEFG */
     ['c' - 0x20] = 0x58U,   /* DEG */
     ['d' - 0x20] = 0x5EU,   /* BCDEG */
+    ['g' - 0x20] = 0x6FU,   /* ABCDFG，7 段近似 */
     ['h' - 0x20] = 0x74U,   /* CEFG */
+    ['n' - 0x20] = 0x54U,   /* CEG */
+    ['o' - 0x20] = 0x5CU,   /* CDEG */
     ['r' - 0x20] = 0x50U,   /* EG */
     ['t' - 0x20] = 0x78U,   /* DEFG */
     ['u' - 0x20] = 0x3EU,   /* BCDEF */
+    ['y' - 0x20] = 0x6EU,   /* BCDEFG，7 段近似 */
+    ['/' - 0x20] = 0x46U,   /* BCG，7 段近似 */
+    ['=' - 0x20] = 0x40U,   /* G，7 段近似 */
 };
 
 /**
@@ -222,14 +251,14 @@ static uint8_t lcm59020_char_mask(char ch)
 }
 
 /**
-* @brief  配置背光使能引脚（PB7，推挽输出，默认点亮）
+* @brief  配置背光使能引脚（PB7，推挽输出，默认熄灭，等 LCD 偏压打开后再点亮）
 * @retval 无
 */
 static void lcm59020_backlight_init(void)
 {
     std_gpio_init_t gpio;
 
-    std_gpio_set_pin(DPS_LCD_BL_PORT, DPS_LCD_BL_PIN);
+    std_gpio_reset_pin(DPS_LCD_BL_PORT, DPS_LCD_BL_PIN);
     std_gpio_struct_init(&gpio);
     gpio.pin = DPS_LCD_BL_PIN;
     gpio.mode = GPIO_MODE_OUTPUT;
@@ -260,11 +289,21 @@ static rt_err_t lcm59020_init(void)
     /* 先把 RAM 清零再开 LCD，避免上电瞬间显示随机内容 */
     lcm59020_clear();
     lcm59020_flush();
-    ht1620_display_on();
 
-    /* 新板背光经 PB7 -> 2N7002 驱动，默认点亮 */
+    /* 背光引脚先配置为熄灭，等 LCD 偏压打开后再点亮 */
     lcm59020_backlight_init();
-    std_gpio_set_pin(DPS_LCD_BL_PORT, DPS_LCD_BL_PIN);
+
+#if (LCM59020_OSC_STABLE_MS == 0U)
+    ht1620_display_on();
+    if (s_backlight_on)
+    {
+        std_gpio_set_pin(DPS_LCD_BL_PORT, DPS_LCD_BL_PIN);
+    }
+#else
+    /* 不等晶振：记录节拍后立即返回，LCD ON / 背光交给 lcm59020_service() */
+    s_osc_tick = rt_tick_get();
+    s_lcd_on_pending = true;
+#endif
 
     return RT_EOK;
 }
@@ -405,7 +444,8 @@ void lcm59020_show_char(uint8_t pos, char ch)
 * @brief  设置单位（先关闭全部单位图标，再点亮目标单位）
 * @param  unit 单位
 * @retval 无
-* @note   LCM59020 没有 "t"（吨）图标，DISPLAY_UNIT_T 只会关闭其它单位。
+* @note   面板只为 MPa/kPa/bar/psi/kgf/cm2/mmH2O/mmHg/℃/%/mA 提供图标；
+*         文档新增的 Pa/mbar/mH2O/m/mm 没有图标，只关闭其它单位，短代码由 prompt 显示。
 */
 static void lcm59020_set_unit(display_unit_t unit)
 {
@@ -448,7 +488,11 @@ static void lcm59020_set_unit(display_unit_t unit)
     case DISPLAY_UNIT_MMHG:
         lcm59020_set_symbol(LCM59020_SYM_MMHG, true);
         break;
-    case DISPLAY_UNIT_T:        /* 该面板无 t 图标 */
+    case DISPLAY_UNIT_PA:       /* 以下单位面板无图标，单位短码由 prompt 显示 */
+    case DISPLAY_UNIT_MBAR:
+    case DISPLAY_UNIT_MH2O:
+    case DISPLAY_UNIT_M:
+    case DISPLAY_UNIT_MM:
     case DISPLAY_UNIT_NONE:
     default:
         break;
@@ -510,6 +554,8 @@ static void lcm59020_set_scale(uint16_t permille)
 */
 static void lcm59020_set_backlight(bool on)
 {
+    s_backlight_on = on;
+
     if (on)
     {
         std_gpio_set_pin(DPS_LCD_BL_PORT, DPS_LCD_BL_PIN);
@@ -623,24 +669,37 @@ static void lcm59020_show_brief(uint8_t digits, const char *prefix, const char *
 }
 
 /**
+* @brief  把 3 字符提示写到 D6~D8（文档的“提示符区”）
+* @param  prompt 提示文本，可为 RT_NULL
+* @retval 无
+* @note   只写影子 RAM，不刷屏；超过 3 字符截断。
+*/
+static void lcm59020_show_prompt(const char *prompt)
+{
+    uint8_t i;
+
+    if (prompt == RT_NULL)
+    {
+        return;
+    }
+
+    for (i = 0U; (i < 3U) && (prompt[i] != '\0'); i++)
+    {
+        lcm59020_show_char((uint8_t)(LCM59020_TEXT_DIGITS + i), prompt[i]);
+    }
+}
+
+/**
 * @brief  显示一屏完整界面（段码短显示）
 * @param  screen 界面内容（屏幕无关的页面模型）
 * @retval 无
-* @note   LCM59020 的通用字段只有 5 位、只认 7 段字符，没有文本/图形能力，所以本后端
-*         不照搬页面的全部内容，而是按 kind（必要时加 number）从页面模型里取出主值或
-*         它的短标记，自己排到 D1~D5：
-*           NORMAL / EDIT   主值（"----" 原样可显示）
-*           ENUM            选项序号 "0" / "1"（"LOAD"/"PRESS" 上不了 7 段）
-*           SELECT          P 号（"P08"）
-*           COUNT           "Ft5"（P97）/ "tC5"（P96）
-*           POINT           "F 12.50"（P97）/ "t 12.50"（P96），放不下时丢前缀
-*           TEMP            "t26.4" / "t--"
-*         提示框：成功（"SAVED" 上不了 7 段）用满刻度表示，失败显示 "E-n"。
-*         progress 映射到顶部弧形刻度；状态栏/标题/信息行/页脚/进度点/网格忽略。
+* @note   D1~D5 显示主值，D6~D8 显示 3 字符提示（文档菜单提示/PV/单位短码）；
+*         PIN/编辑页按 cursor_pos 在闪烁隐藏相位灭掉当前位；cursor_pos 为 NONE 时
+*         blink_hide 会隐藏整段主值（dAL 超量程闪烁）。
 */
 static void lcm59020_show_screen(const display_screen_t *screen)
 {
-    const char *prefix = RT_NULL;
+    const char *prompt = RT_NULL;
     const char *text = RT_NULL;
     uint16_t scale;
 
@@ -648,6 +707,8 @@ static void lcm59020_show_screen(const display_screen_t *screen)
     {
         return;
     }
+
+    prompt = screen->prompt;
 
     switch (screen->kind)
     {
@@ -660,22 +721,34 @@ static void lcm59020_show_screen(const display_screen_t *screen)
         break;
 
     case DISPLAY_SCREEN_COUNT:
-        prefix = (screen->number == LCM59020_PAGE_FIT) ? "Ft" : "tC";
+        if (prompt == RT_NULL)
+        {
+            prompt = (screen->number == LCM59020_PAGE_FIT) ? "Ft" : "tC";
+        }
         text = screen->value;
         break;
 
     case DISPLAY_SCREEN_POINT:
-        prefix = (screen->number == LCM59020_PAGE_FIT) ? "F " : "t ";
+        if (prompt == RT_NULL)
+        {
+            prompt = (screen->number == LCM59020_PAGE_FIT) ? "F " : "t ";
+        }
         text = screen->value;
         break;
 
     case DISPLAY_SCREEN_TEMP:
-        prefix = "t";
+        if (prompt == RT_NULL)
+        {
+            prompt = "t";
+        }
         text = screen->value;
         break;
 
-    case DISPLAY_SCREEN_NORMAL:
+    case DISPLAY_SCREEN_PIN:
+    case DISPLAY_SCREEN_ITEM:
     case DISPLAY_SCREEN_EDIT:
+    case DISPLAY_SCREEN_CHOICE:
+    case DISPLAY_SCREEN_NORMAL:
     default:
         text = screen->value;
         break;
@@ -695,7 +768,22 @@ static void lcm59020_show_screen(const display_screen_t *screen)
     }
 
     lcm59020_clear();
-    lcm59020_show_brief(LCM59020_TEXT_DIGITS, prefix, text);
+    lcm59020_show_prompt(prompt);
+
+    if (screen->blink_hide && (screen->cursor_pos == DISPLAY_CURSOR_NONE))
+    {
+        /* 整段主值闪烁的隐藏相位（dAL） */
+    }
+    else
+    {
+        lcm59020_show_brief(LCM59020_TEXT_DIGITS, RT_NULL, text);
+
+        if (screen->blink_hide && (screen->cursor_pos < LCM59020_TEXT_DIGITS))
+        {
+            lcm59020_show_char(screen->cursor_pos, ' ');
+        }
+    }
+
     lcm59020_set_unit(screen->unit);
 
     if (scale != DISPLAY_PROGRESS_NONE)
@@ -704,6 +792,68 @@ static void lcm59020_show_screen(const display_screen_t *screen)
     }
 
     lcm59020_flush();
+}
+
+/**
+* @brief  掉电紧急消隐（PVD 欠压中断里调用）
+* @retval 无
+* @note   先发 HT1620 LCD OFF 关闭偏压发生器，再关背光；之后无论 VDD 继续跌落
+*         还是 MCU 欠压乱跑，LCD 玻璃都不再被驱动，避免掉电花屏。
+*/
+static void lcm59020_power_off(void)
+{
+    s_power_low = true;
+    ht1620_display_off();
+    std_gpio_reset_pin(DPS_LCD_BL_PORT, DPS_LCD_BL_PIN);
+}
+
+/**
+* @brief  供电恢复后恢复显示（PVD 恢复中断里调用）
+* @retval 无
+* @note   先重写整帧显存（LCD OFF 期间写入），再打开 LCD 偏压，最后按原状态恢复背光；
+*         若上电晶振等待尚未结束（s_lcd_on_pending），留给 lcm59020_service() 按时开屏。
+*/
+static void lcm59020_power_on(void)
+{
+    s_power_low = false;
+    lcm59020_flush();
+
+    if (!s_lcd_on_pending)
+    {
+        ht1620_display_on();
+
+        if (s_backlight_on)
+        {
+            std_gpio_set_pin(DPS_LCD_BL_PORT, DPS_LCD_BL_PIN);
+        }
+    }
+}
+
+/**
+* @brief  周期服务（菜单线程 10 ms 调用）：非阻塞完成上电延时开屏
+* @retval 无
+* @note   等 LCM59020_OSC_STABLE_MS 后再发 LCD ON 并点亮背光；欠压期间不开屏。
+*/
+static void lcm59020_service(void)
+{
+    if (!s_lcd_on_pending || s_power_low)
+    {
+        return;
+    }
+
+    if ((rt_tick_t)(rt_tick_get() - s_osc_tick) <
+        rt_tick_from_millisecond((rt_int32_t)LCM59020_OSC_STABLE_MS))
+    {
+        return;
+    }
+
+    s_lcd_on_pending = false;
+    ht1620_display_on();
+
+    if (s_backlight_on)
+    {
+        std_gpio_set_pin(DPS_LCD_BL_PORT, DPS_LCD_BL_PIN);
+    }
 }
 
 /*-------------------------------------------variables------------------------------------------*/
@@ -726,6 +876,9 @@ const display_ops_t display_lcm59020_ops =
     .set_scale = lcm59020_set_scale,
     .set_backlight = lcm59020_set_backlight,
     .show_screen = lcm59020_show_screen,
+    .power_off = lcm59020_power_off,
+    .power_on = lcm59020_power_on,
+    .service = lcm59020_service,
 };
 
 #endif /* DPS_DISPLAY_LCM59020 */

@@ -8,7 +8,7 @@
     python tools/modbus_test.py --crc "01 03 00 00 00 01"   # 只补 CRC，不连设备
 
 寄存器表见 ../DOC/Modbus寄存器表_2088_草案.md。
-注意：写参数会立即落盘（约 3~5 ms），脚本只改 P9 并恢复原值。
+注意：写参数会立即落盘（约 3~5 ms），脚本只改 dot 并恢复原值。
 """
 
 import argparse
@@ -21,19 +21,37 @@ try:
 except ImportError:  # pragma: no cover
     serial = None
 
-BAUD_CODES = {0: 9600, 1: 19200, 2: 38400, 3: 115200}
+BAUD_CODES = {0: 1200, 1: 2400, 2: 4800, 3: 9600,
+              4: 19200, 5: 38400, 6: 57600, 7: 115200}
 
 REG_VERSION = 0x0000
 REG_STATUS = 0x0001
 REG_PRESSURE = 0x0002
-REG_WEIGHT = 0x0003
 REG_RAW_LO = 0x0004
 REG_RAW_HI = 0x0005
 REG_TEMP = 0x0006
 REG_MODEL = 0x0007
-REG_P9 = 0x0010
-REG_P14 = 0x0015
-REG_P15 = 0x0016
+REG_ADDR = 0x0015
+REG_BAUD = 0x0016
+REG_PARITY = 0x0017
+REG_FILTER = 0x0018
+REG_ZERO = 0x0019
+REG_USER_UNIT = 0x001A
+REG_USER_DOT = 0x001B
+REG_SHO = 0x001C
+REG_ALARM = 0x001D
+REG_COE = 0x001E
+REG_ENDIAN = 0x001F
+REG_OFS = 0x0030
+REG_RANGE_LOW = 0x0031
+REG_RANGE_HIGH = 0x0032
+REG_OUT_LOW = 0x0033
+REG_OUT_HIGH = 0x0034
+REG_PGA = 0x0035
+REG_LIN = 0x0036
+REG_ZRO = 0x0037
+REG_FACTORY_UNIT = 0x0038
+REG_FACTORY_DOT = 0x0039
 REG_ZERO_CMD = 0x0020
 REG_FACTORY_CMD = 0x0021
 
@@ -153,31 +171,36 @@ def smoke(modbus: Modbus):
     status = modbus.read(REG_STATUS, 1)[0]
     live = modbus.read(REG_PRESSURE, 5)
     model = modbus.read(REG_MODEL, 1)[0]
-    params = modbus.read(REG_P9, 9)
+    params = modbus.read(REG_ADDR, 11)
 
+    baud_code = params[1]
+    addr_code = params[0]
     print(f"协议版本     : 0x{version:04X}")
     print(f"状态位       : 0x{status:04X} ({decode_status(status)})")
     print(f"压力         : {s16(live[0]) / 100:.2f} MPa")
-    print(f"重量         : {s16(live[1]) / 100:.2f} t")
     print(f"原始码       : {s16(live[2]) | (s16(live[3]) << 16)}")
     print(f"温度         : {'--' if live[4] == 0x8000 else f'{s16(live[4]) / 10:.1f} ' + '℃'}")
     print(f"模型         : m={model >> 8} n={model & 0xFF}" + ("（无模型）" if model == 0 else ""))
-    print("参数 0x0010~0x0018 (P9,P10,P11,P12,P13,P14,P15,0x0017未映射,P17):")
-    print("            ", params)
+    print("参数 0x0015~0x001F:")
+    print(f"  Adr={addr_code} bot={BAUD_CODES.get(baud_code, baud_code)} Pty={params[2]} "
+          f"Unt={params[5]} dot={params[6]} SHO={params[7]} dAL={params[8]} "
+          f"COE={params[9]}x0.0001 LAg={params[10]} FIL={params[3]} "
+          f"zero={s16(params[4]) / 100:.2f} MPa")
 
-    # 写 P9 = 1 再恢复：同时验证写参数 + 落盘 + 回读
-    p9 = s16(params[0])
-    modbus.write(REG_P9, 1)
-    if s16(modbus.read(REG_P9, 1)[0]) != 1:
-        raise RuntimeError("P9 写入后回读不一致")
-    modbus.write(REG_P9, p9)
-    if s16(modbus.read(REG_P9, 1)[0]) != p9:
-        raise RuntimeError("P9 恢复失败")
-    print("写参数回读   : OK（P9 写入 1 再恢复原值）")
+    # 写 dot = 1 再恢复：同时验证写参数 + 落盘 + 回读
+    dot = s16(params[6])
+    target = 1 if dot != 1 else 0
+    modbus.write(REG_USER_DOT, target)
+    if s16(modbus.read(REG_USER_DOT, 1)[0]) != target:
+        raise RuntimeError("dot 写入后回读不一致")
+    modbus.write(REG_USER_DOT, dot)
+    if s16(modbus.read(REG_USER_DOT, 1)[0]) != dot:
+        raise RuntimeError("dot 恢复失败")
+    print(f"写参数回读   : OK（dot 写入 {target} 再恢复原值 {dot}）")
 
-    # 越界写应回异常 03
+    # 越界写应回异常 03（dot 范围 0~4）
     try:
-        modbus.write(REG_P9, 2)
+        modbus.write(REG_USER_DOT, 5)
         raise RuntimeError("越界写没有返回异常")
     except RuntimeError as exc:
         if "异常码 3" not in str(exc):
@@ -262,7 +285,7 @@ def calibration(modbus: Modbus):
     print("拟合完成，模型阶数见 0x0007")
     if input("提交标定？(y/N): ").lower() == "y":
         modbus.write(REG_CAL_ACT, 13)
-        print("已提交：模型写入参数、P98 清零、落盘")
+        print("已提交：模型写入参数、零点清零、落盘")
     else:
         modbus.write(REG_CAL_CTRL, 2)
         print("已放弃")

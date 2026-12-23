@@ -84,6 +84,13 @@ bool ht1620_selftest(void);
 */
 void ht1620_display_on(void);
 
+/**
+* @brief  关闭 LCD 偏压发生器（LCD OFF），停止驱动 LCD 玻璃
+* @note   可在中断中调用（先拉高 CS# 复位串行接口再发命令）；关闭后显示 RAM
+*         内容保留，调 ht1620_display_on() 可恢复显示（必要时先重写 RAM）。
+*/
+void ht1620_display_off(void);
+
 #endif /* DPS_DISPLAY_LCM59020 */
 
 #ifdef __cplusplus

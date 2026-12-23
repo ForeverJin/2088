@@ -51,6 +51,7 @@
 
 /* HT1620 命令字（命令模式 ID = 100，8 bit 命令，MSB 先） */
 #define HT1620_CMD_SYS_EN               (0x01U)
+#define HT1620_CMD_LCD_OFF              (0x02U)
 #define HT1620_CMD_LCD_ON               (0x03U)
 #define HT1620_CMD_TIMER_DIS            (0x04U)
 #define HT1620_CMD_WDT_DIS              (0x05U)
@@ -226,6 +227,21 @@ static void ht1620_send_cmd(uint8_t cmd)
 }
 
 /**
+* @brief  先复位串行接口再发送一条命令（可在任意一帧传输中途打断时调用）
+* @param  cmd 8 bit 命令字
+* @retval 无
+* @note   CS# 拉高 ≥ tCS 会复位 HT1620 串行接口状态机；若调用发生在 write_all
+*         / send_cmd 的帧中途（CS# 仍为低），直接发命令会被当成上一帧的延续，
+*         所以先补一段 CS# 高电平再发命令。
+*/
+static void ht1620_send_cmd_resync(uint8_t cmd)
+{
+    ht1620_cs_write(false);
+    rt_hw_us_delay(HT1620_CS_IDLE_US);
+    ht1620_send_cmd(cmd);
+}
+
+/**
 * @brief  初始化 HT1620（不点亮 LCD）
 * @retval RT_EOK 成功
 */
@@ -392,7 +408,19 @@ bool ht1620_selftest(void)
 */
 void ht1620_display_on(void)
 {
-    ht1620_send_cmd(HT1620_CMD_LCD_ON);
+    ht1620_send_cmd_resync(HT1620_CMD_LCD_ON);
+}
+
+/**
+* @brief  关闭 LCD 偏压发生器（LCD OFF），停止驱动 LCD 玻璃
+* @retval 无
+* @note   用于掉电前紧急消隐：PVD 中断里调用，关掉偏压后 SEG/COM 不再驱动玻璃，
+*         避免 VDD 跌落过程中 HT1620/MCU 在欠压区输出随机电平造成花屏。
+*         SYS_EN 保持运行，VDD 恢复后再调 ht1620_display_on() 即可恢复显示。
+*/
+void ht1620_display_off(void)
+{
+    ht1620_send_cmd_resync(HT1620_CMD_LCD_OFF);
 }
 
 #endif /* DPS_DISPLAY_LCM59020 */

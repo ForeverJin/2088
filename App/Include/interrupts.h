@@ -33,6 +33,7 @@ void SVC_Handler(void);
 
 /* 外设中断服务程序入口：按需在此追加 */
 void UART2_IRQHandler(void);                /* RS485 接收（bsp_rs485_rx_isr） */
+void PVD_IRQHandler(void);                  /* PVD 欠压/恢复：显示消隐与恢复 */
 
 #ifdef __cplusplus
 }

@@ -251,6 +251,14 @@ app_cal_status_t app_cal_acquire_poll(int32_t *value);
 app_cal_status_t app_cal_acquire_wait(app_cal_source_t src, uint32_t timeout_ms, int32_t *value);
 
 /**
+* @brief  放弃正在进行的独立稳定采集
+* @retval 无
+* @note   只用于取消 app_cal_acquire_start() 启动的采集（如菜单 AdL~AdH 采点中途取消），
+*         不改变会话/网格；会话内的步进采集由 app_cal_abort() 停止。
+*/
+void app_cal_acquire_cancel(void);
+
+/**
 * @brief  开始采集一个温度点：等温度稳定后自动录入
 * @param  owner 发起的前端
 * @param  ti    温度点下标
@@ -303,7 +311,7 @@ app_cal_status_t app_cal_point_capture_poll(void);
 sensor_cal_status_t app_cal_fit(sensor_cal_model_t *model, int32_t *max_err_001mpa);
 
 /**
-* @brief  提交模型：写入参数、清零 P98 零点、落盘，并结束会话
+* @brief  提交模型：写入参数、清零零点（PV 清零值）、落盘，并结束会话
 * @param  owner 发起的前端
 * @param  model 模型（必须有效）
 * @retval PARAM_OK / PARAM_ERR_FLASH / PARAM_ERR_VERIFY

@@ -20,7 +20,7 @@
 *   raw 低于 r0 / 高于 r2 时不夹紧，用最近一段的斜率外推，并把 saturated 置 1
 *   （saturated 仅表示“已超出标定范围/温度降级”，供日志观察，不改变压力值）。
 *   除法按带符号四舍五入取整（对应参考工程 CalPressur 的取整方式）。
-*   sensor_read() 在换算结果上再减去 param->zero_offset（P98 零点，单位 kPa）。
+*   sensor_read() 在换算结果上再减去 param->zero_offset（PV 清零零点，单位 kPa）。
 * 原始差值最大约 2^23、压力差最大 9999，乘积超出 32 位，必须用 int64_t 中间量。
 *
 * 并发：sensor_read() 只由测量线程调用；最近原始值用关中断快照，菜单线程只读。
@@ -40,13 +40,14 @@
 /*-------------------------------------------variables------------------------------------------*/
 static const sensor_ops_t *s_ops = RT_NULL;         /* 已绑定的后端 */
 static volatile int32_t    s_last_raw = 0;          /* 最近一次原始值 */
-static volatile int32_t    s_last_pressure = 0;     /* 最近一次换算压力（未减 P98 零点） */
+static volatile int32_t    s_last_pressure = 0;     /* 最近一次换算压力（未减 PV 清零零点） */
 static volatile rt_tick_t  s_last_tick = 0;         /* 最近一次原始值的时间戳 */
 static volatile bool       s_has_sample = false;    /* 是否已经有过一次成功读取 */
 static volatile bool       s_last_pressure_valid = false; /* 最近一次压力是否已标定 */
 static volatile int16_t    s_temperature = 0;       /* 最近一次温度，0.1 ℃（GX1832 有效范围 -550~1250） */
 static volatile rt_tick_t  s_temp_tick = 0;         /* 温度更新时间戳 */
 static volatile bool       s_temp_valid = false;    /* 温度是否有效 */
+static int32_t             s_last_pga = -1;         /* 已应用到后端的 PGA（-1=未应用） */
 
 /*-------------------------------------------functions------------------------------------------*/
 /**
@@ -70,6 +71,7 @@ sensor_status_t sensor_init(const sensor_ops_t *ops)
     s_temperature = 0;
     s_temp_tick = 0U;
     s_temp_valid = false;
+    s_last_pga = -1;                                    /* 下次采样重新下发 PGA */
 
     if (ops->init() != 0)
     {
@@ -81,7 +83,7 @@ sensor_status_t sensor_init(const sensor_ops_t *ops)
 }
 
 /**
-* @brief  按曲面模型把原始值换算为压力（内部 kPa，未减 P98 零点）
+* @brief  按曲面模型把原始值换算为压力（内部 kPa，未减 PV 清零零点）
 * @param  raw        原始值
 * @param  param      参数工作副本
 * @param  calibrated 输出：模型是否有效（可为 NULL）
@@ -164,6 +166,15 @@ sensor_status_t sensor_read(sensor_value_t *value, const dps_param_t *param, uin
         return SENSOR_ERR_NOT_INIT;
     }
 
+    /* PGA 改变后由测量线程（唯一 SPI 读者）重新写 AFE_CFG1；失败下次再试 */
+    if ((s_ops->set_gain != RT_NULL) && (param->pga != s_last_pga))
+    {
+        if (s_ops->set_gain(param->pga) == 0)
+        {
+            s_last_pga = param->pga;
+        }
+    }
+
     if (s_ops->read_raw(&raw, timeout_ms) != 0)
     {
         value->raw = 0;
@@ -182,13 +193,13 @@ sensor_status_t sensor_read(sensor_value_t *value, const dps_param_t *param, uin
     value->raw = raw;
     value->pressure = sensor_pressure_from_raw(raw, param, &value->calibrated, &value->saturated);
 
-    /* 未减零点的压力快照：P98 零点清零（面板 / 485）都用它，避免在别的线程里重跑浮点换算 */
+    /* 未减零点的压力快照：PV 清零（面板 / 485）都用它，避免在别的线程里重跑浮点换算 */
     level = rt_hw_interrupt_disable();
     s_last_pressure = value->pressure;
     s_last_pressure_valid = value->calibrated;
     rt_hw_interrupt_enable(level);
 
-    /* P98 零点：换算结果整体平移（参考工程 CalPressur - DIFF）。
+    /* 零点（PV 清零）：换算结果整体平移（参考工程 CalPressur - DIFF）。
      * zero_offset 是单个 int32，Cortex-M0+ 上读写原子，无需额外临界区。 */
     if (value->calibrated)
     {
@@ -252,11 +263,11 @@ sensor_status_t sensor_get_last_raw(int32_t *raw)
 }
 
 /**
-* @brief  取最近一次换算压力（未减 P98 零点）
+* @brief  取最近一次换算压力（未减 PV 清零零点）
 * @param  pressure 输出，kPa
 * @retval SENSOR_OK / SENSOR_ERR_PARAM / SENSOR_ERR_NO_SAMPLE
 * @note   与 sensor_get_last_raw() 同一份样本、同一个过期窗口（SENSOR_RAW_STALE_MS）。
-*         给 P98 零点清零用：DIFF = 当前压力（不再减旧零点），与面板 P98 的口径一致。
+*         给 PV 清零用：DIFF = 当前压力（不再减旧零点），与面板 PV 清零的口径一致。
 *         关中断快照，可在任意线程调用。
 */
 sensor_status_t sensor_get_last_pressure(int32_t *pressure)

@@ -629,6 +629,16 @@ app_cal_status_t app_cal_acquire_wait(app_cal_source_t src, uint32_t timeout_ms,
 }
 
 /**
+* @brief  放弃正在进行的独立稳定采集
+* @retval 无
+* @note   只取消 app_cal_acquire_start() 的采集状态；会话内的步进采集由 app_cal_abort() 停止。
+*/
+void app_cal_acquire_cancel(void)
+{
+    s_cal.acq_busy = false;
+}
+
+/**
 * @brief  开始采集一个温度点
 * @param  owner 发起的前端
 * @param  ti    温度点下标
@@ -893,7 +903,7 @@ app_cal_status_t app_cal_fit_result(app_cal_owner_t owner,
 }
 
 /**
-* @brief  提交模型：写入参数、清零 P98 零点、落盘，并结束会话
+* @brief  提交模型：写入参数、清零零点（PV 清零值）、落盘，并结束会话
 * @param  owner 发起的前端
 * @param  model 模型
 * @retval PARAM_OK / PARAM_ERR_FLASH / PARAM_ERR_VERIFY / PARAM_ERR_NO_DATA
@@ -914,8 +924,9 @@ param_status_t app_cal_commit(app_cal_owner_t owner, const sensor_cal_model_t *m
     /* 模型与零点一起更新：测量线程不会读到“新模型 + 旧零点”的组合 */
     level = rt_hw_interrupt_disable();
     sensor_cal_model_store(param, model);
-    /* 新标定生效后旧零点失效，一并清零（与 P97 一致） */
+    /* 新标定生效后旧零点失效，一并清零（与 AdL~AdH/P96/P97 面板完成时一致） */
     param->zero_offset = 0;
+    param->zero_backup_valid = 0;
     rt_hw_interrupt_enable(level);
 
     status = param_save();
