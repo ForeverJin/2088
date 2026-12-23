@@ -274,11 +274,11 @@ static bool     s_up_held = false;
 static uint16_t s_up_ticks = 0U;
 static bool     s_down_held = false;
 static uint16_t s_down_ticks = 0U;
-static bool     s_down_pending = false;                 /* 释放时才算短按（PIN/数字移位） */
-static bool     s_down_long_done = false;
+static bool     s_down_moved = false;                   /* 按下时已先移位（PIN/无符号数值），长按时回退 */
 
 static bool      s_service_started = false;
 static rt_tick_t s_view_last_tick = 0U;
+static bool      s_view_dirty = false;                  /* 按键动作后立即刷新显示，不等周期 */
 
 /*-------------------------------------------functions------------------------------------------*/
 static void menu_enter_normal(void);
@@ -1920,6 +1920,7 @@ static void menu_up_action(int32_t step)
 {
     const menu_item_def_t *item;
 
+    s_view_dirty = true;
     s_state_ticks = 0U;
     s_blink_ticks = 0U;
 
@@ -2036,6 +2037,7 @@ static void menu_down_short(void)
 {
     const menu_item_def_t *item;
 
+    s_view_dirty = true;
     s_state_ticks = 0U;
     s_blink_ticks = 0U;
 
@@ -2126,6 +2128,9 @@ static void menu_down_long(int32_t step)
 {
     const menu_item_def_t *item;
 
+    s_view_dirty = true;
+    s_blink_ticks = 0U;                 /* 长按连发调值时暂停闪烁，保持数值可见 */
+
     switch (s_state)
     {
     case MENU_STATE_PIN:
@@ -2204,6 +2209,7 @@ static void menu_down_long(int32_t step)
 
 static void menu_set_short(void)
 {
+    s_view_dirty = true;
     s_state_ticks = 0U;
 
     switch (s_state)
@@ -2280,6 +2286,7 @@ static void menu_set_short(void)
 
 static void menu_set_long(void)
 {
+    s_view_dirty = true;
     s_state_ticks = 0U;
 
     switch (s_state)
@@ -2329,6 +2336,28 @@ static void menu_set_long(void)
 }
 
 /*------------------------------------------按键扫描------------------------------------------*/
+/**
+* @brief  回退一次“按下即移位”：DOWN 长按触发减一时恢复原光标位置
+* @retval 无
+*/
+static void menu_down_undo_move(void)
+{
+    if (s_state == MENU_STATE_PIN)
+    {
+        s_pin_cursor = (uint8_t)((s_pin_cursor + 4U) % 5U);
+    }
+    else if (s_state == MENU_STATE_EDIT)
+    {
+        s_edit_cursor = (uint8_t)((s_edit_cursor + 4U) % 5U);
+    }
+    else
+    {
+        /* 其它状态在按下时执行的就是实际动作，不需要回退 */
+    }
+
+    s_view_dirty = true;
+}
+
 static void menu_process_keys(void)
 {
     bool set_press;
@@ -2342,8 +2371,7 @@ static void menu_process_keys(void)
         s_set_ticks = 0U;
         s_up_held = false;
         s_down_held = false;
-        s_down_pending = false;
-        s_down_long_done = false;
+        s_down_moved = false;
         s_up_ticks = 0U;
         s_down_ticks = 0U;
         (void)bsp_key_pressed_event(APP_MENU_KEY_SET);
@@ -2369,15 +2397,13 @@ static void menu_process_keys(void)
 
         s_down_held = true;
         s_down_ticks = 0U;
-        s_down_long_done = false;
-        s_down_pending = ((s_state == MENU_STATE_PIN) ||
-                          ((s_state == MENU_STATE_EDIT) && (item != RT_NULL) &&
-                           (item->kind == MENU_KIND_VALUE) && !s_edit_signed));
+        /* PIN/无符号数值编辑：短按=移位，按下即执行；若按住到长按阈值，
+         * 触发减一前先回退这次移位，保持“长按减当前位”的语义。 */
+        s_down_moved = ((s_state == MENU_STATE_PIN) ||
+                        ((s_state == MENU_STATE_EDIT) && (item != RT_NULL) &&
+                         (item->kind == MENU_KIND_VALUE) && !s_edit_signed));
 
-        if (!s_down_pending)
-        {
-            menu_down_short();
-        }
+        menu_down_short();
     }
 
     if (s_up_held)
@@ -2402,11 +2428,7 @@ static void menu_process_keys(void)
         if (!bsp_key_is_down(APP_MENU_KEY_DOWN))
         {
             s_down_held = false;
-            if (s_down_pending && !s_down_long_done)
-            {
-                menu_down_short();
-            }
-            s_down_pending = false;
+            s_down_moved = false;
         }
         else
         {
@@ -2414,7 +2436,11 @@ static void menu_process_keys(void)
             if ((s_down_ticks >= MENU_REPEAT_DELAY_TICKS) &&
                 (((s_down_ticks - MENU_REPEAT_DELAY_TICKS) % MENU_REPEAT_PERIOD_TICKS) == 0U))
             {
-                s_down_long_done = true;
+                if (s_down_moved)
+                {
+                    menu_down_undo_move();
+                    s_down_moved = false;
+                }
                 menu_down_long(menu_repeat_step(s_down_ticks));
             }
         }
@@ -2824,11 +2850,13 @@ static void menu_view_tick(void)
         period = app_measure_alarm_active() ? 100U : 500U; /* 超量程闪烁时加快刷新，避免与 500 ms 相位同步 */
     }
 
-    if ((rt_tick_t)(now - s_view_last_tick) < rt_tick_from_millisecond((rt_int32_t)period))
+    if (!s_view_dirty &&
+        ((rt_tick_t)(now - s_view_last_tick) < rt_tick_from_millisecond((rt_int32_t)period)))
     {
         return;
     }
 
+    s_view_dirty = false;
     s_view_last_tick = now;
     menu_view_refresh();
 }
@@ -2871,4 +2899,5 @@ void app_menu_init(void)
     s_restore_factory = false;
     s_service_started = false;
     s_view_last_tick = 0U;
+    s_view_dirty = false;
 }

@@ -246,7 +246,7 @@ startup.s  →  SystemInit (Drivers/CMSIS/Device/system.c)  →  rtthread_startu
 
 ## 按键 / 菜单
 
-- `bsp_key.c`：`bsp_key_scan()` 由调用方周期驱动（菜单线程 10 ms），连续 3 次采样一致才认账（约 30 ms）。提供稳定电平 `bsp_key_is_down()` 和读后清除的按下事件 `bsp_key_pressed_event()`。
+- `bsp_key.c`：`bsp_key_scan()` 由调用方周期驱动（菜单线程 10 ms），连续 2 次采样一致才认账（约 20 ms，外部另有 10k+100nF 硬件消抖）。提供稳定电平 `bsp_key_is_down()` 和读后清除的按下事件 `bsp_key_pressed_event()`。
 - `app_menu.c`：按《BS-9Y 按键调试说明书》实现的三键菜单（**M=SET 功能/确认，S=UP 加/上移，Z=DOWN 移位/减/下移**）。按键映射在 `app_menu.h` 的 `APP_MENU_KEY_SET/UP/DOWN`，已确认对应原理图 **KEY1/KEY2/KEY3**；菜单经 `app_menu_view.c` → `display_screen_show()` 显示，同时保留 RTT 日志（前缀 `menu:`，编辑/超时/标定另有 `menu:` 行）。
 - **工作副本与保存语义**：进入任何一级菜单时把 `*param_get()` 拷到静态 `s_work` 并记录 `s_work_seq = param_sequence()`；所有编辑只改 `s_work`，测量/485 使用的仍是 `*param_get()`。只有 `End=SAVE` 才 `param_commit_checked(&s_work, s_work_seq)`（或 `rSt=1` 时先检查序号再 `param_factory_reset()`），成功后调 `app_measure_reset()`；`NSAVE`、60 s 超时、长按 SET 取消全部丢弃本次修改。编辑期间若 485/标定已提交参数（序号变化），`End=SAVE` 报 `E-2` 冲突并留在菜单，不覆盖新参数；485 标定会话（owner HOST）进行中菜单 `SAVE` 同样拒绝。成功/失败用 800 ms 提示态（`SAVED` 或 `E-n`）后回测量态或菜单浏览。
 - **测量态**（`MENU_STATE_NORMAL`）：短按 S/Z 循环切换 `SHO`（PV → 百分比 → 交替，立即 `param_stage_lock/stage_commit` 保存）；短按 SET 进入 5 位 PIN 输入页；**长按 SET 5 s** 进入 PV 清零；其余时间显示测量页。
