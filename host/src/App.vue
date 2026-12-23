@@ -48,7 +48,6 @@ const port = ref("");
 const appBaud = ref(9600);
 const addr = ref(1);
 const blBaud = ref(115200);
-const keyHex = ref("");
 
 const conn = ref<"disconnected" | "connecting" | "connected">("disconnected");
 const dev = ref<DeviceView | null>(null);
@@ -110,8 +109,8 @@ async function refreshPorts() {
 }
 
 async function loadFile(f: File) {
-  if (!/\.(hex|bin|enc)$/i.test(f.name)) {
-    addLog("仅支持 .enc（推荐，预加密）/ .hex / .bin 文件");
+  if (!/\.enc$/i.test(f.name)) {
+    addLog("仅支持 .enc 固件升级包（厂商随固件版本提供）");
     return;
   }
   fileBytes = new Uint8Array(await f.arrayBuffer());
@@ -319,7 +318,6 @@ async function doFlash() {
         image: Array.from(fileBytes!),
         appBaud: appBaud.value,
         addr: addr.value,
-        keyHex: keyHex.value.trim() || null,
       },
       channel,
     });
@@ -416,15 +414,6 @@ function fmtElapsed(ms: number): string {
                 <option :value="9600">9600</option>
               </select>
             </div>
-            <div class="field">
-              <label>自定义密钥</label>
-              <input
-                type="text"
-                v-model="keyHex"
-                placeholder="64 位十六进制，留空用内置"
-                spellcheck="false"
-              />
-            </div>
             <div class="btnrow debug">
               <button class="btn" :disabled="!port || working || flashing" @click="doEnter">
                 发送升级指令
@@ -462,12 +451,12 @@ function fmtElapsed(ms: number): string {
               @drop.prevent="onDrop"
             >
               <div class="field">
-                <label>固件文件（.enc 推荐，预加密 / .hex / .bin，可拖入窗口）</label>
+                <label>固件文件（.enc 升级包，可拖入窗口）</label>
                 <div class="inline">
                   <input
                     ref="fileInput"
                     type="file"
-                    accept=".enc,.hex,.bin"
+                    accept=".enc"
                     style="display: none"
                     @change="onFileChange"
                   />

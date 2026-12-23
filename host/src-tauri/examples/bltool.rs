@@ -2,8 +2,9 @@
 //!
 //! 用法（在 host/src-tauri 下）：
 //!   cargo run --example bltool -- COM6 ping
-//!   cargo run --example bltool -- COM6 flash D:\UGit\2088\App\MDK\Objects\2088.hex
+//!   cargo run --example bltool -- COM6 flash 2088_app.enc
 //!
+//! 只认 .enc 预加密升级文件（与界面一致，工具不含密钥）；
 //! 供开发期硬件联调用；日常刷写请用界面或 tools/bl_flash.py。
 
 use std::sync::atomic::AtomicBool;
@@ -47,13 +48,13 @@ fn main() {
             }
         },
         "flash" => {
-            let path = args.get(3).expect("flash 需要镜像路径");
+            let path = args.get(3).expect("flash 需要 .enc 路径");
             let raw = std::fs::read(path).expect("读取镜像失败");
-            let data = host_lib::image::load_image(path, &raw).expect("解析镜像失败");
+            let img = host_lib::image::load_enc(&raw).expect("解析 .enc 失败");
             println!(
-                "镜像 {path}：{} 字节，CRC32=0x{:08X}",
-                data.len(),
-                crc32fast::hash(&data)
+                "镜像 {path}：{} 字节（直传密文），明文 CRC32=0x{:08X}",
+                img.ciphertext.len(),
+                img.crc32
             );
             let cancel = AtomicBool::new(false);
             let t0 = Instant::now();
@@ -66,7 +67,7 @@ fn main() {
                 host_lib::flash::FlashEvent::Log { message } => println!("  {message}"),
                 _ => {}
             };
-            match host_lib::flash::write_image_default(&mut link, &data, &cancel, &emit) {
+            match host_lib::flash::write_image(&mut link, &img.ciphertext, img.crc32, &cancel, &emit) {
                 Ok(()) => println!(
                     "升级完成，设备复位后启动新固件（{:.1} s）",
                     t0.elapsed().as_secs_f64()

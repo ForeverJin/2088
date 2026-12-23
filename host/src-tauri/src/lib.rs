@@ -2,7 +2,6 @@
 //! 协议细节见 Bootloader/README.md；Rust 实现与 tools/bl_flash.py 一一对应。
 
 pub mod commands;
-pub mod crypto;
 pub mod flash;
 pub mod image;
 pub mod link;

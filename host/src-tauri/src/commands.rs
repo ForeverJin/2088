@@ -2,7 +2,6 @@
 //! 用户视角只有"设备"一个概念：连接（自动识别设备当前状态）、保活、升级。
 //! 应用固件/Bootloader、波特率切换都是内部细节，不进 UI 文案。
 
-use crate::crypto::{parse_key_hex, DEFAULT_UPDATE_KEY, DEFAULT_UPDATE_NONCE};
 use crate::flash::{self, FlashEvent};
 use crate::image;
 use crate::link::Link;
@@ -288,12 +287,10 @@ pub struct FlashArgs {
     /// Bootloader 升级波特率（BL_UART_BAUD，默认 115200）
     pub bl_baud: Option<u32>,
     pub file_name: String,
-    /// 固件文件原始字节（前端 <input type=file> 读入；.hex 为 ASCII 文本）
+    /// 固件文件原始字节（前端 <input type=file> 读入；仅支持 .enc 预加密升级文件）
     pub image: Vec<u8>,
     pub app_baud: Option<u32>,
     pub addr: Option<u8>,
-    /// 64 位十六进制自定义密钥；缺省用内置密钥（须与 chacha20.c 一致）
-    pub key_hex: Option<String>,
 }
 
 /// 启动刷写：要求已连接设备；立即返回，结果经 channel 推送。
@@ -373,28 +370,17 @@ fn run_flash(
     emit(FlashEvent::Log {
         message: format!("镜像 {}：读入 {} 字节", args.file_name, args.image.len()),
     });
-    // .enc = 协议 v3 预加密分发文件（密文直传，工具不含密钥，END CRC32 用文件头里的明文 CRC）；
-    // .hex/.bin = 明文镜像，发送时用密钥逐块加密
-    let (data, key, end_crc) = if args.file_name.to_ascii_lowercase().ends_with(".enc") {
-        let enc = image::load_enc(&args.image).map_err(|e| e.to_string())?;
-        emit(FlashEvent::Log {
-            message: format!(
-                "预加密镜像 {}：{} 字节（直传密文，明文 CRC32=0x{:08X}）",
-                args.file_name, enc.total_len, enc.crc32
-            ),
-        });
-        (enc.ciphertext, None, Some(enc.crc32))
-    } else {
-        let key = match &args.key_hex {
-            Some(k) => parse_key_hex(k)?,
-            None => DEFAULT_UPDATE_KEY,
-        };
-        (
-            image::load_image(&args.file_name, &args.image).map_err(|e| e.to_string())?,
-            Some(key),
-            None,
-        )
-    };
+    // host 工具只认厂商随固件发放的 .enc 升级包；明文 .hex/.bin 属内部工具 tools/bl_flash.py，不在此处
+    if !args.file_name.to_ascii_lowercase().ends_with(".enc") {
+        return Err("host 工具只支持厂商提供的 .enc 固件升级包".into());
+    }
+    let enc = image::load_enc(&args.image).map_err(|e| e.to_string())?;
+    emit(FlashEvent::Log {
+        message: format!(
+            "镜像 {}：{} 字节，CRC32=0x{:08X}",
+            args.file_name, enc.total_len, enc.crc32
+        ),
+    });
 
     // 若设备在正常运行固件：用当前波特率直接发升级指令，让它复位进升级模式
     if let DeviceKind::App { version } = dev.kind {
@@ -439,15 +425,7 @@ fn run_flash(
         ),
     });
 
-    flash::write_image(
-        &mut link,
-        &data,
-        key.as_ref(),
-        Some(&DEFAULT_UPDATE_NONCE),
-        end_crc,
-        cancel,
-        &emit,
-    )?;
+    flash::write_image(&mut link, &enc.ciphertext, enc.crc32, cancel, &emit)?;
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     Ok((
         format!("升级完成，设备复位后启动新固件（{:.1} s）", elapsed_ms as f64 / 1000.0),
