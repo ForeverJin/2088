@@ -129,18 +129,19 @@ impl FrameParser {
     }
 }
 
+/// 面向用户的错误原因说明（客户口径：不出现加密/密文/镜像等术语）
 pub fn status_text(st: u8) -> &'static str {
     match st {
-        ST_OK => "OK",
-        ST_ERR_CMD => "未知命令",
-        ST_ERR_LEN => "长度错误",
-        ST_ERR_RANGE => "地址/长度越界",
-        ST_ERR_FLASH => "Flash 擦写失败",
-        ST_ERR_VERIFY => "回读不一致",
-        ST_ERR_CRC => "镜像 CRC32 不符",
-        ST_ERR_STATE => "状态错误（未 BEGIN）",
-        ST_ERR_IMAGE => "镜像向量表不合理",
-        ST_EMPTY => "空应答",
+        ST_OK => "正常",
+        ST_ERR_CMD => "不支持的指令",
+        ST_ERR_LEN => "数据长度不符",
+        ST_ERR_RANGE => "数据位置或范围不符",
+        ST_ERR_FLASH => "存储写入失败",
+        ST_ERR_VERIFY => "写入回读不一致",
+        ST_ERR_CRC => "升级包数据校验不符",
+        ST_ERR_STATE => "设备未就绪（未建立写入会话）",
+        ST_ERR_IMAGE => "固件内容不适用于本设备",
+        ST_EMPTY => "设备返回空应答",
         _ => "未知状态",
     }
 }

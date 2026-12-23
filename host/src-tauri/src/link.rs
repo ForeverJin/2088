@@ -48,14 +48,20 @@ impl Link {
         Ok(Link { port })
     }
 
-    /// 发一帧并等对应应答；超时返回 Ok(None)。
+    /// 发一帧并等对应应答；超时返回 Ok(None)；cancel 置位时立即中断返回 Err("已取消")。
     pub fn request(
         &mut self,
         cmd: u8,
         seq: u8,
         payload: &[u8],
         timeout: Duration,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Option<Response>, LinkError> {
+        if let Some(c) = cancel {
+            if c.load(Ordering::Relaxed) {
+                return Err(LinkError::Io("已取消".into()));
+            }
+        }
         let frame = build_frame(cmd, seq, payload);
         let _ = self.port.clear(ClearBuffer::Input);
         self.port
@@ -69,6 +75,11 @@ impl Link {
         let mut parser = FrameParser::default();
         let mut chunk = [0u8; 64];
         loop {
+            if let Some(c) = cancel {
+                if c.load(Ordering::Relaxed) {
+                    return Err(LinkError::Io("已取消".into()));
+                }
+            }
             let now = Instant::now();
             if now >= deadline {
                 return Ok(None);
@@ -80,7 +91,7 @@ impl Link {
                 Err(e) => return Err(LinkError::Io(format!("串口读取失败：{e}"))),
             }
             while let Some((rcmd, rseq, rpayload)) = parser.pop_frame() {
-                if is_response_for(rcmd, cmd) && rseq == (seq & 0xFF) {
+                if is_response_for(rcmd, cmd) && rseq == seq {
                     if rpayload.is_empty() {
                         return Ok(Some(Response { status: ST_EMPTY, extra: Vec::new() }));
                     }
@@ -113,7 +124,7 @@ impl Link {
                     return Err(LinkError::Io("已取消".into()));
                 }
             }
-            match self.request(cmd, seq, payload, timeout)? {
+            match self.request(cmd, seq, payload, timeout, cancel)? {
                 None => {
                     last = None;
                 }
@@ -130,9 +141,9 @@ impl Link {
         }
         match last {
             Some((st, extra)) => Ok((st, extra)),
-            None => Err(LinkError::NoAnswer(format!(
-                "命令 0x{cmd:02X}（SEQ={seq}）无应答"
-            ))),
+            None => Err(LinkError::NoAnswer(
+                "设备无应答（多次重试仍超时）".to_string(),
+            )),
         }
     }
 }

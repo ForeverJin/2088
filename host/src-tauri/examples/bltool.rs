@@ -1,10 +1,11 @@
 //! 真机验证工具：直接调用与界面相同的 Rust 协议实现（不经 Tauri 前端）。
 //!
 //! 用法（在 host/src-tauri 下）：
+//!   cargo run --example bltool -- ports
 //!   cargo run --example bltool -- COM6 ping
-//!   cargo run --example bltool -- COM6 flash 2088_app.enc
+//!   cargo run --example bltool -- COM6 flash D:\UGit\2088\release\<目录>\2088_app.enc
 //!
-//! 只认 .enc 预加密升级文件（与界面一致，工具不含密钥）；
+//! 只认 .enc 升级包（与界面一致，工具不含密钥）；
 //! 供开发期硬件联调用；日常刷写请用界面或 tools/bl_flash.py。
 
 use std::sync::atomic::AtomicBool;
@@ -12,19 +13,18 @@ use std::time::Instant;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 3 {
-        eprintln!("用法: bltool <port> ping | flash <镜像路径>");
-        std::process::exit(2);
-    }
-    let port = &args[1];
-    let action = args[2].as_str();
-
-    if action == "ports" {
+    if args.len() >= 2 && args[1] == "ports" {
         for p in serialport::available_ports().expect("枚举失败") {
             println!("{} | {:?}", p.port_name, p.port_type);
         }
         return;
     }
+    if args.len() < 3 {
+        eprintln!("用法: bltool ports | bltool <port> ping | bltool <port> flash <固件包.enc>");
+        std::process::exit(2);
+    }
+    let port = &args[1];
+    let action = args[2].as_str();
 
     let mut link = match host_lib::link::Link::open(port, 115200) {
         Ok(l) => l,
@@ -49,13 +49,24 @@ fn main() {
         },
         "flash" => {
             let path = args.get(3).expect("flash 需要 .enc 路径");
-            let raw = std::fs::read(path).expect("读取镜像失败");
-            let img = host_lib::image::load_enc(&raw).expect("解析 .enc 失败");
+            let raw = std::fs::read(path).expect("读取升级包失败");
+            let img = host_lib::image::load_enc(&raw).expect("解析 .enc 升级包失败");
             println!(
-                "镜像 {path}：{} 字节（直传密文），明文 CRC32=0x{:08X}",
+                "升级包 {path}：{} 字节，提交 CRC32=0x{:08X}",
                 img.ciphertext.len(),
                 img.crc32
             );
+            match host_lib::flash::ping(&mut link) {
+                Ok(info) if info.proto_ver == 3 => {}
+                Ok(info) => {
+                    eprintln!("协议版本 v{} 与 .enc（协议 v3）不兼容", info.proto_ver);
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("PING 失败：{e}");
+                    std::process::exit(1);
+                }
+            }
             let cancel = AtomicBool::new(false);
             let t0 = Instant::now();
             let emit = |ev: host_lib::flash::FlashEvent| match ev {

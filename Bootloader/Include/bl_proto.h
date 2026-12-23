@@ -86,8 +86,8 @@ extern "C" {
 #define BL_FRAME_MAX_PAYLOAD            (128U)
 #define BL_FRAME_OVERHEAD               (8U)        /* SOF2 + CMD + SEQ + LEN2 + CRC2 */
 
-/* 仅经 485 指令进入升级模式时：空闲超过此时长（ms，按“最近一次收到 CRC 正确的帧”计时）
- * 且应用镜像仍有效（还没写过应用页）→ 自动复位回应用，防止误触发后设备停在这里。 */
+/* 仅经 485 指令进入升级模式时：空闲超过此时长（ms，按“最近一次收到非 PING 的 CRC 正确帧”计时，
+ * 上位机保活 PING 不刷新）且应用镜像仍有效（还没写过应用页）→ 自动复位回应用，防止误触发后设备停在这里。 */
 #define BL_IDLE_RETURN_MS               (60000UL)
 
 #define BL_CMD_PING                     (0x01U)

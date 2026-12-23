@@ -384,7 +384,8 @@ static void bl_handle(uint8_t cmd, uint8_t seq, uint8_t *payload, uint16_t len)
 * @param  idle_return true=空闲超时且应用仍有效时自动复位回应用（仅 485 指令入口传 true）
 * @retval 不会返回
 * @note   每轮刷新 IWDG（溢出约 4.1 s）：主循环卡死会复位回 Bootloader。
-*         空闲超时按“最近一次收到 CRC 正确的帧”计时；一旦写过应用页，镜像校验不再通过，
+*         空闲超时按“最近一次收到非 PING 的 CRC 正确帧”计时（上位机在线保活 PING 不续命，
+*         避免误触进升级模式后设备被保活 PING 永久挂住）；一旦写过应用页，镜像校验不再通过，
 *         就不会自动回应用，而是留在升级模式等重传。
 */
 void bl_proto_run(bool idle_return)
@@ -416,7 +417,11 @@ void bl_proto_run(bool idle_return)
             continue;
         }
 
-        last_activity = bl_tick_ms();
+        /* 保活 PING 不刷新空闲计时：真实升级会话（BEGIN/DATA/END 等）才重置 60 s 空闲超时 */
+        if (cmd != BL_CMD_PING)
+        {
+            last_activity = bl_tick_ms();
+        }
         bl_handle(cmd, seq, &s_frame[BL_HEADER_SIZE], len);
     }
 }

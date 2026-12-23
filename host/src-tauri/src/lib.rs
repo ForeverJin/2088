@@ -1,5 +1,4 @@
-//! 2088 上位机（Tauri 2）：固件升级（RS485 Bootloader 协议 v3）。
-//! 协议细节见 Bootloader/README.md；Rust 实现与 tools/bl_flash.py 一一对应。
+//! 2088 上位机（Tauri 2）：RS485 固件升级（升级包直传，协议见 Bootloader/README.md）。
 
 pub mod commands;
 pub mod flash;
@@ -9,7 +8,7 @@ pub mod modbus;
 pub mod proto;
 
 use commands::AppState;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 pub fn run() {
@@ -17,7 +16,9 @@ pub fn run() {
         .manage(AppState {
             cancel: Arc::new(AtomicBool::new(false)),
             busy: Arc::new(AtomicBool::new(false)),
+            port_lock: Arc::new(Mutex::new(())),
             device: Arc::new(Mutex::new(None)),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_ports,
