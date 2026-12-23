@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import Icon from "./Icon.vue";
 
 type FlashEvent =
   | { type: "stage"; stage: string }
@@ -24,6 +25,10 @@ type DeviceView = {
   slotPages: number | null;
 };
 
+type LogLevel = "info" | "ok" | "warn" | "error" | "stage";
+type LogEntry = { id: number; time: string; text: string; level: LogLevel };
+type FlashResult = { kind: "success" | "cancelled" | "error"; message: string };
+
 // 功能标签页：未完成的只在开发模式显示，正式交付界面只保留已实现功能
 type TabDef = { key: string; label: string; ready: boolean; desc?: string; regs?: string };
 const TABS: TabDef[] = [
@@ -34,7 +39,15 @@ const TABS: TabDef[] = [
 ];
 const visibleTabs = computed(() => TABS.filter((t) => t.ready || import.meta.env.DEV));
 const activeTab = ref<string>("upgrade");
+const currentTab = computed(() => TABS.find((t) => t.key === activeTab.value) ?? TABS[0]);
 const logOpen = ref(true);
+
+function tabIcon(key: string): string {
+  if (key === "live") return "activity";
+  if (key === "params") return "sliders";
+  if (key === "calib") return "target";
+  return "upload";
+}
 
 const STAGE_TEXT: Record<string, string> = {
   ping: "握手",
@@ -43,7 +56,14 @@ const STAGE_TEXT: Record<string, string> = {
   end: "校验提交",
 };
 
-// 与固件应用区上限一致（仅做选文件本地预检，最终校验由 Rust 侧完成）
+const STAGE_STEPS = [
+  { key: "begin", label: "准备写入" },
+  { key: "data", label: "写入数据" },
+  { key: "end", label: "校验提交" },
+  { key: "done", label: "完成" },
+];
+
+// 与固件大小上限一致（仅做选文件本地预检，最终校验由程序后端完成）
 const APP_SIZE = 0xdc00;
 
 // ── 连接设置（应用侧参数；升级时的波特率切换由程序自动完成） ──
@@ -58,6 +78,7 @@ const dev = ref<DeviceView | null>(null);
 
 const fileName = ref("");
 const fileSize = ref(0);
+const fileError = ref("");
 const dragOver = ref(false);
 const fileInput = ref<HTMLInputElement | null>(null);
 // 必须是响应式 ref：canFlash computed 依赖它，否则“先连接再选文件”时按钮不刷新
@@ -65,16 +86,20 @@ const fileBytes = ref<Uint8Array | null>(null);
 
 const flashing = ref(false);
 const working = ref(false); // 复位/高级调试动作进行中（含后端自动重连）
+const refreshingPorts = ref(false);
 const stage = ref("");
 const block = ref(0);
 const total = ref(0);
 const elapsedMs = ref(0);
-const logs = ref<string[]>([]);
+const flashResult = ref<FlashResult | null>(null);
+const logs = ref<LogEntry[]>([]);
 const logBox = ref<HTMLElement | null>(null);
+const copied = ref(false);
 
-const progressPct = computed(() =>
-  total.value > 0 ? Math.round((block.value / total.value) * 100) : 0
-);
+const progressPct = computed(() => {
+  if (flashResult.value?.kind === "success") return 100;
+  return total.value > 0 ? Math.min(100, Math.round((block.value / total.value) * 100)) : 0;
+});
 const connected = computed(() => conn.value === "connected");
 const validAddr = computed(
   () => Number.isInteger(addr.value) && addr.value >= 1 && addr.value <= 247
@@ -90,11 +115,19 @@ const canFlash = computed(
     !working.value &&
     conn.value === "connected"
 );
-const showProgress = computed(() => flashing.value || total.value > 0);
+const showProgress = computed(
+  () => flashing.value || total.value > 0 || flashResult.value !== null
+);
+const isIndeterminate = computed(() => flashing.value && total.value === 0);
+const selectedPortText = computed(() => {
+  const p = ports.value.find((item) => item.name === port.value);
+  return p ? `${p.name} — ${p.description}` : "未选择串口";
+});
 
-const statusPill = computed(() => {
-  if (flashing.value) return { cls: "warn", text: "升级中…" };
-  if (conn.value === "connecting" || working.value) return { cls: "warn", text: "正在连接/复位…" };
+const statusPill = computed<{ cls: string; text: string }>(() => {
+  if (flashing.value) return { cls: "busy", text: "升级中…" };
+  if (working.value && conn.value !== "connecting") return { cls: "busy", text: "正在处理…" };
+  if (conn.value === "connecting" || working.value) return { cls: "busy", text: "正在连接/复位…" };
   if (connected.value && dev.value?.mode === "app") {
     return { cls: "ok", text: `已连接 · 固件 v${fmtVer(dev.value.version)}` };
   }
@@ -102,16 +135,87 @@ const statusPill = computed(() => {
   return { cls: "off", text: "未连接" };
 });
 
+const activeStageIndex = computed(() => {
+  if (flashResult.value?.kind === "success") return 3;
+  switch (stage.value) {
+    case "data":
+      return 1;
+    case "end":
+      return 2;
+    default:
+      return 0;
+  }
+});
+
+type StageState = "done" | "active" | "todo" | "error" | "warn";
+function stageState(i: number): StageState {
+  const res = flashResult.value;
+  if (res?.kind === "success") return "done";
+  const cur = activeStageIndex.value;
+  if (i < cur) return "done";
+  if (i === cur) {
+    if (!res) return "active";
+    return res.kind === "cancelled" ? "warn" : "error";
+  }
+  return "todo";
+}
+
+const progressTitle = computed(() => {
+  const res = flashResult.value;
+  if (res) {
+    if (res.kind === "success") return "升级完成";
+    if (res.kind === "cancelled") return "升级已取消";
+    return "升级未完成";
+  }
+  if (!stage.value) return "正在准备…";
+  return STAGE_TEXT[stage.value] ?? stage.value;
+});
+
 function fmtVer(v: number | null | undefined): string {
   const n = v ?? 0;
   return `${n >> 8}.${n & 255}`;
 }
 
-function addLog(message: string) {
-  const ts = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-  logs.value.push(`[${ts}] ${message}`);
+function fmtSize(bytes: number): string {
+  return bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
+}
+
+function inferLogLevel(text: string): LogLevel {
+  if (text.startsWith("—— ")) return "stage";
+  if (/失败|错误|异常|未成功|未通过|不支持|无效|不是有效|仅支持/.test(text)) return "error";
+  if (/取消|未应答|暂未|丢失|中断|已保留/.test(text)) return "warn";
+  return "info";
+}
+
+let logSeq = 0;
+function addLog(message: string, level?: LogLevel) {
+  const clean = message.replace(/^[✔✘]\s*/, "");
+  logs.value.push({
+    id: ++logSeq,
+    time: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+    text: clean,
+    level: level ?? inferLogLevel(clean),
+  });
   if (logs.value.length > 500) logs.value.splice(0, logs.value.length - 500);
   nextTick(() => logBox.value?.scrollTo({ top: logBox.value.scrollHeight }));
+}
+
+function clearLogs() {
+  logs.value = [];
+}
+
+let copyTimer: number | undefined;
+async function copyLogs() {
+  if (!logs.value.length || copied.value) return;
+  const text = logs.value.map((l) => `[${l.time}] ${l.text}`).join("\n");
+  try {
+    await navigator.clipboard.writeText(text);
+    copied.value = true;
+    clearTimeout(copyTimer);
+    copyTimer = window.setTimeout(() => (copied.value = false), 1600);
+  } catch {
+    addLog("复制日志失败：系统剪贴板不可用", "warn");
+  }
 }
 
 // 递增令牌：让过期的异步连接/轮询结果无法覆盖较新的用户操作
@@ -119,7 +223,8 @@ let connSeq = 0;
 let statusInFlight = false;
 
 async function refreshPorts() {
-  if (inputsLocked.value) return;
+  if (inputsLocked.value || refreshingPorts.value) return;
+  refreshingPorts.value = true;
   try {
     ports.value = await invoke<PortInfo[]>("list_ports");
     // 优先选中 CH340 类 USB 转串口；当前选择失效时同样回退
@@ -130,7 +235,9 @@ async function refreshPorts() {
     const names = ports.value.map((p) => p.name);
     if (!names.includes(port.value)) port.value = preferred?.name ?? "";
   } catch (e) {
-    addLog(`枚举串口失败：${e}`);
+    addLog(`枚举串口失败：${e}`, "error");
+  } finally {
+    refreshingPorts.value = false;
   }
 }
 
@@ -160,23 +267,35 @@ function validateEncHeader(bytes: Uint8Array): string | null {
 
 async function loadFile(f: File) {
   if (flashing.value) return;
+  fileError.value = "";
   if (!/\.enc$/i.test(f.name)) {
-    addLog("仅支持厂商提供的 .enc 固件升级包");
+    const msg = "仅支持厂商提供的 .enc 固件升级包";
+    fileError.value = fileBytes.value ? `${msg}（已保留原选择的 ${fileName.value}）` : msg;
+    addLog(msg, "warn");
     return;
   }
   try {
     const bytes = new Uint8Array(await f.arrayBuffer());
     const err = validateEncHeader(bytes);
     if (err) {
-      addLog(fileBytes.value ? `${err}（已保留原选择的 ${fileName.value}）` : err);
+      const full = fileBytes.value ? `${err}（已保留原选择的 ${fileName.value}）` : err;
+      fileError.value = full;
+      addLog(full, "error");
       return;
     }
     fileBytes.value = bytes;
     fileName.value = f.name;
     fileSize.value = f.size;
-    addLog(`已选择固件升级包 ${f.name}（${f.size} 字节）`);
+    // 换了新升级包后清掉上一轮结果，避免旧失败横幅误导本次升级
+    flashResult.value = null;
+    stage.value = "";
+    block.value = 0;
+    total.value = 0;
+    elapsedMs.value = 0;
+    addLog(`已选择固件升级包 ${f.name}（${f.size} 字节）`, "info");
   } catch (e) {
-    addLog(`读取文件失败：${e}`);
+    fileError.value = `读取文件失败：${e}`;
+    addLog(`读取文件失败：${e}`, "error");
   }
 }
 
@@ -191,8 +310,16 @@ async function onFileChange(e: Event) {
   }
 }
 
-function onDragOver() {
-  if (!flashing.value) dragOver.value = true;
+function openFileDialog() {
+  if (flashing.value) return;
+  fileInput.value?.click();
+}
+
+function onDragOver(e: DragEvent) {
+  // 仅在拖入文件时高亮（避免拖文字等也触发升级包高亮）
+  if (flashing.value) return;
+  if (e.dataTransfer && !Array.from(e.dataTransfer.types ?? []).includes("Files")) return;
+  dragOver.value = true;
 }
 
 function onDrop(e: DragEvent) {
@@ -203,9 +330,9 @@ function onDrop(e: DragEvent) {
 }
 
 function onDragLeave(e: DragEvent) {
-  // 鼠标移到子元素上也会触发 dragleave：只有真正离开卡片才取消高亮
-  const card = e.currentTarget as HTMLElement;
-  if (e.relatedTarget && card.contains(e.relatedTarget as Node)) return;
+  // 鼠标移到子元素上也会触发 dragleave：只有真正离开容器才取消高亮
+  const root = e.currentTarget as HTMLElement;
+  if (e.relatedTarget && root.contains(e.relatedTarget as Node)) return;
   dragOver.value = false;
 }
 
@@ -223,7 +350,7 @@ async function invokeConnect(): Promise<DeviceView | null> {
   }
 }
 
-/** 远程软复位设备（0x0023）：后端发指令并等设备重启重连后直接返回结果，无前端裸定时器 */
+/** 远程软复位设备：后端发指令并等设备重启重连后直接返回结果，无前端裸定时器 */
 async function doResetDevice() {
   if (!connected.value || dev.value?.mode !== "app" || flashing.value || working.value) return;
   working.value = true;
@@ -242,16 +369,17 @@ async function doResetDevice() {
       addLog(
         v.mode === "app"
           ? `设备已重启并重新连接（固件 v${fmtVer(v.version)}）`
-          : "设备已重启并重新连接（当前等待升级）"
+          : "设备已重启并重新连接（当前等待升级）",
+        "ok"
       );
     } else {
       dev.value = null;
       conn.value = "disconnected";
-      addLog("设备重启后暂未连上，请稍后点击「连接设备」");
+      addLog("设备重启后暂未连上，请稍后点击「连接设备」", "warn");
     }
   } catch (e) {
     if (seq !== connSeq) return;
-    addLog(`复位未成功：${e}`);
+    addLog(`复位未成功：${e}`, "error");
     // 后端在指令未发出成功时保留原 device，这里恢复同步真实连接状态
     conn.value = "disconnected";
     await refreshStatus();
@@ -276,7 +404,7 @@ async function doConnect() {
     return;
   }
   if (!validAddr.value) {
-    addLog("设备地址无效：请输入 1~247 的整数");
+    addLog("设备地址无效：请输入 1~247 的整数", "error");
     return;
   }
   conn.value = "connecting";
@@ -286,7 +414,7 @@ async function doConnect() {
   if (!v) {
     conn.value = "disconnected";
     dev.value = null;
-    addLog("连接失败：设备无应答（请检查串口占用、波特率、地址与 RS485 接线）");
+    addLog("连接失败：设备无应答（请检查串口占用、波特率、地址与 RS485 接线）", "error");
     return;
   }
   dev.value = v;
@@ -294,7 +422,8 @@ async function doConnect() {
   addLog(
     v.mode === "app"
       ? `已连接 ${v.port}（固件 v${fmtVer(v.version)}）`
-      : `已连接 ${v.port}（设备等待升级）`
+      : `已连接 ${v.port}（设备等待升级）`,
+    "ok"
   );
 }
 
@@ -314,7 +443,7 @@ async function refreshStatus() {
     } else if (connected.value) {
       conn.value = "disconnected";
       dev.value = null;
-      addLog("设备连接丢失，请重新连接");
+      addLog("设备连接丢失，请重新连接", "warn");
     }
   } catch {
     /* 忽略单次轮询失败 */
@@ -364,14 +493,14 @@ async function doEnter() {
     if (v) {
       dev.value = v;
       conn.value = "connected";
-      addLog(`已连接 ${v.port}（设备等待升级）`);
+      addLog(`已连接 ${v.port}（设备等待升级）`, "ok");
     } else {
       dev.value = null;
       conn.value = "disconnected";
-      addLog("设备暂未应答，请稍后手动点击「连接设备」");
+      addLog("设备暂未应答，请稍后手动点击「连接设备」", "warn");
     }
   } catch (e) {
-    addLog(`升级指令未确认：${e}`);
+    addLog(`升级指令未确认：${e}`, "error");
   } finally {
     working.value = false;
   }
@@ -395,15 +524,16 @@ async function doReboot() {
       addLog(
         v.mode === "app"
           ? `设备已重新连接（固件 v${fmtVer(v.version)}）`
-          : "设备已重新连接（当前等待升级）"
+          : "设备已重新连接（当前等待升级）",
+        "ok"
       );
     } else {
       dev.value = null;
       conn.value = "disconnected";
-      addLog("设备暂未应答，请稍后手动点击「连接设备」");
+      addLog("设备暂未应答，请稍后手动点击「连接设备」", "warn");
     }
   } catch (e) {
-    addLog(`复位失败：${e}（仅设备处于等待升级状态时可用）`);
+    addLog(`复位失败：${e}（仅设备处于等待升级状态时可用）`, "error");
   } finally {
     working.value = false;
   }
@@ -411,12 +541,13 @@ async function doReboot() {
 
 function cancelFlash() {
   invoke("cancel_flash").catch(() => {});
-  addLog("已请求取消，正在结束当前操作…");
+  addLog("已请求取消，正在结束当前操作…", "warn");
 }
 
 async function doFlash() {
   if (!canFlash.value || !fileBytes.value) return;
   flashing.value = true;
+  flashResult.value = null;
   stage.value = "";
   block.value = 0;
   total.value = 0;
@@ -426,7 +557,6 @@ async function doFlash() {
   const channel = new Channel<FlashEvent>();
   const finish = () => {
     flashing.value = false;
-    stage.value = "";
     syncAfterFlash();
   };
   channel.onmessage = (ev) => {
@@ -436,7 +566,7 @@ async function doFlash() {
         break;
       case "stage":
         stage.value = ev.stage;
-        addLog(`—— ${STAGE_TEXT[ev.stage] ?? ev.stage} ——`);
+        addLog(`阶段：${STAGE_TEXT[ev.stage] ?? ev.stage}`, "stage");
         break;
       case "progress":
         block.value = ev.block;
@@ -444,15 +574,19 @@ async function doFlash() {
         elapsedMs.value = ev.elapsed_ms;
         break;
       case "done":
-        addLog(`✔ ${ev.message}`);
+        elapsedMs.value = ev.elapsed_ms || elapsedMs.value;
+        flashResult.value = { kind: "success", message: ev.message };
+        addLog(ev.message, "ok");
         finish();
         break;
       case "cancelled":
-        addLog(ev.message);
+        flashResult.value = { kind: "cancelled", message: ev.message };
+        addLog(ev.message, "warn");
         finish();
         break;
       case "error":
-        addLog(`✘ ${ev.message}`);
+        flashResult.value = { kind: "error", message: ev.message };
+        addLog(ev.message, "error");
         finish();
         break;
     }
@@ -471,7 +605,8 @@ async function doFlash() {
       channel,
     });
   } catch (e) {
-    addLog(`升级任务启动失败：${e}`);
+    flashResult.value = { kind: "error", message: `升级任务启动失败：${e}` };
+    addLog(`升级任务启动失败：${e}`, "error");
     finish();
   }
 }
@@ -481,7 +616,10 @@ onMounted(() => {
   void refreshPorts();
   pollTimer = window.setInterval(() => void refreshStatus(), 3000);
 });
-onUnmounted(() => clearInterval(pollTimer));
+onUnmounted(() => {
+  clearInterval(pollTimer);
+  clearTimeout(copyTimer);
+});
 
 function fmtElapsed(ms: number): string {
   return `${(ms / 1000).toFixed(1)} s`;
@@ -489,172 +627,479 @@ function fmtElapsed(ms: number): string {
 </script>
 
 <template>
-  <div class="app">
+  <div
+    class="app"
+    @dragover.prevent="onDragOver"
+    @dragleave.prevent="onDragLeave"
+    @drop.prevent="onDrop"
+  >
     <header class="topbar">
-      <div class="title">
-        <h1>2088 上位机</h1>
+      <div class="brand">
+        <svg class="logo-mark" viewBox="0 0 1024 1024" aria-hidden="true">
+          <defs>
+            <linearGradient id="logoBg" x1="0.1" y1="0" x2="0.85" y2="1">
+              <stop offset="0" stop-color="#3487f5" />
+              <stop offset="0.5" stop-color="#1f63d6" />
+              <stop offset="1" stop-color="#184078" />
+            </linearGradient>
+            <linearGradient id="logoGloss" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#ffffff" stop-opacity="0.15" />
+              <stop offset="0.5" stop-color="#ffffff" stop-opacity="0" />
+            </linearGradient>
+          </defs>
+          <rect x="72" y="72" width="880" height="880" rx="206" fill="url(#logoBg)" />
+          <rect x="72" y="72" width="880" height="880" rx="206" fill="url(#logoGloss)" />
+          <g fill="#ffffff">
+            <rect x="356" y="196" width="52" height="88" rx="26" /><rect x="486" y="196" width="52" height="88" rx="26" /><rect x="616" y="196" width="52" height="88" rx="26" />
+            <rect x="356" y="740" width="52" height="88" rx="26" /><rect x="486" y="740" width="52" height="88" rx="26" /><rect x="616" y="740" width="52" height="88" rx="26" />
+            <rect x="196" y="356" width="88" height="52" rx="26" /><rect x="196" y="486" width="88" height="52" rx="26" /><rect x="196" y="616" width="88" height="52" rx="26" />
+            <rect x="740" y="356" width="88" height="52" rx="26" /><rect x="740" y="486" width="88" height="52" rx="26" /><rect x="740" y="616" width="88" height="52" rx="26" />
+            <rect x="284" y="284" width="456" height="456" rx="104" />
+          </g>
+          <g fill="#184078">
+            <path d="M512 366 L654 506 H370 Z" stroke="#184078" stroke-width="28" stroke-linejoin="round" />
+            <rect x="464" y="480" width="96" height="176" rx="20" />
+          </g>
+        </svg>
+        <div class="brand-text">
+          <h1>2088 上位机</h1>
+          <p>RS485 固件升级工具</p>
+        </div>
       </div>
-      <span class="chip status" :class="statusPill.cls">{{ statusPill.text }}</span>
+      <div class="status-pill" :class="statusPill.cls" role="status" aria-live="polite">
+        <Icon v-if="statusPill.cls === 'busy'" name="loader" :size="15" class="spin" />
+        <Icon v-else-if="statusPill.cls === 'ok'" name="check-circle" :size="15" />
+        <Icon v-else-if="statusPill.cls === 'warn'" name="clock" :size="15" />
+        <span v-else class="dot"></span>
+        <span>{{ statusPill.text }}</span>
+      </div>
     </header>
 
     <div class="body">
       <aside class="side">
-        <section class="card">
-          <h2>设备</h2>
+        <section class="card side-card">
+          <div class="card-head">
+            <span class="card-icon"><Icon name="cpu" :size="16" /></span>
+            <h2>设备连接</h2>
+          </div>
+
           <div class="field">
-            <label>串口</label>
+            <label for="port-select">串口</label>
             <div class="inline">
-              <select v-model="port" :disabled="inputsLocked">
-                <option v-for="p in ports" :key="p.name" :value="p.name">
-                  {{ p.name }} — {{ p.description }}
-                </option>
-              </select>
-              <button class="btn" :disabled="inputsLocked" @click="refreshPorts">刷新</button>
+              <div class="select-wrap">
+                <select id="port-select" v-model="port" :disabled="inputsLocked" :title="selectedPortText">
+                  <option v-if="!ports.length" value="" disabled>未检测到可用串口</option>
+                  <option v-for="p in ports" :key="p.name" :value="p.name">
+                    {{ p.name }} — {{ p.description }}
+                  </option>
+                </select>
+              </div>
+              <button
+                type="button"
+                class="btn btn-icon"
+                :disabled="inputsLocked || refreshingPorts"
+                title="刷新串口列表"
+                aria-label="刷新串口列表"
+                @click="refreshPorts"
+              >
+                <Icon name="refresh" :size="15" :class="{ spin: refreshingPorts }" />
+              </button>
+            </div>
+            <p v-if="!ports.length" class="field-hint">未找到串口时，请检查 USB 连接后点击右侧刷新</p>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="app-baud-select">波特率</label>
+              <div class="select-wrap">
+                <select id="app-baud-select" v-model="appBaud" :disabled="inputsLocked">
+                  <option :value="9600">9600</option>
+                  <option :value="19200">19200</option>
+                  <option :value="38400">38400</option>
+                  <option :value="115200">115200</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label for="addr-input">设备地址</label>
+              <input
+                id="addr-input"
+                class="num"
+                :class="{ invalid: !validAddr }"
+                type="number"
+                min="1"
+                max="247"
+                v-model.number="addr"
+                :disabled="inputsLocked"
+              />
             </div>
           </div>
-          <div class="field">
-            <label>波特率</label>
-            <select v-model="appBaud" :disabled="inputsLocked">
-              <option :value="9600">9600</option>
-              <option :value="19200">19200</option>
-              <option :value="38400">38400</option>
-              <option :value="115200">115200</option>
-            </select>
+          <p v-if="!validAddr" class="field-error">设备地址需为 1~247 的整数</p>
+
+          <div class="side-actions">
+            <button
+              type="button"
+              class="btn wide connect-btn"
+              :class="{ primary: !connected }"
+              :disabled="!port || flashing || working || conn === 'connecting' || !validAddr"
+              @click="doConnect"
+            >
+              <Icon v-if="conn === 'connecting'" name="loader" :size="16" class="spin" />
+              <Icon v-else :name="connected ? 'power' : 'plug'" :size="16" />
+              <span>{{ conn === "connecting" ? "连接中…" : connected ? "断开连接" : "连接设备" }}</span>
+            </button>
+            <button
+              type="button"
+              class="btn wide"
+              :disabled="!connected || dev?.mode !== 'app' || flashing || working || conn !== 'connected'"
+              title="远程重启设备并自动恢复连接"
+              @click="doResetDevice"
+            >
+              <Icon name="rotate-ccw" :size="15" :class="{ spin: working && connected }" />
+              <span>{{ working ? "正在处理…" : "复位设备" }}</span>
+            </button>
           </div>
-          <div class="field">
-            <label>设备地址（1~247）</label>
-            <input
-              class="num"
-              type="number"
-              min="1"
-              max="247"
-              v-model.number="addr"
-              :disabled="inputsLocked"
-            />
+
+          <div v-if="connected && dev" class="dev-summary">
+            <div class="dev-summary-head">
+              <span>当前设备</span>
+              <span class="mode-tag" :class="dev.mode === 'app' ? 'ok' : 'warn'">
+                {{ dev.mode === "app" ? "正常运行" : "等待升级" }}
+              </span>
+            </div>
+            <div class="kv-grid">
+              <div class="kv">
+                <span class="k">串口</span>
+                <span class="v mono">{{ dev.port }}</span>
+              </div>
+              <div class="kv">
+                <span class="k">地址</span>
+                <span class="v mono">{{ dev.addr }}</span>
+              </div>
+              <div class="kv">
+                <span class="k">波特率</span>
+                <span class="v mono">{{ dev.appBaud }}</span>
+              </div>
+              <div v-if="dev.mode === 'app'" class="kv">
+                <span class="k">固件</span>
+                <span class="v mono">v{{ fmtVer(dev.version) }}</span>
+              </div>
+            </div>
           </div>
-          <button
-            class="btn wide connect"
-            :class="{ primary: !connected }"
-            :disabled="!port || flashing || working || conn === 'connecting' || !validAddr"
-            @click="doConnect"
-          >
-            {{ conn === "connecting" ? "连接中…" : connected ? "断开连接" : "连接设备" }}
-          </button>
-          <button
-            class="btn wide"
-            :disabled="!connected || dev?.mode !== 'app' || flashing || working || conn !== 'connected'"
-            title="远程软复位设备并自动恢复连接（需固件支持 0x0023）"
-            @click="doResetDevice"
-          >
-            {{ working ? "复位重连中…" : "复位设备" }}
-          </button>
-          <p class="hint">
-            升级时请单台直连设备。程序自动完成模式与波特率切换，结束后自动恢复连接。
-          </p>
+
+          <div class="note">
+            <Icon name="info" :size="14" />
+            <p>请单台直连设备，波特率自动切换。</p>
+          </div>
         </section>
 
-        <section class="card">
+        <section class="card adv-card">
           <details>
-            <summary>高级选项</summary>
-            <div class="field">
-              <label>升级波特率</label>
-              <select v-model="blBaud" :disabled="inputsLocked">
-                <option :value="115200">115200</option>
-                <option :value="9600">9600</option>
-              </select>
-            </div>
-            <div class="btnrow debug">
-              <button
-                class="btn"
-                :disabled="!port || !validAddr || working || flashing || conn === 'connecting'"
-                @click="doEnter"
-              >
-                发送升级指令
-              </button>
-              <button
-                class="btn"
-                :disabled="!port || working || flashing || conn === 'connecting'"
-                @click="doReboot"
-              >
-                复位 Bootloader
-              </button>
+            <summary>
+              <span class="summary-left">
+                <Icon name="sliders" :size="15" />
+                <span>高级选项</span>
+                <span class="tag-soft">调试</span>
+              </span>
+              <Icon name="chevron-down" :size="15" class="chev" />
+            </summary>
+            <div class="adv-body">
+              <div class="field">
+                <label for="bl-baud-select">升级波特率</label>
+                <div class="select-wrap">
+                  <select id="bl-baud-select" v-model="blBaud" :disabled="inputsLocked">
+                    <option :value="115200">115200</option>
+                    <option :value="9600">9600</option>
+                  </select>
+                </div>
+              </div>
+              <div class="adv-btns">
+                <button
+                  type="button"
+                  class="btn"
+                  :disabled="!port || !validAddr || working || flashing || conn === 'connecting'"
+                  title="让正常运行的设备进入等待升级状态"
+                  @click="doEnter"
+                >
+                  <Icon name="arrow-up-right" :size="14" />
+                  <span>发送升级指令</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn"
+                  :disabled="!port || working || flashing || conn === 'connecting'"
+                  title="重启等待升级状态的设备（旧固件完整则回到正常固件）"
+                  @click="doReboot"
+                >
+                  <Icon name="rotate-ccw" :size="14" />
+                  <span>复位 Bootloader</span>
+                </button>
+              </div>
+              <p class="hint">仅供调试排障使用，正常升级无需操作。</p>
             </div>
           </details>
         </section>
       </aside>
 
       <main class="main">
-        <nav v-if="visibleTabs.length > 1" class="tabs">
+        <nav v-if="visibleTabs.length > 1" class="tabs" aria-label="功能切换">
           <button
             v-for="t in visibleTabs"
             :key="t.key"
+            type="button"
             class="tab"
             :class="{ active: activeTab === t.key }"
             @click="activeTab = t.key"
           >
-            {{ t.label }}
-            <span v-if="!t.ready" class="dot" title="待实现"></span>
+            <Icon :name="tabIcon(t.key)" :size="15" />
+            <span>{{ t.label }}</span>
+            <span v-if="!t.ready" class="preview-tag" title="开发预览，尚未实现">预览</span>
           </button>
         </nav>
 
         <section class="tabcontent">
           <!-- 固件升级 -->
           <template v-if="activeTab === 'upgrade'">
-            <div
-              class="card dropzone"
-              :class="{ dragging: dragOver }"
-              @dragover.prevent="onDragOver"
-              @dragleave.prevent="onDragLeave"
-              @drop.prevent="onDrop"
-            >
-              <div class="field">
-                <label>固件升级包（.enc，可拖入窗口）</label>
-                <div class="inline">
-                  <input
-                    ref="fileInput"
-                    type="file"
-                    accept=".enc"
-                    style="display: none"
-                    @change="onFileChange"
-                  />
-                  <button class="btn" :disabled="flashing" @click="fileInput?.click()">选择文件</button>
-                  <span v-if="fileName" class="chip file loaded" :title="fileName">
-                    {{ fileName }}（{{ fileSize }} B）
-                  </span>
-                  <span v-else class="placeholder">未选择固件升级包</span>
+            <div class="upgrade-wrap">
+              <section class="card upgrade-card">
+                <ol class="flow-steps" aria-label="升级步骤">
+                  <li
+                    class="flow-step"
+                    :class="{ done: connected, active: !connected }"
+                  >
+                    <span class="step-circle">
+                      <Icon v-if="connected" name="check" :size="13" />
+                      <template v-else>1</template>
+                    </span>
+                    <span class="step-label">连接设备</span>
+                  </li>
+                  <li class="flow-line" :class="{ filled: connected }"></li>
+                  <li
+                    class="flow-step"
+                    :class="{ done: !!fileBytes, active: connected && !fileBytes }"
+                  >
+                    <span class="step-circle">
+                      <Icon v-if="fileBytes" name="check" :size="13" />
+                      <template v-else>2</template>
+                    </span>
+                    <span class="step-label">选择升级包</span>
+                  </li>
+                  <li class="flow-line" :class="{ filled: !!fileBytes }"></li>
+                  <li
+                    class="flow-step"
+                    :class="{
+                      done: flashResult?.kind === 'success',
+                      active: !flashResult && (canFlash || flashing),
+                    }"
+                  >
+                    <span class="step-circle">
+                      <Icon v-if="flashResult?.kind === 'success'" name="check" :size="13" />
+                      <template v-else>3</template>
+                    </span>
+                    <span class="step-label">开始升级</span>
+                  </li>
+                </ol>
+
+                <div class="section-head">
+                  <div class="section-title">
+                    <h3>固件升级包</h3>
+                    <span class="ext-badge">.enc</span>
+                  </div>
+                  <button
+                    v-if="fileBytes"
+                    type="button"
+                    class="link-btn"
+                    :disabled="flashing"
+                    @click="openFileDialog"
+                  >
+                    重新选择
+                  </button>
                 </div>
-              </div>
-              <div class="btnrow">
-                <button class="btn primary" :disabled="!canFlash" @click="doFlash">
-                  {{ flashing ? "升级中…" : "开始升级" }}
-                </button>
-                <button class="btn danger" :disabled="!flashing" @click="cancelFlash">取消</button>
-              </div>
-              <div v-if="showProgress" class="progressrow">
-                <div class="progress">
-                  <div class="bar" :style="{ width: progressPct + '%' }"></div>
+
+                <input
+                  ref="fileInput"
+                  type="file"
+                  accept=".enc"
+                  style="display: none"
+                  @change="onFileChange"
+                />
+
+                <div
+                  class="dropzone"
+                  :class="{
+                    dragging: dragOver,
+                    'has-file': !!fileBytes,
+                    locked: flashing,
+                  }"
+                  role="button"
+                  :tabindex="flashing ? -1 : 0"
+                  :aria-disabled="flashing"
+                  :aria-label="fileName ? `已选择 ${fileName}，点击重新选择` : '选择或拖入固件升级包'"
+                  @click="openFileDialog"
+                  @keydown.enter.prevent="openFileDialog"
+                  @keydown.space.prevent="openFileDialog"
+                >
+                  <template v-if="!fileBytes">
+                    <div class="dz-icon">
+                      <Icon name="file-up" :size="24" />
+                    </div>
+                    <div class="dz-title">
+                      {{ dragOver ? "松开鼠标以选择升级包" : "点击选择或拖入固件升级包" }}
+                    </div>
+                    <div class="dz-sub">支持厂商随固件版本发放的 .enc 升级包</div>
+                  </template>
+
+                  <template v-else>
+                    <div class="file-tile">
+                      <div class="file-icon">
+                        <Icon name="file-text" :size="22" />
+                      </div>
+                      <div class="file-meta">
+                        <div class="file-name" :title="`${fileName}（${fileSize} 字节）`">
+                          {{ fileName }}
+                        </div>
+                        <div class="file-sub">
+                          <span>{{ fmtSize(fileSize) }}</span>
+                          <span class="dot-sep">·</span>
+                          <span class="check-inline">
+                            <Icon name="check-circle" :size="13" />
+                            文件检查通过
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                    <div v-if="dragOver" class="dz-replace-hint">松开鼠标以替换升级包</div>
+                  </template>
                 </div>
-                <span class="mono pct">{{ progressPct }}%</span>
-              </div>
-              <div v-if="showProgress" class="inforow">
-                <span v-if="stage" class="stage">{{ STAGE_TEXT[stage] ?? stage }}</span>
-                <span v-if="total > 0" class="mono">
-                  块 {{ block }}/{{ total }} · 已用 {{ fmtElapsed(elapsedMs) }}
-                </span>
-              </div>
-              <p v-if="!connected && !flashing" class="hint">
-                {{ fileName ? "升级包已就绪，连接设备后即可开始升级。" : "连接设备后即可开始升级。" }}
-              </p>
+
+                <div v-if="fileError" class="alert alert-error" role="alert">
+                  <Icon name="alert-circle" :size="16" />
+                  <span class="alert-text">{{ fileError }}</span>
+                  <button
+                    type="button"
+                    class="icon-close"
+                    aria-label="关闭提示"
+                    @click="fileError = ''"
+                  >
+                    <Icon name="x" :size="14" />
+                  </button>
+                </div>
+
+                <div
+                  v-if="!flashing && !flashResult"
+                  class="ready-strip"
+                  :class="canFlash ? 'ok' : 'neutral'"
+                >
+                  <Icon :name="canFlash ? 'check-circle' : 'info'" :size="15" />
+                  <span v-if="canFlash">设备与升级包已就绪，点击「开始升级」</span>
+                  <span v-else-if="!connected">请先点击左侧「连接设备」</span>
+                  <span v-else>设备已连接，请选择固件升级包</span>
+                </div>
+
+                <div class="action-row">
+                  <button
+                    type="button"
+                    class="btn primary btn-lg start-btn"
+                    :class="{ running: flashing }"
+                    :disabled="!canFlash"
+                    @click="doFlash"
+                  >
+                    <Icon v-if="flashing" name="loader" :size="17" class="spin" />
+                    <Icon v-else name="upload" :size="17" />
+                    <span>{{ flashing ? "升级中…" : "开始升级" }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn danger btn-lg cancel-btn"
+                    :disabled="!flashing || stage === 'end'"
+                    :title="stage === 'end' ? '正在校验提交，请稍候' : '取消本次升级'"
+                    @click="cancelFlash"
+                  >
+                    <Icon name="x" :size="15" />
+                    <span>取消</span>
+                  </button>
+                </div>
+
+                <div v-if="showProgress" class="flash-panel">
+                  <ol class="stages" aria-label="升级进度阶段">
+                    <template v-for="(s, i) in STAGE_STEPS" :key="s.key">
+                      <li v-if="i > 0" class="stage-line" :class="{ filled: i <= activeStageIndex }"></li>
+                      <li class="stage-item" :class="stageState(i)">
+                        <span class="stage-dot">
+                          <Icon
+                            v-if="stageState(i) === 'done'"
+                            name="check"
+                            :size="12"
+                          />
+                          <Icon
+                            v-else-if="stageState(i) === 'error' || stageState(i) === 'warn'"
+                            name="x"
+                            :size="12"
+                          />
+                          <span v-else-if="stageState(i) === 'active'" class="inner-dot"></span>
+                          <template v-else>{{ i + 1 }}</template>
+                        </span>
+                        <span class="stage-label">{{ s.label }}</span>
+                      </li>
+                    </template>
+                  </ol>
+
+                  <div class="progress-head">
+                    <span class="progress-title">{{ progressTitle }}</span>
+                    <span class="pct mono" :class="flashResult?.kind">{{ progressPct }}<small>%</small></span>
+                  </div>
+                  <div
+                    class="progress"
+                    :class="{
+                      indeterminate: isIndeterminate,
+                      success: flashResult?.kind === 'success',
+                      error: flashResult?.kind === 'error',
+                      warn: flashResult?.kind === 'cancelled',
+                    }"
+                  >
+                    <div class="bar" :style="{ width: isIndeterminate ? undefined : progressPct + '%' }"></div>
+                  </div>
+                  <div class="inforow">
+                    <span v-if="total > 0" class="mono stat">
+                      已写入 {{ block }} / {{ total }}
+                    </span>
+                    <span v-else class="stat">{{ isIndeterminate ? "正在建立写入会话…" : "" }}</span>
+                    <span class="mono stat">已用时 {{ fmtElapsed(elapsedMs) }}</span>
+                  </div>
+
+                  <div
+                    v-if="flashResult"
+                    class="result-banner"
+                    :class="flashResult.kind"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <Icon
+                      :name="
+                        flashResult.kind === 'success'
+                          ? 'check-circle'
+                          : flashResult.kind === 'error'
+                            ? 'alert-circle'
+                            : 'alert-triangle'
+                      "
+                      :size="18"
+                    />
+                    <p>{{ flashResult.message }}</p>
+                  </div>
+                </div>
+              </section>
             </div>
           </template>
 
           <!-- 占位标签页（仅开发构建可见） -->
           <template v-else>
             <div class="card empty">
-              <div class="empty-icon">◇</div>
-              <h3>{{ TABS.find((t) => t.key === activeTab)?.label }}</h3>
-              <p>{{ TABS.find((t) => t.key === activeTab)?.desc }}</p>
-              <span class="chip">{{ TABS.find((t) => t.key === activeTab)?.regs }} · 开发预览</span>
+              <div class="empty-icon">
+                <Icon :name="tabIcon(activeTab)" :size="28" />
+              </div>
+              <h3>{{ currentTab.label }}</h3>
+              <p>{{ currentTab.desc }}</p>
+              <span class="chip">{{ currentTab.regs }} · 开发预览</span>
             </div>
           </template>
         </section>
@@ -663,13 +1108,51 @@ function fmtElapsed(ms: number): string {
 
     <footer class="logstrip" :class="{ collapsed: !logOpen }">
       <div class="logbar">
-        <span class="logtitle">日志</span>
-        <button class="btn mini" @click="logOpen = !logOpen">
-          {{ logOpen ? "收起 ▾" : "展开 ▴" }}
-        </button>
+        <div class="logbar-left">
+          <Icon name="terminal" :size="15" />
+          <span class="logtitle">日志</span>
+          <span v-if="logs.length" class="log-count">{{ logs.length }}</span>
+        </div>
+        <div class="logbar-actions">
+          <template v-if="logOpen">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              :disabled="!logs.length"
+              title="复制全部日志到剪贴板"
+              @click="copyLogs"
+            >
+              <Icon :name="copied ? 'check' : 'copy'" :size="13" />
+              <span>{{ copied ? "已复制" : "复制" }}</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              :disabled="!logs.length"
+              title="清空日志显示"
+              @click="clearLogs"
+            >
+              <Icon name="trash" :size="13" />
+              <span>清空</span>
+            </button>
+          </template>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            :aria-expanded="logOpen"
+            @click="logOpen = !logOpen"
+          >
+            <span>{{ logOpen ? "收起" : "展开" }}</span>
+            <Icon name="chevron-down" :size="13" class="chev" :class="{ up: !logOpen }" />
+          </button>
+        </div>
       </div>
-      <div v-show="logOpen" ref="logBox" class="log">
-        <div v-for="(line, i) in logs" :key="i" class="line">{{ line }}</div>
+      <div v-show="logOpen" ref="logBox" class="log" role="log">
+        <div v-if="!logs.length" class="log-empty">暂无日志</div>
+        <div v-for="item in logs" :key="item.id" class="line" :class="item.level">
+          <span class="ts">{{ item.time }}</span>
+          <span class="msg">{{ item.text }}</span>
+        </div>
       </div>
     </footer>
   </div>
