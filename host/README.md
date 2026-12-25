@@ -18,11 +18,16 @@ npm run tauri dev      # 开发调试（开发模式下才显示未完成的预�
 npm run typecheck      # vue-tsc 严格类型检查
 npm run build          # 前端类型检查 + 生产构建（等价于 tauri build 的 beforeBuildCommand）
 npm run tauri build    # 打包 NSIS 安装包（host/src-tauri/target/release/bundle/nsis/）
+npm run release        # 发版：构建 + 签名 + 生成 latest.json（详见「软件自升级」）
 ```
 
 > 首次拉取 crates 依赖需要本地代理（本机 Clash 混合端口 7897）：
 > `HTTPS_PROXY=http://127.0.0.1:7897 cargo build`；
 > `host/src-tauri/.cargo/config.toml` 已关闭 schannel 吊销检查（本机 CRL 不可达）。
+>
+> 开启升级包签名（`createUpdaterArtifacts`）后，单独跑 `npm run tauri build` 也需要签名环境：
+> `TAURI_SIGNING_PRIVATE_KEY=$(cat keys/2088host.key) npm run tauri build`（key 无密码，也要给
+> `TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""` 空值，否则 CLI 会停下来等输入），或直接用 `npm run release`。
 
 Rust 侧单元测试（协议黄金向量、升级包头边界、Modbus 异常帧等，无需设备）：
 
@@ -35,9 +40,36 @@ cargo test --all-targets
 调用栈追加写入 exe 同目录的 `crash.log`（目录不可写时写到系统临时目录 `2088_host_crash.log`）。
 重定向 stdout/stderr 抓不到时看这两个文件即可。
 
+## 软件自升级
+
+上位机自带版本自升级（`tauri-plugin-updater`）：顶栏右侧显示软件版本号，点「检查更新」向
+`plugins.updater.endpoints`（见 `src-tauri/tauri.conf.json`）请求版本信息；发现新版本后弹窗确认，
+下载完成先校验数字签名再自动安装，安装期间程序会关闭，安装器完成后自动重新打开。
+固件升级或设备复位进行中不允许安装新版本，避免打断设备操作。
+
+发布一个新版本的流程：
+
+1. 把三处版本号改成同一个值（发版脚本会校验）：`package.json`、`src-tauri/Cargo.toml`、
+   `src-tauri/tauri.conf.json`。
+2. 在 `host/` 下执行 `npm run release "更新说明"`（说明文字会显示在升级确认弹窗里）。脚本完成
+   构建并用 `keys/2088host.key` 签名，在 `src-tauri/target/release/bundle/nsis/` 下产出
+   `latest.json` 与 `2088Host_<版本>_x64-setup.exe`。
+3. 把这两个文件上传到更新服务器上 endpoints 地址对应的目录（当前为 `https://dtu.yeyushi.com/2088host/`，
+   任意静态文件托管均可），发布即完成。`.sig` 签名内容已写入 `latest.json`，不需要单独上传；
+   不要手工修改 `latest.json`（签名与版本号必须一一对应）。
+
+签名私钥的保管：`keys/2088host.key` 是升级包签名私钥，泄露后任何人都能伪造升级包，丢失后已
+装出去的版本将永远收不到新版本（只能换新私钥并逐台人工重装）。该文件已通过 `host/.gitattributes`
+禁止行尾转换，任何字节变动都会破坏验签；仓库若对外公开，应改为用 `TAURI_SIGNING_PRIVATE_KEY`
+环境变量提供、不落入仓库。
+
+注意：0.1.0 及更早的安装不带自升级能力，首个可自升级版本需要人工分发一次（直接安装 0.2.0
+安装包）作为种子，之后的版本都能通过「检查更新」升级。
+
 ## 界面操作
 
 界面为「左设备栏 / 右升级区 + 底部日志条」布局，正式版本只显示「固件升级」功能页。
+顶栏右侧为软件版本号与「检查更新」入口（详见「软件自升级」）。
 主流程只围绕“设备”和“固件升级包”表述，内部工作细节由程序自动处理（「高级选项」折叠区内保留给调试人员的手动指令按钮）。
 
 1. 选串口（下拉显示 USB 设备描述，自动优先选中 CH340；端口消失时需点「刷新」重枚举）→
@@ -106,7 +138,8 @@ host/
 │   └── commands.rs       Tauri 命令层（连接状态机、串口互斥、重连重试、后台刷写线程）
 ├── src-tauri/installer/  安装/卸载界面品牌位图（sidebar.bmp 164×314、header.bmp 150×57）
 ├── src-tauri/installer-hooks.nsh  NSIS 安装器钩子（界面配色/字体/底部文字、桌面快捷方式）
-└── scripts/              make_icon.py 生成应用图标源图；make_installer_images.py 生成安装界面位图
+├── keys/                 升级包签名私钥/公钥（2088host.key[.pub]，勿改动内容与行尾）
+└── scripts/              make_icon.py / make_installer_images.py 生成图源位图；release.mjs 发版（构建+签名+latest.json）
 ```
 
 应用图标源图为 `app-icon.png`（蓝渐变圆角底 + 白色芯片 + 上升箭头）。改动 `make_icon.py` 后在 `host/` 下依次执行

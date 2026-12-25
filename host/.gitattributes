@@ -1,0 +1,2 @@
+# 升级签名密钥任何字节变动（含行尾转换）都会破坏验签，禁止 git 做任何转换
+keys/** -text whitespace=-trailing-space

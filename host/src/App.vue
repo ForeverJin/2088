@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import Icon from "./Icon.vue";
 
 type FlashEvent =
@@ -611,10 +613,113 @@ async function doFlash() {
   }
 }
 
+// ── 自升级（tauri-plugin-updater）：顶栏“检查更新”，弹窗确认后下载安装，安装器自动重启本程序 ──
+const appVersion = ref("");
+const updateDialog = ref(false);
+type UpdatePhase = "checking" | "latest" | "error" | "found";
+const updatePhase = ref<UpdatePhase>("checking");
+const updateMsg = ref(""); // 错误详情（updatePhase === "error" 时展示）
+// Update 是带私有字段的类实例，不能放进 ref（Vue 的 Proxy 会让私有字段访问直接抛
+// TypeError），所以对象本体放普通变量，只有展示用的字段进响应式状态。
+let pendingUpdate: Update | null = null;
+const pendingUpdateView = ref<{ version: string; body: string } | null>(null);
+const installing = ref(false); // 下载/校验/安装进行中（此后禁止关闭弹窗）
+const installText = ref(""); // 非空表示正在下载/安装，按钮上直接显示进度
+const installPercent = ref(0);
+// 固件升级/复位进行中不允许安装新版本，避免把设备升级中断
+const updateBlockedByFlash = computed(() => flashing.value || working.value);
+
+// 插件的英文报错转成用户能懂的中文提示
+function updateErrorText(e: unknown): string {
+  const raw = String(e);
+  if (/signature|tampered|signed for version/i.test(raw)) return "安装包签名校验失败，已取消安装。";
+  if (/Could not fetch a valid release JSON/i.test(raw)) return "更新服务暂时不可用，请稍后再试。";
+  if (/error sending request|Download request failed|connect/i.test(raw)) return "网络连接失败，请检查网络后重试。";
+  if (/timeout|timed out/i.test(raw)) return "连接更新服务超时，请稍后再试。";
+  return `检查更新失败：${raw}`;
+}
+
+async function runCheck() {
+  if (installing.value) return;
+  updatePhase.value = "checking";
+  updateMsg.value = "";
+  try {
+    const target = await check({ timeout: 15000 });
+    if (!target) {
+      updatePhase.value = "latest";
+      return;
+    }
+    pendingUpdate = target;
+    pendingUpdateView.value = { version: target.version, body: target.body ?? "" };
+    updatePhase.value = "found";
+  } catch (e) {
+    updatePhase.value = "error";
+    updateMsg.value = updateErrorText(e);
+  }
+}
+
+function openUpdateDialog() {
+  updateDialog.value = true;
+  void runCheck();
+}
+
+function dismissUpdate() {
+  void pendingUpdate?.close();
+  pendingUpdate = null;
+  pendingUpdateView.value = null;
+}
+
+function closeUpdateDialog() {
+  if (installing.value) return; // 下载安装中不允许关闭，避免中断半途的升级
+  if (pendingUpdate) dismissUpdate();
+  updateDialog.value = false;
+}
+
+async function installUpdate() {
+  const target = pendingUpdate;
+  if (!target || installing.value || updateBlockedByFlash.value) return;
+  installing.value = true;
+  installText.value = "正在下载…";
+  installPercent.value = 0;
+  let received = 0;
+  let totalLen: number | null = null;
+  try {
+    // Windows 上安装命令拉起安装器后本进程直接退出，这个 Promise 正常情况下不会返回
+    await target.downloadAndInstall(
+      (ev) => {
+        if (ev.event === "Started") {
+          totalLen = ev.data.contentLength ?? null;
+          installText.value = "正在下载…";
+        } else if (ev.event === "Progress") {
+          received += ev.data.chunkLength;
+          if (totalLen) {
+            installPercent.value = Math.min(99, Math.floor((received / totalLen) * 100));
+            installText.value = `正在下载 ${installPercent.value}%`;
+          }
+        } else {
+          // 下载结束后先校验签名再安装；校验通过会拉起安装器并退出本程序
+          installText.value = "正在校验并安装…";
+        }
+      },
+      { timeout: 30 * 60 * 1000 },
+    );
+    // 只有非安装路径（理论上 Windows 不会走到）才会执行到这里
+    installText.value = "";
+    installing.value = false;
+  } catch (e) {
+    installText.value = "";
+    installPercent.value = 0;
+    installing.value = false;
+    updatePhase.value = "error";
+    updateMsg.value = updateErrorText(e);
+  }
+}
+
 let pollTimer: number | undefined;
 onMounted(() => {
   void refreshPorts();
   pollTimer = window.setInterval(() => void refreshStatus(), 3000);
+  void getVersion().then((v) => (appVersion.value = v));
 });
 onUnmounted(() => {
   clearInterval(pollTimer);
@@ -666,12 +771,25 @@ function fmtElapsed(ms: number): string {
           <p>RS485 固件升级工具</p>
         </div>
       </div>
-      <div class="status-pill" :class="statusPill.cls" role="status" aria-live="polite">
-        <Icon v-if="statusPill.cls === 'busy'" name="loader" :size="15" class="spin" />
-        <Icon v-else-if="statusPill.cls === 'ok'" name="check-circle" :size="15" />
-        <Icon v-else-if="statusPill.cls === 'warn'" name="clock" :size="15" />
-        <span v-else class="dot"></span>
-        <span>{{ statusPill.text }}</span>
+      <div class="top-right">
+        <span class="app-version" title="上位机软件版本">v{{ appVersion || "…" }}</span>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          :disabled="updateDialog"
+          title="检查上位机新版本"
+          @click="openUpdateDialog"
+        >
+          <Icon name="refresh" :size="14" />
+          <span>检查更新</span>
+        </button>
+        <div class="status-pill" :class="statusPill.cls" role="status" aria-live="polite">
+          <Icon v-if="statusPill.cls === 'busy'" name="loader" :size="15" class="spin" />
+          <Icon v-else-if="statusPill.cls === 'ok'" name="check-circle" :size="15" />
+          <Icon v-else-if="statusPill.cls === 'warn'" name="clock" :size="15" />
+          <span v-else class="dot"></span>
+          <span>{{ statusPill.text }}</span>
+        </div>
       </div>
     </header>
 
@@ -1155,5 +1273,77 @@ function fmtElapsed(ms: number): string {
         </div>
       </div>
     </footer>
+
+    <!-- 自升级弹窗：检查结果/新版本说明/下载进度都在这一处呈现 -->
+    <div v-if="updateDialog" class="overlay" @click.self="closeUpdateDialog">
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label="软件更新">
+        <div class="modal-head">
+          <span class="card-icon"><Icon name="arrow-up-right" :size="15" /></span>
+          <h2>软件更新</h2>
+          <button
+            type="button"
+            class="icon-close"
+            aria-label="关闭更新窗口"
+            :disabled="installing"
+            @click="closeUpdateDialog"
+          >
+            <Icon name="x" :size="14" />
+          </button>
+        </div>
+
+        <div v-if="updatePhase === 'checking'" class="modal-body modal-center">
+          <Icon name="loader" :size="18" class="spin" />
+          <p>正在检查更新…</p>
+        </div>
+
+        <div v-else-if="updatePhase === 'latest'" class="modal-body modal-center">
+          <Icon name="check-circle" :size="18" class="ok-icon" />
+          <p>已是最新版本（v{{ appVersion }}）</p>
+        </div>
+
+        <div v-else-if="updatePhase === 'error'" class="modal-body modal-center">
+          <Icon name="alert-circle" :size="18" class="err-icon" />
+          <p>{{ updateMsg }}</p>
+          <button type="button" class="btn" :disabled="installing" @click="runCheck">重试</button>
+        </div>
+
+        <div v-else-if="pendingUpdateView" class="modal-body">
+          <p class="update-title">发现新版本 v{{ pendingUpdateView.version }}</p>
+          <p class="update-sub">当前版本 v{{ appVersion }}</p>
+          <pre v-if="pendingUpdateView.body" class="update-notes">{{ pendingUpdateView.body }}</pre>
+          <p v-if="updateBlockedByFlash" class="update-warn">
+            <Icon name="alert-triangle" :size="14" />
+            <span>固件升级或设备复位正在进行，请等它结束后再安装。</span>
+          </p>
+          <p v-else class="update-hint">下载并校验签名后会自动安装：上位机会关闭，安装完成后自动重新打开。</p>
+          <div class="modal-actions">
+            <button type="button" class="btn" :disabled="installing" @click="closeUpdateDialog">
+              <span>稍后</span>
+            </button>
+            <button
+              type="button"
+              class="btn primary"
+              :disabled="installing || updateBlockedByFlash"
+              @click="installUpdate"
+            >
+              <Icon v-if="installing" name="loader" :size="15" class="spin" />
+              <Icon v-else name="arrow-up-right" :size="15" />
+              <span>{{ installText || "下载并安装" }}</span>
+            </button>
+          </div>
+          <div
+            v-if="installing"
+            class="update-bar"
+            :class="{ indeterminate: !installPercent }"
+            role="progressbar"
+            :aria-valuenow="installPercent"
+            aria-valuemin="0"
+            aria-valuemax="100"
+          >
+            <div class="update-bar-fill" :style="{ width: (installPercent || 8) + '%' }"></div>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
