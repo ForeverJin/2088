@@ -104,12 +104,20 @@ host/
 │   ├── flash.rs          握手 / 准备 / 写数据 / 提交会话与进度事件
 │   ├── modbus.rs         FC03 读寄存器、FC06 写寄存器、异常帧解析、站地址校验
 │   └── commands.rs       Tauri 命令层（连接状态机、串口互斥、重连重试、后台刷写线程）
-└── scripts/make_icon.py  生成图标源图 app-icon.png（纯 stdlib SDF 抗锯齿绘制）
+├── src-tauri/installer/  安装/卸载界面品牌位图（sidebar.bmp 164×314、header.bmp 150×57）
+├── src-tauri/installer-hooks.nsh  NSIS 安装器钩子（界面配色/字体/底部文字、桌面快捷方式）
+└── scripts/              make_icon.py 生成应用图标源图；make_installer_images.py 生成安装界面位图
 ```
 
 应用图标源图为 `app-icon.png`（蓝渐变圆角底 + 白色芯片 + 上升箭头）。改动 `make_icon.py` 后在 `host/` 下依次执行
 `python scripts/make_icon.py app-icon.png` 与 `npx tauri icon app-icon.png` 即可重新生成 `src-tauri/icons/` 全套图标；
 重新编译 `tauri dev` / `tauri build` 后窗口、任务栏与安装包会使用新图标（界面左上角 Logo 同步使用同一矢量造型）。
+
+安装/卸载引导界面使用中文优先（`languages: ["SimpChinese", "English"]`）、内嵌 WebView2 引导程序（无网环境也能装运行时引导器）、
+安装/卸载器图标统一使用 `icons/icon.ico`，欢迎页/完成页左侧为 `installer/sidebar.bmp`，各内页右上为 `installer/header.bmp`，
+安装后默认创建桌面快捷方式（完成页不再重复显示勾选框）。这些均在 `src-tauri/tauri.conf.json` 的 `bundle.windows.nsis` 与
+`src-tauri/installer-hooks.nsh` 中配置。更换品牌色或造型后，在 `host/` 下执行 `py -3 scripts/make_installer_images.py`
+（需 Pillow）重新生成两张 BMP，再运行 `npm run tauri build` 即可生效。
 
 ## 常见问题
 
